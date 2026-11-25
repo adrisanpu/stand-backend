@@ -261,6 +261,8 @@ def lambda_handler(event, context):
         game_type = (game.get("gameType") or "").upper()
         if not game_type:
             return _resp(500, {"ok": False, "error": "MissingGameType"})
+        if game_type == "BASKET":
+            return _resp(400, {"ok": False, "error": "UnsupportedGameType"})
 
         if game_type == "STACK" and "stackPrizeProgram" in game:
             if _get_claims(event).get("sub") != game.get("ownerUserId"):

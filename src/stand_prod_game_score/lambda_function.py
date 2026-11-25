@@ -11,6 +11,7 @@ from stand_common import stack_prizes
 
 import games.t1mer as t1mer
 import games.stack as stack
+import games.basket as basket
 from stand_common.stack import response_status as stack_response_status, get_ranking as stack_ranking
 
 # ===== ENV =====
@@ -84,8 +85,8 @@ def _handle_post(event):
     meta = _get_game_meta(game_id)
     if not meta:
         return _resp(404, {"ok": False, "error": "GameNotFound"})
-    closing_finish = (meta.get("gameType") == "STACK" and meta.get("stackPrizeState") == "closing"
-                      and body.get("action") == "finish")
+    closing_finish = (meta.get("gameType") in ("STACK", "BASKET")
+                      and meta.get("stackPrizeState") == "closing" and body.get("action") == "finish")
     if not meta.get("isActive", True) and not closing_finish:
         return _resp(403, {"ok": False, "error": "GameInactive"})
 
@@ -155,6 +156,10 @@ def _handle_post(event):
         result = stack.store_score(game_id, gp_table, body, meta)
         return _resp(stack_response_status(result), _json_sanitize(result))
 
+    if game_type == "BASKET":
+        result = basket.store_score(game_id, gp_table, body, meta)
+        return _resp(stack_response_status(result), _json_sanitize(result))
+
     return _resp(400, {"ok": False, "error": "UnsupportedGame", "message": f"{game_type} no soporta score."})
 
 
@@ -183,9 +188,12 @@ def _handle_get(event):
 
     log("score_get_request", {"gameId": game_id, "gameType": game_type, "limit": limit})
 
-    if game_type == "STACK":
+    if game_type in ("STACK", "BASKET"):
         return _resp(200, _json_sanitize(
-            stack_ranking(game_id, gp_table, limit, profile_pic_url_fn=_player_profile_pic_url)
+            stack_ranking(
+                game_id, gp_table, limit, profile_pic_url_fn=_player_profile_pic_url,
+                game_type=game_type,
+            )
         ))
 
     if game_type == "T1MER":

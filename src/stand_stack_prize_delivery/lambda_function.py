@@ -282,9 +282,13 @@ def grant(row):
     game = dynamo.Table(os.environ["GAMES_TABLE"]).get_item(
         Key={"gameId": row["gameId"]}, ConsistentRead=True,
     ).get("Item") or {}
+    game_type = (game.get("gameType") or "").upper()
+    meta["gameType"] = game_type
     if "prizeNotification" in game:
         meta["prizeNotification"] = game["prizeNotification"]
     program = prizes.upgrade_program(row["program"])
+    if game_type == "BASKET":
+        prizes._validate_basket_program(program)
     conditions = {"completed", "top_finish", "score"} if row["condition"] == "finish" else {row["condition"]}
     if row.get("closure"):
         conditions = {"top_final", "top_finish"}
@@ -297,13 +301,15 @@ def grant(row):
             # Removed players release their prizes; ranking slots are re-granted separately.
             log("stack_prize_grant_player_missing", {"gameId": row["gameId"], "playerId": winner["playerId"]})
             continue
-        if (player.get("type") or {}).get("STACK", {}).get("attempt", {}).get("status") == "excluded":
+        attempt = ((player.get("type") or {}).get(game_type, {}).get("attempt") or {})
+        if attempt.get("status") in ("excluded", "expired"):
             continue
         if ("top_final" in conditions and not row.get("closure")
-                and "prizeProgram" not in (player.get("type") or {}).get("STACK", {}).get("attempt", {})):
+                and "prizeProgram" not in attempt):
             continue
         player_conditions = conditions
-        if row.get("closure") and "prizeProgram" not in (player.get("type") or {}).get("STACK", {}).get("attempt", {}):
+        if (row.get("closure") and game_type != "BASKET"
+                and "prizeProgram" not in attempt):
             player_conditions = conditions | {"completed", "score"}
         for rule in program["rules"]:
             if rule["condition"] in player_conditions and not (
@@ -350,6 +356,17 @@ def finish_close(row):
 
 def deliver(row):
     key = {"gameId": row["gameId"], "id": row["id"]}
+    meta = dynamo.Table(os.environ["GAMES_TABLE"]).get_item(
+        Key={"gameId": row["gameId"]}, ConsistentRead=True,
+    ).get("Item") or {}
+    if ((meta.get("gameType") or "").upper() == "BASKET"
+            and (row.get("prize") or {}).get("source") != "stand"):
+        prizes.table(dynamo).update_item(
+            Key=key, UpdateExpression="SET #s = :invalid REMOVE #w, dueAt",
+            ExpressionAttributeNames={"#s": "state", "#w": "work"},
+            ExpressionAttributeValues={":invalid": "invalid_source"},
+        )
+        return
     if row["state"] == "sending":
         # An interrupted earn may have succeeded; never issue it again.
         prizes.prize_inventory.update_delivery(dynamo, row, "reconciliation_required", {

@@ -7,7 +7,14 @@ import uuid
 
 from stand_common import stack_prizes as prizes
 from stand_common import prize_inventory, stack_auto_close
-from stand_common.utils import _iso_now, get_game_type_blob, log
+from stand_common.utils import _iso_now, _parse_iso, get_game_type_blob, log
+
+
+_SHARED_PRIZE_GAMES = frozenset({"STACK", "BASKET"})
+
+
+def _uses_shared_prizes(meta):
+    return (meta.get("gameType") or "").upper() in _SHARED_PRIZE_GAMES
 
 
 def state(meta):
@@ -37,7 +44,7 @@ def change_active(dynamo, meta, active):
             return meta
         expression = ", isActive = :active, lifecycleState = :state, updatedAt = :now"
         values = {":active": True, ":state": "active", ":now": _iso_now()}
-        if meta.get("gameType") == "STACK":
+        if _uses_shared_prizes(meta):
             expression += ", stackPrizeState = :open"
             values[":open"] = "open"
             if "stackFinishDeadline" in meta:
@@ -54,7 +61,7 @@ def change_active(dynamo, meta, active):
                       "updatedAt = :now, closingStartedAt = :now")
         values = {":active": False, ":state": "closing", ":cycle": cycle, ":now": _iso_now()}
         cleanup = []
-        if meta.get("gameType") == "STACK":
+        if _uses_shared_prizes(meta):
             expression += ", stackPrizeState = :closing"
             values[":closing"] = "closing"
             if "stackPrizeProgram" not in meta:
@@ -81,7 +88,7 @@ def auto_close(dynamo, row):
         Key={"gameId": row["gameId"]}, ConsistentRead=True,
     ).get("Item") or {}
     schedule = meta.get("stackAutoClose") or {}
-    if (schedule.get("id") != row["id"] or meta.get("gameType") != "STACK"
+    if (schedule.get("id") != row["id"] or not _uses_shared_prizes(meta)
             or state(meta) != "active" or not meta.get("isActive", True)
             or any(meta.get(key) for key in ("archivedAt", "deletionStartedAt", "deletedAt"))):
         prizes.table(dynamo).delete_item(Key={"gameId": row["gameId"], "id": row["id"]})
@@ -107,7 +114,7 @@ def archive(dynamo, meta):
         if meta.get("lifecycleState") == "closing" and meta.get("closeCycle"):
             values.update({":closing": "closing", ":cycle": meta["closeCycle"]})
             extra += " AND lifecycleState = :closing AND closeCycle = :cycle"
-        if meta.get("gameType") == "STACK":
+        if _uses_shared_prizes(meta):
             expression += ", stackPrizeState = :closed"
             values.update({":closed": "closed", ":stackClosing": "closing"})
             extra += " AND stackPrizeState = :stackClosing"
@@ -141,9 +148,36 @@ def finish(dynamo, row):
     if meta.get("closeCycle") != row["cycle"] or state(meta) != "closing":
         complete(dynamo, row)
         return
-    if meta.get("gameType") == "STACK":
+    if _uses_shared_prizes(meta):
+        expire_pending = False
+        if (meta.get("gameType") or "").upper() == "BASKET":
+            pending = [p for p in prizes.players(dynamo, meta["gameId"])
+                       if get_game_type_blob(p, "BASKET").get("attempt", {}).get("status") == "started"]
+            pending_expiries = []
+            for player in pending:
+                attempt = get_game_type_blob(player, "BASKET").get("attempt") or {}
+                expires = _parse_iso(attempt.get("absoluteExpiresAt"))
+                if expires is None:
+                    started = _parse_iso(attempt.get("startedAt"))
+                    if started is not None:
+                        from datetime import timedelta
+                        expires = started + timedelta(seconds=stack_auto_close.BASKET_ATTEMPT_EXPIRY_SECONDS)
+                if expires is not None:
+                    pending_expiries.append(expires.timestamp())
+            now = time.time()
+            if pending_expiries and max(pending_expiries) > now:
+                prizes.table(dynamo).update_item(
+                    Key={"gameId": row["gameId"], "id": row["id"]},
+                    UpdateExpression="SET dueAt = :next",
+                    ExpressionAttributeValues={":next": int(max(pending_expiries))},
+                )
+                return
+            expire_pending = bool(pending)
         deadline = row.get("finishDeadline")
-        prizes.close(dynamo, meta, [], expire_pending=deadline is not None and time.time() >= deadline)
+        prizes.close(
+            dynamo, meta, [],
+            expire_pending=expire_pending or deadline is not None and time.time() >= deadline,
+        )
         meta = current(dynamo, row["gameId"])
         if meta.get("stackPrizeState") != "closed":
             return

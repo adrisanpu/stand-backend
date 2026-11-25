@@ -61,7 +61,8 @@ def handle(event, method, dynamo, raffles_enabled, read_image):
         meta = games.get_item(Key={"gameId": body["gameId"]}, ConsistentRead=True).get("Item")
         if not meta or meta.get("ownerUserId") != owner:
             raise prizes.PrizeError("Forbidden", 403)
-        if meta.get("gameType") != "STACK":
+        game_type = (meta.get("gameType") or "").upper()
+        if game_type not in ("STACK", "BASKET"):
             raise prizes.PrizeError("UnsupportedGameType", 400)
         if method == "GET":
             return response(dynamo, meta)
@@ -102,11 +103,11 @@ def handle(event, method, dynamo, raffles_enabled, read_image):
                 or meta.get("stackPrizeState", "open") != "open" or stack_auto_close.starts_closed(meta)):
             raise prizes.PrizeError("StackClosing")
         if "stackPrizeProgram" not in meta and any(
-            get_game_type_blob(p, "STACK").get("attempt", {}).get("status") == "started"
+            get_game_type_blob(p, game_type).get("attempt", {}).get("status") == "started"
             for p in prizes.players(dynamo, meta["gameId"])
         ):
             raise prizes.PrizeError("ActiveLegacyAttempts")
-        conn = registration.connection(dynamo, owner)
+        conn = None if game_type == "BASKET" else registration.connection(dynamo, owner)
         conditions_only = body.get("action") == "rules"
         existing = prizes.upgrade_program(prizes.effective_program(dynamo, meta))
         previous_schedule = meta.get("stackAutoClose")
@@ -126,6 +127,11 @@ def handle(event, method, dynamo, raffles_enabled, read_image):
             raw = body.get("program")
         if not isinstance(raw, dict) or not isinstance(raw.get("catalog"), list):
             raise prizes.PrizeError("InvalidStackPrizeProgram", 400)
+        if game_type == "BASKET" and any(
+            isinstance(prize, dict) and prize.get("source") != "stand"
+            for prize in raw.get("catalog", [])
+        ):
+            raise prizes.PrizeError("InvalidStackPrizeSource", 400)
         rewards = []
         if isinstance(raw, dict) and any(p.get("source") == "kivly" for p in raw.get("catalog", [])
                                         if isinstance(p, dict)):
@@ -159,7 +165,9 @@ def handle(event, method, dynamo, raffles_enabled, read_image):
         schedule = previous_schedule
         if conditions_only and "autoClose" in body:
             try:
-                schedule = stack_auto_close.configure(previous_schedule, body["autoClose"])
+                schedule = stack_auto_close.configure(
+                    previous_schedule, body["autoClose"], game_type=game_type,
+                )
             except ValueError:
                 raise prizes.PrizeError("InvalidStackAutoClose", 400) from None
         if not any(rule["condition"] == "top_final" for rule in program["rules"]):
@@ -200,9 +208,10 @@ def handle(event, method, dynamo, raffles_enabled, read_image):
 def response(dynamo, meta):
     pending = []
     if meta.get("stackPrizeState") == "closing":
+        game_type = (meta.get("gameType") or "STACK").upper()
         pending = [{"playerId": int(p["playerId"]), "name": p.get("username", "")}
                    for p in prizes.players(dynamo, meta["gameId"])
-                   if get_game_type_blob(p, "STACK").get("attempt", {}).get("status") == "started"]
+                   if get_game_type_blob(p, game_type).get("attempt", {}).get("status") == "started"]
     rows = prizes.records(dynamo, meta["gameId"])
     awards = [{"id": r["id"], "playerId": r["playerId"], "name": r["prize"]["name"],
                "source": r["prize"]["source"], "condition": r["condition"], "state": r["state"],

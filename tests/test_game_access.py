@@ -34,7 +34,7 @@ def load(name, path):
 game = load("access_crud", ROOT / "src" / "stand_prod_game_fn_game" / "lambda_function.py")
 quiz = load("access_quiz", ROOT / "src" / "stand_prod_game_fn_quiz" / "lambda_function.py")
 
-ALL_TYPES = ["EMPAREJA2", "T1MER", "STACK", "L3TRAS", "RULET4", "CUPIDO", "SEMAFORO", "INFOCARDS", "IMPOSTOR"]
+ALL_TYPES = ["EMPAREJA2", "T1MER", "STACK", "BASKET", "L3TRAS", "RULET4", "CUPIDO", "SEMAFORO", "INFOCARDS", "IMPOSTOR"]
 APPROVED = {gt: {("mobile", "web")} for gt in ALL_TYPES}
 
 
@@ -121,6 +121,7 @@ def _create(body):
     ({"gameType": "EMPAREJA2", "playMode": "mobile", "joinChannel": "web"}, ("mobile", "web")),
     ({"gameType": "EMPAREJA2"}, ("mobile", "web")),
     ({"gameType": "STACK"}, ("mobile", "web")),
+    ({"gameType": "BASKET"}, ("mobile", "web")),
     ({"gameType": "L3TRAS"}, ("mobile", "web")),
 ])
 def test_create_persists_both_fields(body, expected):
@@ -140,6 +141,17 @@ def test_home_raffle_visibility_create_and_read(show):
     item = table.put_item.call_args.kwargs["Item"]
     assert game._public_game_shape(item)["showRaffleOnHome"] is show
     assert game._public_game_shape({"gameType": "T1MER"})["showRaffleOnHome"] is True
+
+
+def test_basket_creation_persists_fixed_v1_configuration_and_access():
+    from stand_common.basket import BASKET_CONFIG
+    response, table = _create({"gameType": "BASKET"})
+    assert response["statusCode"] == 201
+    item = table.put_item.call_args.kwargs["Item"]
+    assert item["type"]["BASKET"] == BASKET_CONFIG
+    assert item["requiresValidation"] is False
+    assert item["participantFields"] == game.normalize_participant_fields("BASKET", None)
+    assert (item["playMode"], item["joinChannel"]) == ("mobile", "web")
 
 
 @pytest.mark.parametrize("show", [True, False])

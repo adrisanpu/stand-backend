@@ -182,6 +182,9 @@ def _web_assignment(game_type: str, player: dict) -> dict:
     if game_type == "STACK":
         from stand_common.stack import public_assignment
         return public_assignment(player, gp_table)
+    if game_type == "BASKET":
+        from stand_common.basket import public_assignment
+        return public_assignment(player, gp_table)
     return _t1mer_web_assignment(player)
 
 

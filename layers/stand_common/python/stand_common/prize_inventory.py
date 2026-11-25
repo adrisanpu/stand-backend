@@ -294,10 +294,11 @@ def project_legacy_player(dynamo, meta, player, existing_records=None):
     candidates = []
     catalog = {} if meta.get("lifecycleState") or meta.get("stackPrizeProgram") else meta.get("prizeCatalog") or {}
     rank = None
-    if "ranking" in catalog and meta.get("gameType") == "STACK":
+    if "ranking" in catalog and meta.get("gameType") in ("STACK", "BASKET"):
         from stand_common.stack import get_ranking
         rank = next((r["rank"] for r in get_ranking(
             meta["gameId"], dynamo.Table(os.environ["GAMEPLAYER_TABLE"]), None,
+            game_type=meta["gameType"],
         )["results"] if r["playerId"] == player["playerId"]), None)
     for slot, prize in catalog.items():
         delivered_attr = {"validation": "validationPrizeDelivered", "raffle": "prizeDelivered",
@@ -309,7 +310,7 @@ def project_legacy_player(dynamo, meta, player, existing_records=None):
         if not eligible or not prize.get("name"):
             continue
         if any(game_lifecycle.native_matches(slot, prize, row)
-               or meta.get("gameType") == "STACK" and row["prize"].get("id") == "legacy_" + slot
+               or meta.get("gameType") in ("STACK", "BASKET") and row["prize"].get("id") == "legacy_" + slot
                for row in existing):
             continue
         identity = game_lifecycle.native_identity(slot, prize)
@@ -319,7 +320,7 @@ def project_legacy_player(dynamo, meta, player, existing_records=None):
             "condition": slot, "ruleId": "native_" + slot,
             "state": "delivered" if blob.get(delivered_attr) else "available",
             "prize": {**prize, "source": "stand",
-                      "id": "legacy_" + slot if meta.get("gameType") == "STACK" else identity},
+                      "id": "legacy_" + slot if meta.get("gameType") in ("STACK", "BASKET") else identity},
         })
     registration_table = os.environ.get("KIVLY_REGISTRATION_TABLE")
     if registration_table and meta.get("gameType") == "STACK":
@@ -450,7 +451,7 @@ def definitions(dynamo, owner, games=None):
     unresolved = 0
     for meta in owner_games(dynamo, owner) if games is None else games:
         program = meta.get("stackPrizeProgram")
-        if meta.get("gameType") == "STACK":
+        if meta.get("gameType") in ("STACK", "BASKET"):
             program = upgrade_program(program or legacy_program(meta))
         native = not isinstance(program, dict)
         catalog = list((meta.get("prizeCatalog") or {}).values()) if native else program.get("catalog", [])

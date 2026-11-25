@@ -15,6 +15,7 @@ from stand_common import game_forms
 from stand_common import home_canvas
 from stand_common import empareja2_catalog
 from stand_common.stack import game_config as stack_game_config, validate_config as validate_stack_config
+from stand_common import basket as basket_rules
 from stand_common.rulet4 import game_config as rulet4_game_config, validate_config as validate_rulet4_config
 from botocore.exceptions import ClientError
 from boto3.dynamodb.conditions import Key
@@ -71,7 +72,7 @@ catalog_table = dynamodb.Table(CATALOG_TABLE)
 prize_s3 = boto3.client("s3")
 
 # ========= CONST =========
-SUPPORTED_GAME_TYPES = {"EMPAREJA2", "T1MER", "RULET4", "L3TRAS", "SEMAFORO", "INFOCARDS", "IMPOSTOR", "STACK"}
+SUPPORTED_GAME_TYPES = {"EMPAREJA2", "T1MER", "RULET4", "L3TRAS", "SEMAFORO", "INFOCARDS", "IMPOSTOR", "STACK", "BASKET"}
 
 JOIN_CODE_MAX_ATTEMPTS = 10
 SETUP_REVIEW_SECTIONS = ("appearance", "configuration", "form", "questionnaire", "conditions", "prizes")
@@ -471,7 +472,7 @@ def _serialize_prize_catalog(item: dict) -> dict:
 
 
 def _stack_prize_settings(payload, item):
-    if item.get("gameType") == "STACK" and "stackPrizeProgram" in item:
+    if item.get("gameType") in ("STACK", "BASKET") and "stackPrizeProgram" in item:
         payload["prizeCatalog"] = {}
         payload["stackPrizeProgram"] = stack_prizes.program_view(
             stack_prizes.effective_program(dynamodb, item), item)
@@ -823,7 +824,7 @@ def _handle_get(event):
         if item.get("archivedAt"):
             return _resp(404, {"error": "GameNotFound", "gameId": game_id})
         if params.get("configuration") != "true" and not item.get("isActive", True) and not item.get("lifecycleState") and not (
-            item.get("gameType") == "STACK" and item.get("stackPrizeState") in ("closing", "closed")
+            item.get("gameType") in ("STACK", "BASKET") and item.get("stackPrizeState") in ("closing", "closed")
         ):
             return _resp(403, {"error": "GameInactive", "gameId": game_id})
 
@@ -840,7 +841,7 @@ def _handle_get(event):
         if params.get("configuration") == "true":
             payload["configuration"] = (item.get("type") or {}).get(item.get("gameType"), {})
             payload["rewardConditionsRevision"] = reward_conditions.revision(item.get("prizeCatalog") or {})
-        if "stackPrizeProgram" in item and item.get("gameType") == "STACK":
+        if "stackPrizeProgram" in item and item.get("gameType") in ("STACK", "BASKET"):
             payload["prizeCatalog"] = {}
         elif "prizeCatalog" in item:
             payload["prizeCatalog"] = _serialize_prize_catalog(item)
@@ -853,6 +854,8 @@ def _handle_get(event):
             payload["settings"] = {"impostor": (item.get("type") or {}).get("IMPOSTOR") or {}}
         elif (item.get("gameType") or "").upper() == "STACK":
             payload["game"]["type"] = {"STACK": stack_game_config(item)}
+        elif (item.get("gameType") or "").upper() == "BASKET":
+            payload["game"]["type"] = {"BASKET": basket_rules.game_config(item)}
         _stack_prize_settings(payload, item)
         return _resp(200, payload)
 
@@ -882,7 +885,7 @@ def _handle_get(event):
         if item.get("archivedAt"):
             return _resp(404, {"error": "GameNotFound", "gameName": game_name})
         if not item.get("isActive", True) and not item.get("lifecycleState") and not (
-            item.get("gameType") == "STACK" and item.get("stackPrizeState") in ("closing", "closed")
+            item.get("gameType") in ("STACK", "BASKET") and item.get("stackPrizeState") in ("closing", "closed")
         ):
             return _resp(403, {"error": "GameInactive", "gameName": game_name})
 
@@ -951,6 +954,8 @@ def _handle_get(event):
             payload["settings"] = {"impostor": (item.get("type") or {}).get("IMPOSTOR") or {}}
         elif game_type == "STACK":
             payload["game"]["type"] = {"STACK": stack_game_config(item)}
+        elif game_type == "BASKET":
+            payload["game"]["type"] = {"BASKET": basket_rules.game_config(item)}
         _stack_prize_settings(payload, item)
         return _resp(200, payload)
     
@@ -1003,7 +1008,7 @@ def _handle_get(event):
                 **({"archivedAt": it["archivedAt"]} if it.get("archivedAt") else {}),
                 **({"deletionStartedAt": it["deletionStartedAt"]} if it.get("deletionStartedAt") else {}),
                 **({"stackPrizeState": it.get("stackPrizeState", "open")}
-                   if it.get("gameType") == "STACK" else {}),
+                   if it.get("gameType") in ("STACK", "BASKET") else {}),
             }
             for it in items
         ],
@@ -1089,7 +1094,7 @@ def _handle_delete_player(event):
 
     if game_item.get("archivedAt") or game_item.get("lifecycleState") in ("closing", "inactive"):
         return _resp(409, {"error": "GameInactive"})
-    if game_item.get("gameType") == "STACK" and game_item.get("stackPrizeState") in ("closing", "closed"):
+    if game_item.get("gameType") in ("STACK", "BASKET") and game_item.get("stackPrizeState") in ("closing", "closed"):
         return _resp(409, {"error": "StackClosing", "detail": "The final ranking cannot be changed."})
 
     try:
@@ -1150,7 +1155,7 @@ def _handle_delete_player(event):
         values[":expectedActive"] = game_item["isActive"]
     else:
         conditions.append("attribute_not_exists(isActive)")
-    if game_item.get("gameType") == "STACK" and "stackPrizeProgram" in game_item:
+    if game_item.get("gameType") in ("STACK", "BASKET") and "stackPrizeProgram" in game_item:
         revision = game_item.get("stackPrizeRevision", 0)
         update_expression += ", stackPrizeRevision = :nextRevision"
         values[":nextRevision"] = revision + 1
@@ -1328,6 +1333,12 @@ def _handle_post(event):
             stack_config = validate_stack_config(settings.get("stack"))
         except ValueError as exc:
             return _resp(400, {"error": str(exc)})
+    if game_type == "BASKET":
+        settings = body.get("settings", {})
+        if not isinstance(settings, dict):
+            return _resp(400, {"error": "settings must be an object."})
+        if "basket" in settings and settings["basket"] != basket_rules.BASKET_CONFIG:
+            return _resp(400, {"error": "BASKET mechanics are fixed for configVersion '1'."})
 
     # Plan enforcement: FREE => only 1 game
     user_item = _get_user(owner_user_id)
@@ -1405,10 +1416,13 @@ def _handle_post(event):
             item["quizOrder"] = quiz_order
             item["quizQuestions"] = quiz_questions
 
-        if game_type in ("EMPAREJA2", "T1MER", "STACK"):
+        if game_type in ("EMPAREJA2", "T1MER", "STACK", "BASKET"):
             item["participantFields"] = participant_fields
         if game_type == "STACK":
             item["type"] = {"STACK": stack_config}
+            item["requiresValidation"] = False
+        if game_type == "BASKET":
+            item["type"] = {"BASKET": dict(basket_rules.BASKET_CONFIG)}
             item["requiresValidation"] = False
         item["kivly"] = {"enabled": False}
         
@@ -1471,11 +1485,14 @@ def _handle_put(event):
         return _resp(400, {"error": "settings must be an object."})
     if "stack" in settings and not isinstance(settings["stack"], dict):
         return _resp(400, {"error": "settings.stack must be an object."})
+    if "basket" in settings and not isinstance(settings["basket"], dict):
+        return _resp(400, {"error": "settings.basket must be an object."})
     empareja2_settings = settings.get("empareja2")
     prize_update = settings.get("prizeDelivered")
     l3tras_settings = settings.get("l3tras")
     impostor_settings = settings.get("impostor")
     stack_settings = settings.get("stack")
+    basket_settings = settings.get("basket")
     if "rulet4" in settings and not isinstance(settings["rulet4"], dict):
         return _resp(400, {"error": "settings.rulet4 must be an object."})
     rulet4_settings = settings.get("rulet4")
@@ -1503,6 +1520,7 @@ def _handle_put(event):
         and not l3tras_settings
         and not impostor_settings
         and stack_settings is None
+        and basket_settings is None
         and rulet4_settings is None
         and participant_fields is None
         and join_channel is None
@@ -1687,6 +1705,11 @@ def _handle_put(event):
             stack_config = validate_stack_config(stack_settings, base=stack_game_config(item))
         except ValueError as exc:
             return _resp(400, {"error": str(exc)})
+    if basket_settings is not None:
+        if (item.get("gameType") or "").upper() != "BASKET":
+            return _resp(400, {"error": "settings.basket is only valid for BASKET games."})
+        if basket_settings != basket_rules.BASKET_CONFIG:
+            return _resp(400, {"error": "BASKET mechanics are fixed for configVersion '1'."})
     access = None
     if join_channel is not None or play_mode is not None:
         try:

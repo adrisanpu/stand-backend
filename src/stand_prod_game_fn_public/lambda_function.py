@@ -12,6 +12,7 @@ from stand_common.stack import (
     response_status as stack_response_status,
     get_ranking as stack_ranking,
 )
+from stand_common import basket as basket_rules
 from botocore.exceptions import BotoCoreError, ClientError
 from boto3.dynamodb.conditions import Key
 from stand_common.utils import (
@@ -275,16 +276,25 @@ def _handle_get_game(event):
         payload["prizeCatalog"] = _public_prize_catalog(item)
     if game_type == "T1MER":
         payload["ranking"] = _t1mer_ranking(game_id, 10)
-    elif game_type == "STACK":
-        try:
-            payload["stackConfig"] = stack_game_config(item)
-        except ValueError:
-            return _resp(400, {"ok": False, "error": "InvalidStackConfig"})
+    elif game_type in ("STACK", "BASKET"):
+        if game_type == "STACK":
+            try:
+                payload["stackConfig"] = stack_game_config(item)
+            except ValueError:
+                return _resp(400, {"ok": False, "error": "InvalidStackConfig"})
+        else:
+            try:
+                payload["basketConfig"] = basket_rules.game_config(item)
+            except ValueError:
+                return _resp(400, {"ok": False, "error": "InvalidBasketConfig"})
+            payload["basketStartSnapshot"] = True
+            payload["basketFinishSupported"] = True
         payload["ranking"] = stack_ranking(
-            game_id, gp_table, 10, profile_pic_url_fn=_player_profile_pic_url,
+            game_id, gp_table, 10, profile_pic_url_fn=_player_profile_pic_url, game_type=game_type,
         )["results"]
-        payload["stackStartSnapshot"] = True
-        payload["stackFinishSupported"] = True
+        if game_type == "STACK":
+            payload["stackStartSnapshot"] = True
+            payload["stackFinishSupported"] = True
         if "stackPrizeProgram" in item:
             payload["prizeCatalog"] = {}
             payload["stackPrizeState"] = item.get("stackPrizeState", "open")
@@ -872,12 +882,13 @@ def _handle_score(event):
     meta = _get_game(game_id)
     if not meta:
         return _resp(404, {"ok": False, "error": "GameNotFound"})
-    closing_finish = (meta.get("gameType") == "STACK" and meta.get("stackPrizeState") == "closing"
+    closing_finish = (meta.get("gameType") in ("STACK", "BASKET")
+                      and meta.get("stackPrizeState") == "closing"
                       and body.get("action") == "finish")
     if not meta.get("isActive", True) and not closing_finish:
         return _resp(403, {"ok": False, "error": "GameInactive"})
     game_type = (meta.get("gameType") or "").upper()
-    if game_type not in ("T1MER", "STACK"):
+    if game_type not in ("T1MER", "STACK", "BASKET"):
         return _resp(400, {"ok": False, "error": "UnsupportedGameType"})
     # Participant score/attempts are mobile-only; the operator score endpoint is unaffected.
     if not _is_mobile_play(meta):
@@ -885,15 +896,16 @@ def _handle_score(event):
 
     player = _get_player(game_id, claims["playerId"])
     if not player:
-        return _resp(404 if game_type == "STACK" else 403, {"ok": False, "error": "PlayerNotFound"})
+        return _resp(404 if game_type in ("STACK", "BASKET") else 403,
+                     {"ok": False, "error": "PlayerNotFound"})
     kivly_registration.require_player(dynamo_r, meta, player)
 
-    if game_type == "STACK":
+    if game_type in ("STACK", "BASKET"):
         if body.get("action") != "finish":
             game_forms.require(meta, player, "after_registration")
         allowed = {"gameId", "playerToken", "action", "attemptId"}
         if body.get("action") == "finish":
-            allowed.add("placements")
+            allowed.add("shots" if game_type == "BASKET" else "placements")
         if set(body) - allowed:
             return _resp(400, {"ok": False, "error": "InvalidStackFields"})
         payload = {
@@ -903,7 +915,8 @@ def _handle_score(event):
             "attemptId": body.get("attemptId"),
         }
         if body.get("action") == "finish":
-            payload["placements"] = body.get("placements")
+            replay_field = "shots" if game_type == "BASKET" else "placements"
+            payload[replay_field] = body.get(replay_field)
         result = _invoke_score_payload(payload)
         return _resp(stack_response_status(result), _json_sanitize(result))
     if timer is None or score is None:
@@ -1140,11 +1153,13 @@ def _impostor_assignment_from_player(meta: dict, player: dict, game_id: str) -> 
 
 def _player_response(meta: dict, player: dict, game_id: str, player_id: int, token: str):
     """Shared PlayerResponse: {ok, gameId, gameType, playerToken, assignment, prizes}."""
-    managed_result = (("stackPrizeProgram" in meta or "prizeProgram" in get_game_type_blob(player, "STACK").get("attempt", {}))
-                      and get_game_type_blob(player, "STACK").get("attempt", {}).get("status") == "finished")
+    game_type = (meta.get("gameType") or "").upper()
+    managed_result = (game_type in ("STACK", "BASKET")
+                      and ("stackPrizeProgram" in meta
+                           or "prizeProgram" in get_game_type_blob(player, game_type).get("attempt", {}))
+                      and get_game_type_blob(player, game_type).get("attempt", {}).get("status") == "finished")
     if not managed_result:
         kivly_registration.require_player(dynamo_r, meta, player)
-    game_type = (meta.get("gameType") or "").upper()
     if game_type == "EMPAREJA2":
         assignment = _empareja2_assignment_from_player(player)
         prizes = _empareja2_prizes(player, game_id, player_id)
@@ -1159,6 +1174,11 @@ def _player_response(meta: dict, player: dict, game_id: str, player_id: int, tok
             return _resp(403, {"ok": False, "error": "GameInactive"})
         assignment = stack_public_assignment(player, gp_table, _player_profile_pic_url)
         prizes = _stack_prizes(meta, player, assignment.get("rank"))
+    elif game_type == "BASKET":
+        if not meta.get("isActive", True) and meta.get("stackPrizeState") not in ("closing", "closed"):
+            return _resp(403, {"ok": False, "error": "GameInactive"})
+        assignment = basket_rules.public_assignment(player, gp_table, _player_profile_pic_url)
+        prizes = []
     elif game_type == "RULET4":
         assignment = rulet4_assignment(player, _player_display_label(player), _player_profile_pic_url(player))
         prizes = []
@@ -1197,12 +1217,12 @@ def _player_response(meta: dict, player: dict, game_id: str, player_id: int, tok
         payload["prizeUnavailable"] = prize_inventory.native_unavailable(dynamo_r, meta, player)
     if "prizeCatalog" in meta:
         payload["prizeCatalog"] = _public_prize_catalog(meta)
-    if game_type == "STACK" and "stackPrizeProgram" in meta:
+    if game_type in ("STACK", "BASKET") and "stackPrizeProgram" in meta:
         payload["stackPrizes"] = stack_prizes.public_awards(
             dynamo_r, meta, player,
             lambda aid: issue_prize_token(game_id, player_id, "a", PLAYER_TOKEN_SECRET, award_id=aid),
         )
-        if meta.get("lifecycleState") or "prizeProgram" in get_game_type_blob(player, "STACK").get("attempt", {}):
+        if meta.get("lifecycleState") or "prizeProgram" in get_game_type_blob(player, game_type).get("attempt", {}):
             payload["prizes"] = []
     elif meta.get("lifecycleState") or prize_inventory.enabled() or (game_type in mobile_gameplay.TYPES and meta.get("prizeCatalog")):
         awards = [row for row in stack_prizes.records(dynamo_r, game_id)

@@ -169,7 +169,10 @@ def storefront(value):
 
 def legacy_program(meta):
     catalog, rules = [], []
-    for slot, condition in (("ranking", "top_finish"), ("raffle", "raffle")):
+    slots = (("ranking", "top_finish"),) if (meta.get("gameType") or "").upper() == "BASKET" else (
+        ("ranking", "top_finish"), ("raffle", "raffle"),
+    )
+    for slot, condition in slots:
         prize = (meta.get("prizeCatalog") or {}).get(slot)
         if not prize or not prize.get("name"):
             continue
@@ -182,7 +185,7 @@ def legacy_program(meta):
         if slot == "ranking":
             rule["topX"] = prize.get("topX", 3)
         rules.append(rule)
-    reward = meta.get("kivlyReward")
+    reward = None if (meta.get("gameType") or "").upper() == "BASKET" else meta.get("kivlyReward")
     if reward:
         catalog.append({"id": "legacy_kivly", "source": "kivly", "name": reward["name"],
                         "stockTotal": 1000,
@@ -241,6 +244,9 @@ def upgrade_program(raw):
 
 
 def validate_program(raw, meta, conn, rewards, raffles_enabled, shared_catalog=None):
+    game_type = (meta.get("gameType") or "").upper()
+    allowed_conditions = ({"score", "top_finish", "top_final"}
+                          if game_type == "BASKET" else CONDITIONS)
     if (not isinstance(raw, dict) or set(raw) - {"version", "catalog", "rules", "storefrontUrl", "deliveryChannel"}
             or not {"version", "catalog", "rules", "storefrontUrl"} <= set(raw)):
         raise PrizeError("InvalidStackPrizeProgram", 400)
@@ -293,6 +299,8 @@ def validate_program(raw, meta, conn, rewards, raffles_enabled, shared_catalog=N
             if shared:
                 value["sharedPrizeId"] = shared_id
         elif value["source"] == "kivly":
+            if game_type == "BASKET":
+                raise PrizeError("InvalidStackPrizeSource", 400)
             if set(prize) - {"id", "source", "name", "rewardId", "locationId", "stockTotal", "imageUrl", "imageKey"}:
                 raise PrizeError("InvalidStackPrize", 400)
             if "imageKey" in prize:
@@ -323,7 +331,7 @@ def validate_program(raw, meta, conn, rewards, raffles_enabled, shared_catalog=N
     for rule in raw["rules"]:
         if (not isinstance(rule, dict) or not isinstance(rule.get("id"), str)
                 or not ID.fullmatch(rule["id"]) or rule["id"] in rule_ids
-                or not isinstance(rule.get("condition"), str) or rule["condition"] not in CONDITIONS
+                or not isinstance(rule.get("condition"), str) or rule["condition"] not in allowed_conditions
                 or set(rule) - {"id", "condition", "topX", "groups", "scoreOperator",
                                 "scoreValue", "scoreMaxValue"}):
             raise PrizeError("InvalidStackPrizeRule", 400)
@@ -373,6 +381,14 @@ def validate_program(raw, meta, conn, rewards, raffles_enabled, shared_catalog=N
     return result
 
 
+def _validate_basket_program(program):
+    if (any(prize.get("source") != "stand" for prize in program.get("catalog", []))
+            or any(rule.get("condition") not in {"score", "top_finish", "top_final"}
+                   for rule in program.get("rules", []))):
+        raise PrizeError("InvalidBasketPrizeProgram", 400)
+    return program
+
+
 def image_key(prize, meta=None):
     if prize.get("source") == "kivly" and "imageKey" not in prize:
         return None
@@ -405,6 +421,9 @@ def program_view(program, meta=None):
 
 def effective_program(dynamo, meta, program=None):
     program = upgrade_program(program or meta.get("stackPrizeProgram") or legacy_program(meta))
+    if (meta.get("gameType") or "").upper() == "BASKET":
+        _validate_basket_program(program)
+        return {**program, "storefrontUrl": ""}
     conn = registration.connection(dynamo, meta["ownerUserId"])
     return {**program, "storefrontUrl": resolved_storefront(program, conn)}
 
@@ -530,6 +549,8 @@ def award_rows(meta, player, program, conditions, rank=None, score=None):
 
 
 def award_units(meta, player, rule, prize, quantity, job_id=None):
+    if (meta.get("gameType") or "").upper() == "BASKET" and prize.get("source") != "stand":
+        raise PrizeError("InvalidBasketPrizeSource", 400)
     if (type(quantity) not in (int, Decimal)
             or (isinstance(quantity, Decimal) and not quantity.is_finite())
             or quantity != int(quantity) or not 0 <= quantity <= 10):
@@ -544,7 +565,7 @@ def award_units(meta, player, rule, prize, quantity, job_id=None):
                "condition": rule["condition"], "prize": prize, "createdAt": _iso_now(),
                "ownerUserId": meta["ownerUserId"],
                "state": "available" if prize["source"] == "stand" else "queued"}
-        legacy_blob = get_game_type_blob(player, "STACK")
+        legacy_blob = get_game_type_blob(player, meta.get("gameType", "STACK"))
         if prize["id"] == "legacy_ranking" and legacy_blob.get("rankingPrizeDelivered"):
             row["state"] = "delivered"
         if prize["id"] == "legacy_raffle" and legacy_blob.get("prizeDelivered"):
@@ -574,7 +595,7 @@ def allocation_id(job_id, player_id, rule_id):
 
 def legacy_reward_reservations(dynamo, meta, player, units):
     operations = []
-    if "prizeProgram" in get_game_type_blob(player, "STACK").get("attempt", {}):
+    if "prizeProgram" in get_game_type_blob(player, meta.get("gameType", "STACK")).get("attempt", {}):
         return operations
     for row in units:
         if row["prize"]["id"] != "legacy_kivly":
@@ -604,6 +625,8 @@ def legacy_reward_reservations(dynamo, meta, player, units):
 
 def allocate_rule(dynamo, meta, player, program, rule, job_id, rank=None, existing_records=None, score=None, _attempt=0):
     program = upgrade_program(program)
+    if (meta.get("gameType") or "").upper() == "BASKET":
+        _validate_basket_program(program)
     rule = next(r for r in program["rules"] if r["id"] == rule["id"])
     if rule["condition"] == "score" and not score_matches(rule, score):
         return
@@ -736,26 +759,33 @@ def allocate_rule(dynamo, meta, player, program, rule, job_id, rank=None, existi
             enqueue(row)
 
 
-def start(dynamo, meta, player, attempt):
+def start(dynamo, meta, player, attempt, *, game_type="STACK"):
     if meta.get("stackPrizeState", "open") != "open" or stack_auto_close.starts_closed(meta):
         raise PrizeError("StackClosing")
+    if game_type not in ("STACK", "BASKET") or game_type != (meta.get("gameType") or "").upper():
+        raise PrizeError("UnsupportedGameType", 400)
     if "stackPrizeProgram" in meta:
-        attempt = {**attempt, "prizeProgram": upgrade_program(meta["stackPrizeProgram"])}
+        program = upgrade_program(meta["stackPrizeProgram"])
+        if game_type == "BASKET":
+            _validate_basket_program(program)
+        attempt = {**attempt, "prizeProgram": program}
     op = {"Update": {"TableName": os.environ["GAMEPLAYER_TABLE"],
         "Key": {"gameId": meta["gameId"], "playerId": player["playerId"]},
         "UpdateExpression": "SET #t.#g.#a = :attempt",
         "ConditionExpression": "attribute_exists(playerId) AND attribute_not_exists(#t.#g.#a)",
-        "ExpressionAttributeNames": {"#t": "type", "#g": "STACK", "#a": "attempt"},
+        "ExpressionAttributeNames": {"#t": "type", "#g": game_type, "#a": "attempt"},
         "ExpressionAttributeValues": {":attempt": attempt}}}
     transact(dynamo, [game_update(meta, "", {":active": True},
                                   extra=" AND isActive = :active"), op])
 
 
-def finish(dynamo, meta, player, final_attempt, score):
+def finish(dynamo, meta, player, final_attempt, score, *, game_type="STACK"):
     if meta.get("stackPrizeState") == "closed":
         raise PrizeError("StackClosed")
+    if game_type not in ("STACK", "BASKET") or game_type != (meta.get("gameType") or "").upper():
+        raise PrizeError("UnsupportedGameType", 400)
     gp = dynamo.Table(os.environ["GAMEPLAYER_TABLE"])
-    ranking = get_ranking(meta["gameId"], gp, None)["results"]
+    ranking = get_ranking(meta["gameId"], gp, None, game_type=game_type)["results"]
     candidate = {"playerId": int(player["playerId"]), "score": score,
                  "finishedAt": final_attempt["finishedAt"]}
     ranking = sorted([r for r in ranking if r["playerId"] != candidate["playerId"]] + [candidate],
@@ -763,6 +793,8 @@ def finish(dynamo, meta, player, final_attempt, score):
     rank = next(i for i, row in enumerate(ranking, 1) if row["playerId"] == candidate["playerId"])
     snapshot = final_attempt.get("prizeProgram")
     program = upgrade_program(snapshot) if snapshot is not None else None
+    if game_type == "BASKET" and program is not None:
+        _validate_basket_program(program)
     values = {":attempt": final_attempt, ":score": score, ":rank": rank,
               ":now": final_attempt["finishedAt"], ":started": "started",
               ":id": final_attempt["attemptId"]}
@@ -770,7 +802,7 @@ def finish(dynamo, meta, player, final_attempt, score):
         "Key": {"gameId": meta["gameId"], "playerId": player["playerId"]},
         "UpdateExpression": "SET #t.#g.#a = :attempt, #t.#g.score = :score, #t.#g.scoreUpdatedAt = :now, #t.#g.rankAtFinish = :rank",
         "ConditionExpression": "#t.#g.#a.#s = :started AND #t.#g.#a.attemptId = :id AND attribute_not_exists(#t.#g.score)",
-        "ExpressionAttributeNames": {"#t": "type", "#g": "STACK", "#a": "attempt", "#s": "status"},
+        "ExpressionAttributeNames": {"#t": "type", "#g": game_type, "#a": "attempt", "#s": "status"},
         "ExpressionAttributeValues": values}}
     operations = [game_update(meta, ""), op]
     task = None
@@ -791,8 +823,11 @@ def finish(dynamo, meta, player, final_attempt, score):
 
 
 def job(meta, condition, winner_ids):
+    program = upgrade_program(meta.get("stackPrizeProgram") or legacy_program(meta))
+    if (meta.get("gameType") or "").upper() == "BASKET":
+        _validate_basket_program(program)
     return {"gameId": meta["gameId"], "id": "job_" + uuid.uuid4().hex, "kind": "grant",
-            "program": upgrade_program(meta.get("stackPrizeProgram") or legacy_program(meta)), "condition": condition,
+            "program": program, "condition": condition,
             "winners": winner_ids, "ownerUserId": meta["ownerUserId"], "work": "pending", "dueAt": 0}
 
 
@@ -805,7 +840,9 @@ def close(dynamo, meta, excluded, *, expire_pending=False):
         raise PrizeError("StackClosingStarted")
     cycle = meta.get("closeCycle")
     all_players = players(dynamo, meta["gameId"])
-    pending = [p for p in all_players if get_game_type_blob(p, "STACK").get("attempt", {}).get("status") == "started"]
+    game_type = (meta.get("gameType") or "STACK").upper()
+    pending = [p for p in all_players
+               if get_game_type_blob(p, game_type).get("attempt", {}).get("status") == "started"]
     pending_ids = {int(p["playerId"]) for p in pending}
     if expire_pending:
         excluded = pending_ids
@@ -814,12 +851,13 @@ def close(dynamo, meta, excluded, *, expire_pending=False):
     for player in pending:
         if int(player["playerId"]) not in excluded:
             continue
+        expired_status = "expired" if game_type == "BASKET" else "excluded"
         op = {"Update": {"TableName": os.environ["GAMEPLAYER_TABLE"],
             "Key": {"gameId": meta["gameId"], "playerId": player["playerId"]},
             "UpdateExpression": "SET #t.#g.#a.#s = :excluded",
             "ConditionExpression": "#t.#g.#a.#s = :started",
-            "ExpressionAttributeNames": {"#t": "type", "#g": "STACK", "#a": "attempt", "#s": "status"},
-            "ExpressionAttributeValues": {":excluded": "excluded", ":started": "started"}}}
+            "ExpressionAttributeNames": {"#t": "type", "#g": game_type, "#a": "attempt", "#s": "status"},
+            "ExpressionAttributeValues": {":excluded": expired_status, ":started": "started"}}}
         transact(dynamo, [game_update(meta, ""), op])
         meta = dynamo.Table(os.environ["GAMES_TABLE"]).get_item(
             Key={"gameId": meta["gameId"]}, ConsistentRead=True)["Item"]
@@ -827,7 +865,9 @@ def close(dynamo, meta, excluded, *, expire_pending=False):
             return
     if pending_ids - set(excluded):
         return
-    ranking = get_ranking(meta["gameId"], dynamo.Table(os.environ["GAMEPLAYER_TABLE"]), None)["results"]
+    ranking = get_ranking(
+        meta["gameId"], dynamo.Table(os.environ["GAMEPLAYER_TABLE"]), None, game_type=game_type,
+    )["results"]
     chunks = [ranking[index:index + 100] for index in range(0, len(ranking), 100)] or [[]]
     for index, chunk in enumerate(chunks):
         task = job(meta, "top_final", [{"playerId": r["playerId"], "rank": r["rank"], "score": r["score"]}
@@ -867,6 +907,8 @@ def email_delivery_state(award):
 
 def wallet_link(dynamo, meta, player):
     from stand_common import game_forms
+    if (meta.get("gameType") or "").upper() == "BASKET":
+        return None
     if game_forms.pending(meta, player, "prize"):
         return None
     membership = (player.get("kivly") or {}).get("membership") or {}
@@ -900,6 +942,8 @@ def public_awards(dynamo, meta, player, issue_token):
     channel = "wallet"
     closing = meta.get("lifecycleState") == "closing"
     program = meta.get("stackPrizeProgram") or legacy_program(meta)
+    if (meta.get("gameType") or "").upper() == "BASKET":
+        _validate_basket_program(upgrade_program(program))
     player_id = int(player["playerId"])
     pending = any(
         row.get("kind") == "grant" and row.get("work") == "pending" and not row.get("closure")
@@ -908,8 +952,9 @@ def public_awards(dynamo, meta, player, issue_token):
     ) or any(a["state"] == "queued" for a in awards)
     return {"awards": awards, "walletUrl": wallet_link(dynamo, meta, player), "deliveryChannel": channel,
             "inventoryReasons": reasons, "pending": pending,
-            "walletExpected": bool((player.get("kivly") or {}).get("membership")) or any(
-                p["source"] == "kivly" for p in program["catalog"]),
+            "walletExpected": False if (meta.get("gameType") or "").upper() == "BASKET" else (
+                bool((player.get("kivly") or {}).get("membership")) or any(
+                    p["source"] == "kivly" for p in program["catalog"])),
             "state": "closing" if closing else meta.get("stackPrizeState", "open"),
             "finalPrizesPending": (closing or meta.get("stackPrizeState") != "closed") and any(
                 r["condition"] == "top_final" for r in program["rules"])}
@@ -1069,13 +1114,16 @@ def _release_inventory(dynamo, meta, rows):
 
 def reassign_ranking(dynamo, meta):
     """After a removal, give live top_finish prizes to players who moved into the top."""
-    if meta.get("gameType") != "STACK" or meta.get("stackPrizeState", "open") != "open":
+    game_type = (meta.get("gameType") or "").upper()
+    if game_type not in ("STACK", "BASKET") or meta.get("stackPrizeState", "open") != "open":
         return None
     program = upgrade_program(meta.get("stackPrizeProgram") or legacy_program(meta))
     rules = [r for r in program["rules"] if r["condition"] == "top_finish"]
     if not rules:
         return None
-    ranking = get_ranking(meta["gameId"], dynamo.Table(os.environ["GAMEPLAYER_TABLE"]), None)["results"]
+    ranking = get_ranking(
+        meta["gameId"], dynamo.Table(os.environ["GAMEPLAYER_TABLE"]), None, game_type=game_type,
+    )["results"]
     awarded = {(int(r["playerId"]), r.get("ruleId")) for r in records(dynamo, meta["gameId"])
                if r.get("id", "").startswith("award_")}
     winners = [{"playerId": row["playerId"], "rank": row["rank"], "score": row["score"]}

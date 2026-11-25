@@ -88,15 +88,15 @@ def display_name(player: dict) -> str:
     return f"Jugador {player.get('playerId', '')}"
 
 
-def public_assignment(player: dict, gp_table=None, profile_pic_url_fn=None) -> dict:
-    blob = get_game_type_blob(player, "STACK")
+def public_assignment(player: dict, gp_table=None, profile_pic_url_fn=None, *, game_type="STACK") -> dict:
+    blob = get_game_type_blob(player, game_type)
     attempt = blob.get("attempt")
     email = (player.get("email") or "").strip()
     display = (player.get("username") or "").strip() or (
         mask_email(email) if email else f"Jugador {player.get('playerId', '')}"
     )
     result = {
-        "gameType": "STACK",
+        "gameType": game_type,
         "playerId": player.get("playerId"),
         "displayName": display,
         "attempt": None,
@@ -112,7 +112,7 @@ def public_assignment(player: dict, gp_table=None, profile_pic_url_fn=None) -> d
             result["attempt"]["finishedAt"] = attempt["finishedAt"]
     if blob.get("score") is not None:
         result["score"] = blob["score"]
-        result["rank"] = player_rank(player["gameId"], player["playerId"], gp_table) if gp_table else None
+        result["rank"] = player_rank(player["gameId"], player["playerId"], gp_table, game_type=game_type) if gp_table else None
         if blob.get("scoreUpdatedAt"):
             result["scoreUpdatedAt"] = blob["scoreUpdatedAt"]
     return result
@@ -168,7 +168,7 @@ def replay(placements: list, snapshot: dict) -> tuple[int, float, str]:
 
 
 def get_ranking(game_id: str, gp_table, limit: int | None = 10,
-                profile_pic_url_fn=None) -> dict:
+                profile_pic_url_fn=None, *, game_type="STACK") -> dict:
     """Read every page before sorting; never limit the candidate set by player ID."""
     entries, last = [], None
     while True:
@@ -177,7 +177,7 @@ def get_ranking(game_id: str, gp_table, limit: int | None = 10,
             kwargs["ExclusiveStartKey"] = last
         page = gp_table.query(**kwargs)
         for player in page.get("Items") or []:
-            blob = get_game_type_blob(player, "STACK")
+            blob = get_game_type_blob(player, game_type)
             attempt = blob.get("attempt") or {}
             score, pid = blob.get("score"), player.get("playerId")
             if (isinstance(score, bool) or not isinstance(score, (int, Decimal)) or
@@ -203,9 +203,11 @@ def get_ranking(game_id: str, gp_table, limit: int | None = 10,
     return {"ok": True, "results": results}
 
 
-def player_rank(game_id: str, player_id: int, gp_table) -> int | None:
+def player_rank(game_id: str, player_id: int, gp_table, *, game_type="STACK") -> int | None:
     try:
-        return next((entry["rank"] for entry in get_ranking(game_id, gp_table, None)["results"]
+        return next((entry["rank"] for entry in get_ranking(
+            game_id, gp_table, None, game_type=game_type,
+        )["results"]
                      if entry["playerId"] == player_id), None)
     except Exception as exc:
         # Ranking is a separate multi-item read, not part of the atomic finish.
@@ -228,6 +230,13 @@ def response_status(result: dict) -> int:
         "StackPrizeConflict": 503,
         "StackClosing": 409,
         "StackClosed": 409,
+        "AttemptTooEarly": 409,
+        "AttemptExpired": 409,
+        "AttemptAlreadyStarted": 409,
+        "InvalidShots": 400,
+        "InvalidBasketConfig": 400,
+        "InvalidBasketFields": 400,
+        "InvalidBasketAction": 400,
         "InvalidStackConfig": 400,
         "KivlyMembershipRequired": 403,
         "KivlyDuplicateParticipation": 409,

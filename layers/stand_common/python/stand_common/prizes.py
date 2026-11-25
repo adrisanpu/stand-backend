@@ -11,7 +11,7 @@ MAX_PNG_DECODED_BYTES = 64 * 1024 * 1024
 PRIZE_IMAGE_URL_TTL = 3600
 
 VALIDATION_PRIZE_GAMES = frozenset({"EMPAREJA2", "CUPIDO", "SEMAFORO", "L3TRAS"})
-RANKING_PRIZE_GAMES = frozenset({"T1MER", "STACK"})
+RANKING_PRIZE_GAMES = frozenset({"T1MER", "STACK", "BASKET"})
 PRIZE_SLOTS = frozenset({"validation", "ranking", "raffle"})
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _PRIZE_KEY_RE = re.compile(
@@ -31,7 +31,7 @@ def allowed_prize_slots(game_type: str, raffles_enabled: bool) -> set[str]:
         slots.add("validation")
     if game_type in RANKING_PRIZE_GAMES:
         slots.add("ranking")
-    if raffles_enabled:
+    if raffles_enabled and game_type != "BASKET":
         slots.add("raffle")
     return slots
 
