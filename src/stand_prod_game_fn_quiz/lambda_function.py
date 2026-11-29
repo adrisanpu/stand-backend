@@ -106,6 +106,12 @@ def _get_quiz_meta(game_id: str):
     return item.get("quizOrder", []) or [], item.get("quizQuestions", {}) or {}, item
 
 
+def _is_game_owner(event: dict, game: dict) -> bool:
+    claims = (event.get("requestContext") or {}).get("authorizer") or {}
+    claims = (claims.get("jwt") or {}).get("claims") or claims.get("claims") or {}
+    return bool(claims.get("sub") and claims["sub"] == game.get("ownerUserId"))
+
+
 def _prepare_quiz_for_existing_players(game_id: str, game_type_upper: str):
     if not game_type_upper:
         raise ValueError("Missing gameType")
@@ -253,6 +259,8 @@ def lambda_handler(event, context):
             quiz_order, quiz_questions, meta = _get_quiz_meta(game_id)
             if not meta:
                 return _resp(404, {"ok": False, "error": "GameNotFound"})
+            if not _is_game_owner(event, meta):
+                return _resp(403, {"ok": False, "error": "Forbidden"})
 
             game_type = (meta.get("gameType") or "").upper() or "UNKNOWN"
             gk = game_type.upper()

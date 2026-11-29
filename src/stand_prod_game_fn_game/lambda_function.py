@@ -2,6 +2,7 @@ import os
 import json
 import random
 import uuid
+import secrets
 from decimal import Decimal
 from datetime import datetime, timezone
 
@@ -1378,7 +1379,7 @@ def _handle_post(event):
             return _resp(500, {"error": "GameNameCheckFailed", "detail": str(e)})
 
     now = _iso_now()
-    max_players = 25 if not is_pro else 9999
+    max_players = 25 if not is_pro else 9000
 
     # Generate unique join code (gameId) with retries
     game_id = None
@@ -1394,6 +1395,10 @@ def _handle_post(event):
             "gameName": game_name or None,
             "isActive": True,
             "maxPlayers": max_players,
+            "validationCodes": {},
+            "validationCodesInitialized": True,
+            "validationCodeCounter": 0,
+            "validationCodeOffset": secrets.randbelow(9000),
             "playersCount": 0,
             "validatedCount": 0,
             "raffleWinners": [],
@@ -1432,7 +1437,11 @@ def _handle_post(event):
                 ConditionExpression="attribute_not_exists(gameId)",
             )
             game_id = candidate
-            return _resp(201, {"message": "Game created successfully", "game": item})
+            public_item = {
+                key: value for key, value in item.items()
+                if key not in {"validationCodes", "validationCodesInitialized", "validationCodeCounter", "validationCodeOffset"}
+            }
+            return _resp(201, {"message": "Game created successfully", "game": public_item})
         except ClientError as e:
             code = e.response["Error"]["Code"]
             if code == "ConditionalCheckFailedException":
@@ -2114,6 +2123,8 @@ def _handle_put(event):
         attrs = item
     if isinstance(attrs, dict):
         attrs = {**attrs, **resolve_game_access(attrs)}
+        attrs = {key: value for key, value in attrs.items()
+                 if key not in {"validationCodes", "validationCodesInitialized", "validationCodeCounter", "validationCodeOffset"}}
     payload = {"ok": True, "message": "Game updated successfully", "game": attrs}
     if prize_catalog_supplied:
         attrs = {**attrs, "prizeCatalog": prepared_prize_catalog}

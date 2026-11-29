@@ -819,19 +819,20 @@ def _t1mer_assignment_from_player(player: dict) -> dict:
     return out
 
 
-def _invoke_score_store(game_id: str, player_id: int, timer, score) -> dict:
+def _invoke_score_store(game_id: str, player_id: int, timer, score, player_token) -> dict:
     return _invoke_score_payload({
         "gameId": game_id,
         "playerId": player_id,
         "timer": timer,
         "score": score,
-    })
+    }, player_token)
 
 
-def _invoke_score_payload(payload: dict) -> dict:
+def _invoke_score_payload(payload: dict, player_token) -> dict:
     event = {
         "requestContext": {"http": {"method": "POST"}},
         "body": json.dumps(payload, ensure_ascii=False),
+        "playerToken": player_token,
     }
     resp = lambda_client.invoke(
         FunctionName=SCORE_LAMBDA,
@@ -917,12 +918,12 @@ def _handle_score(event):
         if body.get("action") == "finish":
             replay_field = "shots" if game_type == "BASKET" else "placements"
             payload[replay_field] = body.get(replay_field)
-        result = _invoke_score_payload(payload)
+        result = _invoke_score_payload(payload, player_token)
         return _resp(stack_response_status(result), _json_sanitize(result))
     if timer is None or score is None:
         return _resp(400, {"ok": False, "error": "MissingFields"})
     game_forms.require(meta, player, "after_registration")
-    result = _invoke_score_store(game_id, claims["playerId"], timer, score)
+    result = _invoke_score_store(game_id, claims["playerId"], timer, score, player_token)
     status = 200 if result.get("ok") else 400
     return _resp(status, _json_sanitize(result))
 

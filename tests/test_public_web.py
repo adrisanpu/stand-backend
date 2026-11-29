@@ -836,7 +836,7 @@ def test_public_score_happy():
     body = json.loads(resp["body"])
     assert body["ok"] is True
     assert body["rank"] == 1
-    mock_inv.assert_called_once_with("ABCDEF", 2, "10.100", 100)
+    mock_inv.assert_called_once_with("ABCDEF", 2, "10.100", 100, token)
 
 
 def test_redeem_validation_happy(monkeypatch):

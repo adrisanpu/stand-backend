@@ -1,6 +1,6 @@
 import os
-import random
 import re
+import secrets
 import time
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -30,8 +30,101 @@ dynamo_r = boto3.resource("dynamodb")
 games_table = dynamo_r.Table(GAMES_TABLE)
 gp_table = dynamo_r.Table(GAMEPLAYER_TABLE)
 
-def _code4() -> int:
-    return random.randint(1000, 9999)
+class ValidationCodeExhausted(Exception):
+    pass
+
+
+def _ensure_validation_code_registry(game_id: str) -> int:
+    game = games_table.get_item(Key={"gameId": game_id}, ConsistentRead=True).get("Item")
+    if not game:
+        raise ValueError("Game not found while allocating validation code")
+    if game.get("validationCodesInitialized"):
+        return int(game.get("validationCodeOffset", 0))
+
+    used_codes = {}
+    last = None
+    while True:
+        kwargs = {
+            "KeyConditionExpression": Key("gameId").eq(game_id),
+            "ProjectionExpression": "gameId, playerId, validationCode",
+            "ConsistentRead": True,
+        }
+        if last:
+            kwargs["ExclusiveStartKey"] = last
+        response = gp_table.query(**kwargs)
+        for player in response.get("Items") or []:
+            code = player.get("validationCode")
+            if code is not None:
+                used_codes[str(int(code))] = True
+        last = response.get("LastEvaluatedKey")
+        if not last:
+            break
+
+    try:
+        games_table.update_item(
+            Key={"gameId": game_id},
+            UpdateExpression=(
+                "SET validationCodes = :codes, validationCodesInitialized = :ready, "
+                "validationCodeCounter = if_not_exists(validationCodeCounter, :zero), "
+                "validationCodeOffset = if_not_exists(validationCodeOffset, :offset)"
+            ),
+            ExpressionAttributeValues={
+                ":codes": used_codes,
+                ":ready": True,
+                ":zero": 0,
+                ":offset": secrets.randbelow(9000),
+            },
+            ConditionExpression="attribute_not_exists(validationCodesInitialized)",
+        )
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+    initialized = games_table.get_item(Key={"gameId": game_id}, ConsistentRead=True).get("Item") or {}
+    if not initialized.get("validationCodesInitialized"):
+        raise RuntimeError("Validation code registry initialization failed")
+    return int(initialized.get("validationCodeOffset", 0))
+
+
+def _code4(game_id: str) -> int:
+    offset = _ensure_validation_code_registry(game_id)
+    for _ in range(9000):
+        try:
+            response = games_table.update_item(
+                Key={"gameId": game_id},
+                UpdateExpression="SET validationCodeCounter = validationCodeCounter + :one",
+                ExpressionAttributeValues={":one": 1},
+                ConditionExpression=GAME_MUTABLE_CONDITION,
+                ReturnValues="UPDATED_NEW",
+            )
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                raise RuntimeError("Game unavailable while allocating validation code") from e
+            raise
+
+        counter = int(response["Attributes"]["validationCodeCounter"])
+        candidate = 1000 + ((offset + counter - 1) % 9000)
+        try:
+            games_table.update_item(
+                Key={"gameId": game_id},
+                UpdateExpression="SET #codes.#code = :used",
+                ExpressionAttributeNames={"#codes": "validationCodes", "#code": str(candidate)},
+                ExpressionAttributeValues={":used": True},
+                ConditionExpression="attribute_exists(gameId) AND attribute_not_exists(#codes.#code)",
+            )
+            return candidate
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+    raise ValidationCodeExhausted
+
+
+def _release_validation_code(game_id: str, code: int) -> None:
+    games_table.update_item(
+        Key={"gameId": game_id},
+        UpdateExpression="REMOVE #codes.#code",
+        ExpressionAttributeNames={"#codes": "validationCodes", "#code": str(code)},
+        ConditionExpression="attribute_exists(#codes.#code)",
+    )
 
 def _get_game_meta(game_id: str) -> dict | None:
     resp = games_table.get_item(Key={"gameId": game_id}, ConsistentRead=True)
@@ -412,12 +505,18 @@ def _handle_web_assign(event: dict) -> dict:
 
     for _ in range(6):
         new_pid = int(_get_last_player_id(game_id)) + 1
+        try:
+            code = _code4(game_id)
+        except ValidationCodeExhausted:
+            if not email:
+                _rollback_player_slot(game_id, now)
+            return {"ok": False, "reason": "validation_code_limit_reached"}
         base_item = {
             "gameId": game_id,
             "playerId": new_pid,
             "joinedAt": now,
             "validated": False,
-            "validationCode": _code4(),
+            "validationCode": code,
         }
         if email:
             base_item["email"] = email
@@ -448,6 +547,7 @@ def _handle_web_assign(event: dict) -> dict:
                 "validationCode": base_item["validationCode"],
             })
         except RuntimeError:
+            _release_validation_code(game_id, code)
             if not email:
                 try:
                     _rollback_player_slot(game_id, now)
@@ -465,10 +565,13 @@ def _handle_web_assign(event: dict) -> dict:
             if email:
                 outcome = _put_verified_player(verified_table, verified_record, base_item, max_players, now)
                 if outcome == "collision":
+                    _release_validation_code(game_id, code)
                     continue
                 if outcome == "full":
+                    _release_validation_code(game_id, code)
                     return {"ok": False, "reason": "player_limit_reached", "maxPlayers": max_players}
                 if outcome in ("exists", "identity_exists"):
+                    _release_validation_code(game_id, code)
                     # Another confirmation won the same identity; recover it without reserving another slot.
                     winner = (kivly_participation.existing_player(dynamo_r, game_id, membership)
                               if outcome == "identity_exists" else
@@ -508,19 +611,20 @@ def _handle_web_assign(event: dict) -> dict:
             if email:
                 raise
             if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                _release_validation_code(game_id, code)
                 continue
             if not email:
-                if not email:
-                    try:
-                        _rollback_player_slot(game_id, now)
-                    except Exception as re:
-                        log("assign_playersCount_rollback_failed", {"error": repr(re), "gameId": game_id})
+                try:
+                    _rollback_player_slot(game_id, now)
+                except Exception as re:
+                    log("assign_playersCount_rollback_failed", {"error": repr(re), "gameId": game_id})
             return {"ok": False, "reason": "put_failed", "detail": str(e)}
 
-    try:
-        _rollback_player_slot(game_id, now)
-    except Exception as re:
-        log("assign_playersCount_rollback_failed", {"error": repr(re), "gameId": game_id})
+    if not email:
+        try:
+            _rollback_player_slot(game_id, now)
+        except Exception as re:
+            log("assign_playersCount_rollback_failed", {"error": repr(re), "gameId": game_id})
     return {"ok": False, "reason": "race_condition_retry_exhausted"}
 
 
