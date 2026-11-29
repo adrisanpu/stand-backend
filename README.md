@@ -492,7 +492,7 @@ to the authenticated `ownerUserId`. Client IDs are HMAC-derived from the
 normalized, verified email and owner; names never create or merge identities.
 Pages default to 25 unique clients and never exceed 25, even when an older
 frontend requests 50. Continuation cursors load the next page; participant and
-prize history is fetched only when a client is opened, not for the entire list.
+prize history is fetched when a client is opened or exported, not for the list.
 The Gmail-style directory uses `GET /v1/clients?page=1&search=...` and returns
 `page`, `pageSize: 25` and the exact filtered `total`. Name/email/phone searches
 are owner-scoped and case/accent-insensitive, with normalized phone matching.
@@ -501,6 +501,13 @@ the exact count and search results, but returns only the requested 25 summaries.
 It never scans participant tables or loads award history for this search.
 This makes read cost linear in the owner's client directory; large directories
 would need a dedicated search index/counter rather than filtering participants.
+An optional `gameId` selects clients with an indexed participation in that
+owned game, including archived games. The service validates ownership and
+queries each search-matching client's game reference before sorting, counting
+and pagination; this adds a read per matching profile.
+`GET /v1/clients/{clientId}?gameId=...` limits history to that owned game,
+reading only its participation references and prizes. The profile's
+`participationCount` remains the count across all games.
 The cursor endpoint remains available for older clients.
 
 `StandClientIndexTable` stores the derived profile and per-game participant
