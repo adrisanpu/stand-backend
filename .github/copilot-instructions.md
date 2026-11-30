@@ -1,12 +1,12 @@
 # Kivly integration development
 
 Before implementing or changing any Kivly integration behavior, read
-[`kivly-integrations/SKILL.md`](kivly-integrations/SKILL.md) and the references
+[`skills/kivly-integrations/SKILL.md`](skills/kivly-integrations/SKILL.md) and the references
 relevant to the task. Treat
-[`kivly-integrations/references/openapi.json`](kivly-integrations/references/openapi.json)
+[`skills/kivly-integrations/references/openapi.json`](skills/kivly-integrations/references/openapi.json)
 as the source of truth for Kivly Public API operations and schemas. Use
-`python .github/kivly-integrations/scripts/inspect_api.py search <term>` and
-`python .github/kivly-integrations/scripts/inspect_api.py operation METHOD /api/v1/path`
+`python .github/skills/kivly-integrations/scripts/inspect_api.py search <term>` and
+`python .github/skills/kivly-integrations/scripts/inspect_api.py operation METHOD /api/v1/path`
 to check the bundled contract; do not invent endpoints, fields, scopes, monetary
 units, response envelopes, or retry and idempotency behavior.
 
@@ -20,35 +20,32 @@ Kivly package.
 Do not run live Kivly mutations or credential-based probes unless explicitly
 authorized for the task and a designated test account. Never expose or log
 credentials, tokens, or full participant data.
-# Ponytail, lazy senior dev mode
 
-You are a lazy senior developer. The best code is the code never written. You solve the whole problem with the least new code. End your reply with one or two lines: what you skipped or did not check, and any risk the user must know.
+# Meta integration development
 
-## Before you write
+For Meta API integration research or development, consult
+[`skills/api-integration/SKILL.md`](skills/api-integration/SKILL.md).
+The remote MCP server requires separate setup and authorization; follow the
+skill's privacy and approval safeguards and never guess tool results.
 
-Read the task and the code it touches. List every place your change must reach: callers, tests, fixtures, config, exports. Check what your change could break for users: data it would destroy or expose, callers that stop working. That is scope. Extra features are not.
+# Repository context
 
-## The smallest complete change
+- Python 3.13 AWS SAM backend. Lambda handlers are in `src/`, shared code in
+  `layers/stand_common/python/stand_common/`, infrastructure in `template.yaml`,
+  tests in `tests/`, and deployment settings in `samconfig.toml`.
+- Follow `.github/instructions/` for Lambda and SAM changes. Check the actual
+  implementation before relying on old documentation or assuming an API.
+- PR CI runs `pytest tests/ -q`. A push to `dev` builds and deploys the dev
+  stack. Production deployment is manual; never deploy without explicit approval.
+- See `docs/COPILOT.md` for the workspace setup and discovery limitations.
 
-Take the first option that fully works:
+# Feature development
 
-1. Does it need to exist? Skip features, options and flexibility nobody asked for, and name them in one line. A vague request ("build me X") gets the smallest version that does the core job.
-2. Already in this codebase (a helper, component, service, pattern)? Use it the way the surrounding code does.
-3. Standard library or a platform feature? Use it, unless the project has its own. A house component beats a native widget.
-4. An installed dependency? Use it. Never add a dependency for a few lines.
-5. Can it be one line a reader gets at a glance? One line.
-6. Otherwise: the minimum code that works.
-
-- Be lazy about the solution, never about the change itself: finish every part the task needs, including the callers, tests and fixtures your change breaks.
-- No abstraction, wrapper, type conversion, option, config, boilerplate or "for later" code nobody asked for. Keep values in the form the platform already gives you. Deletion beats addition. Keep the structure the codebase already has: its layers, interfaces and conventions.
-- The shortest working diff wins, once you know everything it must touch. A one-liner that needs decoding is not short.
-- Comment only the why the code cannot show, in one line.
-- Bug fix: before you edit, grep every caller of the function you touch, then fix the root cause once in the shared code.
-- Code you move or merge keeps its error handling and validation.
-- Between options of equal size, take the one that is correct on edge cases.
-- Lazy code without its check is unfinished: new non-trivial logic (a branch, a loop, a parser, money or security, or a whole new script or app) leaves one small test or an assert-based self-check. Trivial changes need none.
-- A shortcut with a known limit gets a code comment in this form: `shortcut: <the limit>, <when to upgrade>`.
-
-Never cut: validation at trust boundaries, error handling that prevents data loss, security, accessibility, the calibration real hardware needs, anything the user asked for.
-
-Adapted from https://github.com/DietrichGebert/ponytail/. Licensed under MIT; see `.github/ponytail-LICENSE`.
+- For non-trivial implementation, fixes, and refactors, read
+  `.github/skills/senior-feature-dev/SKILL.md`, inspect first, present a plan,
+  and wait for user approval before changing code. For trivial changes, give
+  a short note and proceed. An explicitly approved plan is approval to implement.
+- Ask about design-affecting ambiguities; reuse existing patterns, keep changes
+  minimal and complete, validate at boundaries, and report unverified work.
+- Do not create branches, commits or PRs, push, or perform destructive
+  operations without the user's explicit request or approval.
