@@ -62,7 +62,7 @@ def handle(event, method, dynamo, raffles_enabled, read_image):
         if not meta or meta.get("ownerUserId") != owner:
             raise prizes.PrizeError("Forbidden", 403)
         game_type = (meta.get("gameType") or "").upper()
-        if game_type not in ("STACK", "BASKET"):
+        if game_type not in ("STACK", "BASKET", "DRIVE"):
             raise prizes.PrizeError("UnsupportedGameType", 400)
         if method == "GET":
             return response(dynamo, meta)

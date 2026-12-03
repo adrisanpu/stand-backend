@@ -40,10 +40,10 @@ Create secrets (Stripe **test mode** keys recommended for dev):
 
 Same JSON shape as the prod secrets under `stand/prod/*`.
 
-The default Stripe store remains Secrets Manager. To use Parameter Store, first
+The template defaults to Secrets Manager, but the dev deployment selects
+Parameter Store with `StripeCredentialsStore=parameter`. Before deploying dev,
 provision `/stand/dev/stripe` as a standard `SecureString` containing the same
-JSON, without exposing its value in commands or logs. Then deploy with
-`StripeCredentialsStore=parameter`. Both billing Lambdas must be redeployed;
+JSON, without exposing its value in commands or logs. Both billing Lambdas must be redeployed;
 test checkout and webhooks before scheduling the original secret for deletion.
 Revert the setting to `secretsmanager` while the original secret remains
 available if rollback is needed. The equivalent production parameter is

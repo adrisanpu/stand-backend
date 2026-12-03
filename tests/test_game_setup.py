@@ -46,12 +46,12 @@ def put(table, update, owner="owner", **extra):
 def confirm(table, section, confirmed=True):
     return put(table, {
         "section": section, "confirmed": confirmed,
-        "expectedRevision": table.item["setupReview"]["revision"],
+        "expectedRevision": table.item["setupReview"]["revision"], "version": 2,
     })
 
 
 def finish(table):
-    return put(table, {"finish": True, "expectedRevision": table.item["setupReview"]["revision"]})
+    return put(table, {"finish": True, "expectedRevision": table.item["setupReview"]["revision"], "version": 2})
 
 
 def test_creation_initializes_review_in_same_conditional_put():
@@ -73,7 +73,7 @@ def test_creation_initializes_review_in_same_conditional_put():
         "confirmedSections": [], "completed": False,
     }
     assert item["setupReview"]["revision"]
-    assert table.put_item.call_args.kwargs["Item"]["setupReview"] == item["setupReview"]
+    assert table.put_item.call_args.kwargs["Item"]["setupReview"] == {**item["setupReview"], "version": 2}
     assert table.put_item.call_args.kwargs["ConditionExpression"] == "attribute_not_exists(gameId)"
 
 
@@ -88,7 +88,11 @@ def test_owner_reads_expose_review_and_legacy_events_remain_exempt(table, query)
         item = payload["game"] if "gameId" in query else payload["games"][0]
         assert ("setupReview" in item) is not legacy
         if not legacy:
-            assert item["setupReview"] == table.item["setupReview"]
+            assert item["setupReview"] == {**table.item["setupReview"], "version": 1}
+            current_query = {**query, "reviewVersion": "2"}
+            current = response_body(game.lambda_handler(event("GET", "/v1/game", query=current_query), None))
+            current_item = current["game"] if "gameId" in query else current["games"][0]
+            assert current_item["setupReview"] == table.item["setupReview"]
     assert "setupReview" not in game._public_game_shape({
         **table.item, "setupReview": game._initial_setup_review(),
     })
@@ -193,6 +197,32 @@ def test_stale_revision_does_not_overwrite_newer_progress(table):
     assert response_body(response)["error"] == "SetupReviewChanged"
     assert table.item["setupReview"]["confirmedSections"] == ["appearance"]
     table.update_item.assert_not_called()
+
+
+@pytest.mark.parametrize(("confirmed", "completed"), [
+    (["appearance"], False),
+    (["appearance", "form"], False),
+    (list(game.LEGACY_SETUP_REVIEW_SECTIONS), True),
+])
+def test_legacy_review_migrates_on_conditional_update(table, confirmed, completed):
+    table.item["setupReview"] = {"version": 1, "revision": "legacy", "confirmedSections": confirmed, "completed": completed}
+    response = confirm(table, "appearance")
+    assert response["statusCode"] == 200
+    result = table.item["setupReview"]
+    assert result["version"] == 2
+    assert ("client" in result["confirmedSections"]) == ("form" in confirmed)
+    assert result["completed"] is completed
+
+
+def test_legacy_client_projection_and_form_confirmation(table):
+    assert confirm(table, "form")["statusCode"] == 200
+    response = response_body(game.lambda_handler(event("GET", "/v1/game", query={"gameId": "ABC123"}), None))
+    assert "form" not in response["game"]["setupReview"]["confirmedSections"]
+    response = put(table, {"section": "form", "confirmed": True, "expectedRevision": table.item["setupReview"]["revision"]})
+    assert response["statusCode"] == 200
+    assert response_body(response)["setupReview"]["version"] == 1
+    assert "client" in table.item["setupReview"]["confirmedSections"]
+    assert "form" in response_body(response)["setupReview"]["confirmedSections"]
 
 
 @pytest.mark.parametrize("race", [

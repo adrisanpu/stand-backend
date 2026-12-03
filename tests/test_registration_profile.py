@@ -7,12 +7,13 @@ from tests.test_email_verification import (
 )
 
 
-@pytest.mark.parametrize("game_type", ["T1MER", "STACK", "EMPAREJA2", "RULET4", "SEMAFORO", "L3TRAS", "INFOCARDS", "IMPOSTOR"])
-def test_phone_is_required_even_with_legacy_disabled_config(game_type):
+@pytest.mark.parametrize("game_type", ["T1MER", "STACK", "EMPAREJA2", "RULETA", "SEMAFORO", "L3TRAS", "INFOCARDS", "IMPOSTOR"])
+def test_disabled_phone_is_respected_without_integration(game_type):
     meta = {"gameType": game_type, "participantFields": {"phone": {"enabled": False, "required": False}}}
-    assert web_participant_fields(game_type, meta["participantFields"])["phone"] == {"enabled": True, "required": True}
-    with pytest.raises(RegistrationError, match="missing_phone"):
-        registration_values(meta, {"email": "a@example.com", "username": "Ana"})
+    assert web_participant_fields(game_type, meta["participantFields"])["phone"] == {"enabled": False, "required": False}
+    assert registration_values(meta, {"email": "a@example.com", "username": "Ana"}) == {
+        "email": "a@example.com", "username": "Ana",
+    }
 
 
 def enable_profile(rig):
@@ -100,9 +101,9 @@ def test_sex_is_independent_optional_and_bound_to_verification(rig, sex):
 def test_sex_configuration_preserves_legacy_job_title_without_converting_it():
     legacy = normalize_participant_fields("T1MER", {"jobTitle": {"enabled": True}}, strict=True)
     assert legacy["jobTitle"] == {"enabled": True}
-    assert legacy["sex"] == {"enabled": False}
+    assert legacy["sex"] == {"enabled": False, "required": False}
     configured = normalize_participant_fields("T1MER", {"sex": {"enabled": True}}, strict=True)
-    assert configured["sex"] == {"enabled": True}
+    assert configured["sex"] == {"enabled": True, "required": False}
     assert configured["jobTitle"] == {"enabled": False}
     with pytest.raises(ValueError, match="enabled must be a boolean"):
         normalize_participant_fields("T1MER", {"sex": {"enabled": "true"}}, strict=True)

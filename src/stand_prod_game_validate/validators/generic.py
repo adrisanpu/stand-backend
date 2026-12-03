@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 # Tipos que usan validación "un código". Etiqueta para el mensaje de éxito.
 GAME_LABELS = {
     "T1MER": "T1MER",
-    "RULET4": "RULET4",
+    "RULETA": "RULETA",
     "IMPOSTOR": "IMPOSTOR",
 }
 

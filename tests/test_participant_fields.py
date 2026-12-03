@@ -64,14 +64,16 @@ def assign_body(values):
 @pytest.mark.parametrize("gt", WEB_TYPES)
 def test_defaults_and_legacy_partial_config(gt):
     defaults = {"email": {"required": True}, "instagram": {"required": False},
-                "phone": {"required": True, "enabled": True},
-                "profilePhoto": {"enabled": False}, **{name: {"enabled": False} for name in OPTIONAL_PARTICIPANT_FIELDS}}
+                "phone": {"required": False, "enabled": False},
+                "profilePhoto": {"enabled": False},
+                **{name: {"enabled": False, **({"required": False} if name != "jobTitle" else {})}
+                   for name in OPTIONAL_PARTICIPANT_FIELDS}}
     assert default_participant_fields(gt) == defaults
     assert normalize_participant_fields(gt, {}) == defaults
     assert normalize_participant_fields(gt, {"instagram": {"required": True}}) == {
         **defaults, "instagram": {"required": True},
     }
-    assert default_participant_fields("RULET4") == defaults
+    assert default_participant_fields("RULETA") == defaults
 
 
 @pytest.mark.parametrize("gt", WEB_TYPES)
@@ -86,7 +88,10 @@ def test_enabled_only_join_and_persistence(web, gt, config):
     assert result["playerToken"]
     item = put.call_args.args[0]
     for name, key in (("email", "email"), ("phone", "phone")):
-        assert item[key] == STORED[key]
+        if name == "phone" and not config[name]["required"]:
+            assert key not in item
+        else:
+            assert item[key] == STORED[key]
     assert "instagramUsername" not in item
     assert item["username"] == "Player"
     find.assert_called_once_with("ABCDEF", "ana@example.com")
@@ -118,13 +123,13 @@ def test_required_email_format_is_validated(web):
 
 
 @pytest.mark.parametrize("gt", WEB_TYPES)
-def test_legacy_disabled_phone_cannot_bypass_phone_validation(web, gt):
+def test_disabled_phone_is_ignored(web, gt):
     meta, put, find, _ = web
     meta.update(gameType=gt, participantFields={name: {"required": False} for name in FIELDS})
     result = assign_mod.lambda_handler(assign_body({"email": VALUES["email"], "instagram": [], "phone": 123}), None)
-    assert result == {"ok": False, "reason": "invalid_phone"}
-    put.assert_not_called()
-    find.assert_not_called()
+    assert result["ok"] is True
+    assert "phone" not in put.call_args.args[0]
+    find.assert_called_once()
 
 
 @pytest.mark.parametrize("config", CONFIGS)
@@ -176,10 +181,9 @@ def test_public_metadata_and_join_ignore_legacy_instagram_config(web, config, mo
     monkeypatch.setattr(public_mod, "_t1mer_ranking", lambda *_: [])
     monkeypatch.setattr(public_mod, "ASSIGN_LAMBDA", "assign")
     response = public_mod._handle_get_game({"queryStringParameters": {"gameId": "ABCDEF"}})
-    assert json.loads(response["body"])["participantFields"] == {
-        "email": {"required": True}, "phone": {"required": True, "enabled": True},
-        "profilePhoto": {"enabled": False}, **{name: {"enabled": False} for name in OPTIONAL_PARTICIPANT_FIELDS},
-    }
+    expected = normalize_participant_fields("T1MER", config)
+    expected.pop("instagram")
+    assert json.loads(response["body"])["participantFields"] == expected
 
     invoked_payloads = []
 
@@ -193,7 +197,7 @@ def test_public_metadata_and_join_ignore_legacy_instagram_config(web, config, mo
     body.update({name: VALUES[name] for name in CONTACT_FIELDS})
     body["instagram"] = VALUES["instagram"]
     pending = {
-        name: STORED[name] for name in CONTACT_FIELDS
+        name: STORED[name] for name in CONTACT_FIELDS if name == "email" or config[name]["required"]
     }
     pending["username"] = "Player"
     with patch.object(public_mod, "verification_table"), \
@@ -213,10 +217,9 @@ def test_public_metadata_fills_missing_phone_and_legacy_defaults(monkeypatch):
     })
     monkeypatch.setattr(public_mod, "_client_appearance", lambda _: {})
     response = public_mod._handle_get_game({"queryStringParameters": {"gameId": "ABCDEF"}})
-    assert json.loads(response["body"])["participantFields"] == {
-        "email": {"required": True}, "phone": {"required": True, "enabled": True},
-        "profilePhoto": {"enabled": False}, **{name: {"enabled": False} for name in OPTIONAL_PARTICIPANT_FIELDS},
-    }
+    expected = default_participant_fields("EMPAREJA2")
+    expected.pop("instagram")
+    assert json.loads(response["body"])["participantFields"] == expected
 
 
 def test_legacy_required_phone_does_not_bypass_email_verification(web, monkeypatch):
@@ -236,7 +239,7 @@ def test_legacy_required_phone_does_not_bypass_email_verification(web, monkeypat
 
 
 @pytest.mark.parametrize("config", CONFIGS)
-def test_operator_cannot_disable_required_contact_fields(config):
+def test_operator_cannot_disable_email_but_can_configure_phone(config):
     table = MagicMock()
     with patch.object(game, "games_table", table), \
          patch.object(game, "_get_user", return_value={}), \
@@ -244,7 +247,7 @@ def test_operator_cannot_disable_required_contact_fields(config):
          patch.object(game, "_new_join_code", return_value="ABCDEF"), \
          patch.object(game, "_load_default_quiz_from_catalog", return_value=(None, None)):
         created = game._handle_post(operator_event({"gameType": "T1MER", "participantFields": config}))
-        if not config["email"]["required"] or not config["phone"]["required"]:
+        if not config["email"]["required"]:
             assert created["statusCode"] == 400
             table.put_item.assert_not_called()
             return
@@ -289,13 +292,9 @@ def test_web_config_accepts_legacy_instagram_campaign_with_web_enrollment(web):
 
 
 @pytest.mark.parametrize("value,expected", [(None, None), ("", None), ("   ", None), (" +34 612345678 ", "+34 612345678")])
-def test_phone_is_required_and_trimmed_despite_legacy_optional_flag(web, value, expected):
+def test_optional_phone_can_be_omitted_and_is_trimmed(web, value, expected):
     meta, put, _, _ = web
     meta["participantFields"] = {"phone": {"enabled": True, "required": False}}
     result = assign_mod.lambda_handler(assign_body({"email": VALUES["email"], "phone": value}), None)
-    if expected is None:
-        assert result == {"ok": False, "reason": "missing_phone"}
-        put.assert_not_called()
-        return
     assert result["ok"] is True
     assert put.call_args.args[0].get("phone") == expected

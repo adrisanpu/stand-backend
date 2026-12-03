@@ -10,7 +10,7 @@ from stand_common import prize_inventory, stack_auto_close
 from stand_common.utils import _iso_now, _parse_iso, get_game_type_blob, log
 
 
-_SHARED_PRIZE_GAMES = frozenset({"STACK", "BASKET"})
+_SHARED_PRIZE_GAMES = frozenset({"STACK", "BASKET", "DRIVE"})
 
 
 def _uses_shared_prizes(meta):
@@ -44,11 +44,16 @@ def change_active(dynamo, meta, active):
             return meta
         expression = ", isActive = :active, lifecycleState = :state, updatedAt = :now"
         values = {":active": True, ":state": "active", ":now": _iso_now()}
+        removes = []
         if _uses_shared_prizes(meta):
             expression += ", stackPrizeState = :open"
             values[":open"] = "open"
             if "stackFinishDeadline" in meta:
-                expression += " REMOVE stackFinishDeadline"
+                removes.append("stackFinishDeadline")
+        if "nativeSettledCycle" in meta:
+            removes.append("nativeSettledCycle")
+        if removes:
+            expression += " REMOVE " + ", ".join(removes)
         prizes.transact(dynamo, [prizes.game_update(meta, expression, values)])
     elif meta.get("lifecycleState") == "inactive":
         return meta
@@ -189,9 +194,12 @@ def finish(dynamo, row):
         return
     if pending_calculations(dynamo, row["gameId"]):
         return
+    set_expr = ", lifecycleState = :state, updatedAt = :now"
+    set_values = {":state": "inactive", ":now": _iso_now(), ":cycle": row["cycle"], ":closing": "closing"}
+    if not _uses_shared_prizes(meta):
+        set_expr += ", nativeSettledCycle = :cycle"
     prizes.transact(dynamo, [prizes.game_update(
-        meta, ", lifecycleState = :state, updatedAt = :now",
-        {":state": "inactive", ":now": _iso_now(), ":cycle": row["cycle"], ":closing": "closing"},
+        meta, set_expr, set_values,
         extra=" AND closeCycle = :cycle AND lifecycleState = :closing",
     )])
     complete(dynamo, row)

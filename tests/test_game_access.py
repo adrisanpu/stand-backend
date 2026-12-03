@@ -34,7 +34,7 @@ def load(name, path):
 game = load("access_crud", ROOT / "src" / "stand_prod_game_fn_game" / "lambda_function.py")
 quiz = load("access_quiz", ROOT / "src" / "stand_prod_game_fn_quiz" / "lambda_function.py")
 
-ALL_TYPES = ["EMPAREJA2", "T1MER", "STACK", "BASKET", "L3TRAS", "RULET4", "CUPIDO", "SEMAFORO", "INFOCARDS", "IMPOSTOR"]
+ALL_TYPES = ["EMPAREJA2", "T1MER", "STACK", "BASKET", "DRIVE", "L3TRAS", "RULETA", "CUPIDO", "SEMAFORO", "INFOCARDS", "IMPOSTOR"]
 APPROVED = {gt: {("mobile", "web")} for gt in ALL_TYPES}
 
 
@@ -206,7 +206,7 @@ def test_get_returns_resolved_fields_for_legacy_games():
         "gameId": "ABCDEF", "gameType": "T1MER", "ownerUserId": "owner",
         "playMode": "master", "joinChannel": "unsupported",
     }
-    other = {"gameId": "QWERTY", "gameType": "RULET4", "ownerUserId": "owner"}
+    other = {"gameId": "QWERTY", "gameType": "RULETA", "ownerUserId": "owner"}
     table.get_item.return_value = {"Item": legacy}
     table.query.return_value = {"Items": [legacy, other]}
     with patch.object(game, "games_table", table):

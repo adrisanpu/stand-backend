@@ -17,7 +17,8 @@ from stand_common import home_canvas
 from stand_common import empareja2_catalog
 from stand_common.stack import game_config as stack_game_config, validate_config as validate_stack_config
 from stand_common import basket as basket_rules
-from stand_common.rulet4 import game_config as rulet4_game_config, validate_config as validate_rulet4_config
+from stand_common import drive as drive_rules
+from stand_common.ruleta import game_config as ruleta_game_config, validate_config as validate_ruleta_config
 from botocore.exceptions import ClientError
 from boto3.dynamodb.conditions import Key
 from stand_common.utils import (
@@ -34,6 +35,8 @@ from stand_common.utils import (
     JOIN_CODE_LENGTH,
     is_valid_join_code,
     normalize_participant_fields,
+    effective_participant_fields,
+    validate_participant_phone_requirement,
 )
 from stand_common.game_access import (
     GameAccessError,
@@ -73,14 +76,30 @@ catalog_table = dynamodb.Table(CATALOG_TABLE)
 prize_s3 = boto3.client("s3")
 
 # ========= CONST =========
-SUPPORTED_GAME_TYPES = {"EMPAREJA2", "T1MER", "RULET4", "L3TRAS", "SEMAFORO", "INFOCARDS", "IMPOSTOR", "STACK", "BASKET"}
+SUPPORTED_GAME_TYPES = {"EMPAREJA2", "T1MER", "RULETA", "L3TRAS", "SEMAFORO", "INFOCARDS", "IMPOSTOR", "STACK", "BASKET", "DRIVE"}
 
 JOIN_CODE_MAX_ATTEMPTS = 10
-SETUP_REVIEW_SECTIONS = ("appearance", "configuration", "form", "questionnaire", "conditions", "prizes")
+LEGACY_SETUP_REVIEW_SECTIONS = ("appearance", "configuration", "form", "questionnaire", "conditions", "prizes")
+SETUP_REVIEW_SECTIONS = ("appearance", "client", "form", "configuration", "questionnaire", "conditions", "prizes")
 
 
 def _initial_setup_review():
-    return {"version": 1, "revision": str(uuid.uuid4()), "confirmedSections": [], "completed": False}
+    return {"version": 2, "revision": str(uuid.uuid4()), "confirmedSections": [], "completed": False}
+
+
+def _review_for_client(progress, version):
+    if version == 2 or not isinstance(progress, dict) or progress.get("version") != 2:
+        return progress
+    confirmed = progress.get("confirmedSections")
+    if (not isinstance(confirmed, list)
+            or any(not isinstance(section, str) or section not in SETUP_REVIEW_SECTIONS for section in confirmed)
+            or len(set(confirmed)) != len(confirmed)
+            or type(progress.get("completed")) is not bool
+            or (progress["completed"] and len(confirmed) != len(SETUP_REVIEW_SECTIONS))):
+        return progress
+    legacy = [section for section in LEGACY_SETUP_REVIEW_SECTIONS
+              if section in confirmed and (section != "form" or "client" in confirmed)]
+    return {**progress, "version": 1, "confirmedSections": legacy}
 
 
 def _save_setup_review(item, owner_user_id, body):
@@ -88,10 +107,14 @@ def _save_setup_review(item, owner_user_id, body):
     if set(body) != {"gameId", "setupReview"} or not isinstance(body["setupReview"], dict):
         return _resp(400, {"error": "InvalidSetupReviewUpdate"})
     update = body["setupReview"]
+    client_version = update.get("version", 1)
+    if client_version not in (1, 2) or type(client_version) is not int:
+        return _resp(400, {"error": "InvalidSetupReviewUpdate"})
+    update = {key: value for key, value in update.items() if key != "version"}
     finishing = set(update) == {"finish", "expectedRevision"} and update["finish"] is True
     confirming = (
         set(update) == {"section", "confirmed", "expectedRevision"}
-        and isinstance(update["section"], str) and update["section"] in SETUP_REVIEW_SECTIONS
+        and isinstance(update["section"], str) and update["section"] in (SETUP_REVIEW_SECTIONS if client_version == 2 else LEGACY_SETUP_REVIEW_SECTIONS)
         and type(update["confirmed"]) is bool
     )
     if (not finishing and not confirming) or not isinstance(update.get("expectedRevision"), str) or not update["expectedRevision"]:
@@ -103,27 +126,35 @@ def _save_setup_review(item, owner_user_id, body):
     if "setupReview" not in item:
         return _resp(409, {"error": "SetupReviewNotRequired"})
     current = item["setupReview"]
-    if (not isinstance(current, dict) or current.get("version") != 1
+    version = current.get("version") if isinstance(current, dict) else None
+    allowed = LEGACY_SETUP_REVIEW_SECTIONS if version == 1 else SETUP_REVIEW_SECTIONS
+    if (not isinstance(current, dict) or version not in (1, 2)
             or not isinstance(current.get("revision"), str) or not current["revision"]
             or type(current.get("completed")) is not bool
             or not isinstance(current.get("confirmedSections"), list)
-            or any(not isinstance(section, str) or section not in SETUP_REVIEW_SECTIONS
+            or any(not isinstance(section, str) or section not in allowed
                    for section in current["confirmedSections"])
             or len(set(current["confirmedSections"])) != len(current["confirmedSections"])
-            or (current["completed"] and len(current["confirmedSections"]) != len(SETUP_REVIEW_SECTIONS))):
+            or (current["completed"] and len(current["confirmedSections"]) != len(allowed))):
         return _resp(409, {"error": "InvalidSetupReviewState"})
     if update["expectedRevision"] != current["revision"]:
         return _resp(409, {"error": "SetupReviewChanged"})
     confirmed = set(current["confirmedSections"])
+    if version == 1 and (current["completed"] or "form" in confirmed):
+        confirmed.add("client")
     if finishing:
         if confirmed != set(SETUP_REVIEW_SECTIONS):
             return _resp(409, {"error": "SetupReviewIncomplete"})
     elif update["confirmed"]:
         confirmed.add(update["section"])
+        if client_version == 1 and update["section"] == "form":
+            confirmed.add("client")
     else:
         confirmed.discard(update["section"])
+        if client_version == 1 and update["section"] == "form":
+            confirmed.discard("client")
     progress = {
-        "version": 1,
+        "version": 2,
         "revision": str(uuid.uuid4()),
         "confirmedSections": [section for section in SETUP_REVIEW_SECTIONS if section in confirmed],
         "completed": finishing or (current["completed"] and len(confirmed) == len(SETUP_REVIEW_SECTIONS)),
@@ -154,7 +185,7 @@ def _save_setup_review(item, owner_user_id, body):
         log("Setup review update failed", {"gameId": item["gameId"], "error": str(exc)})
         return _resp(500, {"error": "SetupReviewUpdateFailed"})
     return _resp(200, {
-        "ok": True, "gameId": item["gameId"], "setupReview": result["Attributes"]["setupReview"],
+        "ok": True, "gameId": item["gameId"], "setupReview": _review_for_client(result["Attributes"]["setupReview"], client_version),
     })
 
 def _get_query_params(event):
@@ -389,6 +420,9 @@ def _handle_shared_prize_catalog(event, method):
                 assignments = list((game.get("prizeCatalog") or {}).values())
                 program = game.get("stackPrizeProgram") or {}
                 assignments.extend(program.get("catalog", []) if isinstance(program, dict) else [])
+                ruleta_cfg = (game.get("type") or {}).get("RULETA")
+                if isinstance(ruleta_cfg, dict):
+                    assignments.extend(ruleta_cfg.get("panels") or [])
                 if any(isinstance(item, dict) and item.get("sharedPrizeId") in removed for item in assignments):
                     return _resp(409, {"error": "SharedPrizeInUse"})
         current_images = {prize["id"]: prize.get("imageKey") for prize in current}
@@ -443,23 +477,23 @@ def _public_game_shape(item: dict, include_prize_catalog: bool = True) -> dict:
         "maxPlayers": item.get("maxPlayers"),
         "showRaffleOnHome": item.get("showRaffleOnHome", True),
         "prizeNotification": stack_prizes.notification_channels(item),
-        "participantFields": normalize_participant_fields(item.get("gameType") or "", item.get("participantFields")),
+        "participantFields": effective_participant_fields(item),
     }
     shape = {k: v for k, v in shape.items() if v is not None}
     # Always the effective (legacy-resolved) pair, so clients never guess defaults.
     shape.update(resolve_game_access(item))
-    if (item.get("gameType") or "").upper() == "RULET4":
-        shape["type"] = {"RULET4": rulet4_game_config(item)}
-        shape["rulet4ConfigStored"] = "RULET4" in item.get("type", {})
+    if (item.get("gameType") or "").upper() == "RULETA":
+        shape["type"] = {"RULETA": ruleta_game_config(item)}
+        shape["ruletaConfigStored"] = "RULETA" in item.get("type", {})
     if include_prize_catalog and "prizeCatalog" in item:
         shape["prizeCatalog"] = _serialize_prize_catalog(item)
     return shape
 
 
-def _operator_game_shape(item: dict, include_prize_catalog: bool = True) -> dict:
+def _operator_game_shape(item: dict, include_prize_catalog: bool = True, review_version: int = 1) -> dict:
     shape = _public_game_shape(item, include_prize_catalog)
     if "setupReview" in item:
-        shape["setupReview"] = item["setupReview"]
+        shape["setupReview"] = _review_for_client(item["setupReview"], review_version)
     return shape
 
 
@@ -473,7 +507,7 @@ def _serialize_prize_catalog(item: dict) -> dict:
 
 
 def _stack_prize_settings(payload, item):
-    if item.get("gameType") in ("STACK", "BASKET") and "stackPrizeProgram" in item:
+    if item.get("gameType") in ("STACK", "BASKET", "DRIVE") and "stackPrizeProgram" in item:
         payload["prizeCatalog"] = {}
         payload["stackPrizeProgram"] = stack_prizes.program_view(
             stack_prizes.effective_program(dynamodb, item), item)
@@ -777,6 +811,7 @@ def _handle_get(event):
       4) (no params)      -> list all user's games
     """
     params = _get_query_params(event)
+    review_version = 2 if params.get("reviewVersion") == "2" else 1
     body = _read_json_body(event) or {}
 
     claims = _get_claims(event)
@@ -825,11 +860,11 @@ def _handle_get(event):
         if item.get("archivedAt"):
             return _resp(404, {"error": "GameNotFound", "gameId": game_id})
         if params.get("configuration") != "true" and not item.get("isActive", True) and not item.get("lifecycleState") and not (
-            item.get("gameType") in ("STACK", "BASKET") and item.get("stackPrizeState") in ("closing", "closed")
+            item.get("gameType") in ("STACK", "BASKET", "DRIVE") and item.get("stackPrizeState") in ("closing", "closed")
         ):
             return _resp(403, {"error": "GameInactive", "gameId": game_id})
 
-        game_shape = _operator_game_shape(item, include_prize_catalog=False)
+        game_shape = _operator_game_shape(item, include_prize_catalog=False, review_version=review_version)
         payload = {"ok": True, "game": game_shape}
         try:
             payload.update(_home_canvas_shape(item))
@@ -842,7 +877,7 @@ def _handle_get(event):
         if params.get("configuration") == "true":
             payload["configuration"] = (item.get("type") or {}).get(item.get("gameType"), {})
             payload["rewardConditionsRevision"] = reward_conditions.revision(item.get("prizeCatalog") or {})
-        if "stackPrizeProgram" in item and item.get("gameType") in ("STACK", "BASKET"):
+        if "stackPrizeProgram" in item and item.get("gameType") in ("STACK", "BASKET", "DRIVE"):
             payload["prizeCatalog"] = {}
         elif "prizeCatalog" in item:
             payload["prizeCatalog"] = _serialize_prize_catalog(item)
@@ -857,6 +892,8 @@ def _handle_get(event):
             payload["game"]["type"] = {"STACK": stack_game_config(item)}
         elif (item.get("gameType") or "").upper() == "BASKET":
             payload["game"]["type"] = {"BASKET": basket_rules.game_config(item)}
+        elif (item.get("gameType") or "").upper() == "DRIVE":
+            payload["game"]["type"] = {"DRIVE": drive_rules.game_config(item)}
         _stack_prize_settings(payload, item)
         return _resp(200, payload)
 
@@ -886,7 +923,7 @@ def _handle_get(event):
         if item.get("archivedAt"):
             return _resp(404, {"error": "GameNotFound", "gameName": game_name})
         if not item.get("isActive", True) and not item.get("lifecycleState") and not (
-            item.get("gameType") in ("STACK", "BASKET") and item.get("stackPrizeState") in ("closing", "closed")
+            item.get("gameType") in ("STACK", "BASKET", "DRIVE") and item.get("stackPrizeState") in ("closing", "closed")
         ):
             return _resp(403, {"error": "GameInactive", "gameName": game_name})
 
@@ -916,7 +953,7 @@ def _handle_get(event):
 
         payload = {
             "ok": True,
-            "game": _operator_game_shape(item, include_prize_catalog=False),
+            "game": _operator_game_shape(item, include_prize_catalog=False, review_version=review_version),
             "playerCount": player_count,
             "validatedCount": validated_count,
             "raffleWinners": _raffle_winners_from_game(item),
@@ -957,6 +994,8 @@ def _handle_get(event):
             payload["game"]["type"] = {"STACK": stack_game_config(item)}
         elif game_type == "BASKET":
             payload["game"]["type"] = {"BASKET": basket_rules.game_config(item)}
+        elif game_type == "DRIVE":
+            payload["game"]["type"] = {"DRIVE": drive_rules.game_config(item)}
         _stack_prize_settings(payload, item)
         return _resp(200, payload)
     
@@ -1002,14 +1041,14 @@ def _handle_get(event):
         "count": len(items),
         "games": [
             {
-                **_operator_game_shape(it),
+                **_operator_game_shape(it, review_version=review_version),
                 "playerCount": _as_int(it.get("playersCount", 0)),
                 "isActive": bool(it.get("isActive", True)),
                 "lifecycleState": game_lifecycle.state(it),
                 **({"archivedAt": it["archivedAt"]} if it.get("archivedAt") else {}),
                 **({"deletionStartedAt": it["deletionStartedAt"]} if it.get("deletionStartedAt") else {}),
                 **({"stackPrizeState": it.get("stackPrizeState", "open")}
-                   if it.get("gameType") in ("STACK", "BASKET") else {}),
+                   if it.get("gameType") in ("STACK", "BASKET", "DRIVE") else {}),
             }
             for it in items
         ],
@@ -1095,7 +1134,7 @@ def _handle_delete_player(event):
 
     if game_item.get("archivedAt") or game_item.get("lifecycleState") in ("closing", "inactive"):
         return _resp(409, {"error": "GameInactive"})
-    if game_item.get("gameType") in ("STACK", "BASKET") and game_item.get("stackPrizeState") in ("closing", "closed"):
+    if game_item.get("gameType") in ("STACK", "BASKET", "DRIVE") and game_item.get("stackPrizeState") in ("closing", "closed"):
         return _resp(409, {"error": "StackClosing", "detail": "The final ranking cannot be changed."})
 
     try:
@@ -1156,7 +1195,7 @@ def _handle_delete_player(event):
         values[":expectedActive"] = game_item["isActive"]
     else:
         conditions.append("attribute_not_exists(isActive)")
-    if game_item.get("gameType") in ("STACK", "BASKET") and "stackPrizeProgram" in game_item:
+    if game_item.get("gameType") in ("STACK", "BASKET", "DRIVE") and "stackPrizeProgram" in game_item:
         revision = game_item.get("stackPrizeRevision", 0)
         update_expression += ", stackPrizeRevision = :nextRevision"
         values[":nextRevision"] = revision + 1
@@ -1308,19 +1347,34 @@ def _handle_post(event):
         return _resp(400, {"error": str(exc)})
 
     try:
+        if "participantFields" in body and body["participantFields"] is None:
+            raise ValueError("participantFields must be an object.")
         participant_fields = normalize_participant_fields(game_type, body.get("participantFields"), strict=True)
+        if "participantFields" in body:
+            from stand_common import kivly_registration
+            resolved = kivly_registration.apply_account_settings(
+                dynamodb, {"gameType": game_type, "ownerUserId": owner_user_id},
+            )
+            validate_participant_phone_requirement(resolved, participant_fields)
     except ValueError as exc:
         return _resp(400, {"error": str(exc)})
 
-    rulet4_config = None
-    if game_type == "RULET4":
+    ruleta_config = None
+    if game_type == "RULETA":
         settings = body.get("settings", {})
         if not isinstance(settings, dict):
             return _resp(400, {"error": "settings must be an object."})
-        if "rulet4" in settings and not isinstance(settings["rulet4"], dict):
-            return _resp(400, {"error": "settings.rulet4 must be an object."})
+        if "ruleta" in settings and not isinstance(settings["ruleta"], dict):
+            return _resp(400, {"error": "settings.ruleta must be an object."})
+        ruleta_raw = settings.get("ruleta")
+        shared_catalog = None
+        if isinstance(ruleta_raw, dict) and (
+            any(isinstance(p, dict) and p.get("sharedPrizeId") for p in (ruleta_raw.get("panels") or []))
+            or ruleta_raw.get("prizeReservations")
+        ):
+            shared_catalog = shared_prizes.migrate(users_table, games_table, owner_user_id)
         try:
-            rulet4_config = validate_rulet4_config(settings.get("rulet4"))
+            ruleta_config = validate_ruleta_config(ruleta_raw, shared_catalog=shared_catalog)
         except ValueError as exc:
             return _resp(400, {"error": str(exc)})
     stack_config = None
@@ -1340,6 +1394,12 @@ def _handle_post(event):
             return _resp(400, {"error": "settings must be an object."})
         if "basket" in settings and settings["basket"] != basket_rules.BASKET_CONFIG:
             return _resp(400, {"error": "BASKET mechanics are fixed for configVersion '1'."})
+    if game_type == "DRIVE":
+        settings = body.get("settings", {})
+        if not isinstance(settings, dict):
+            return _resp(400, {"error": "settings must be an object."})
+        if "drive" in settings and settings["drive"] != drive_rules.DRIVE_CONFIG:
+            return _resp(400, {"error": "DRIVE mechanics are fixed for configVersion '1'."})
 
     # Plan enforcement: FREE => only 1 game
     user_item = _get_user(owner_user_id)
@@ -1411,8 +1471,8 @@ def _handle_post(event):
             "createdAt": now,
             "updatedAt": now,
         }
-        if game_type == "RULET4":
-            item["type"] = {"RULET4": rulet4_config}
+        if game_type == "RULETA":
+            item["type"] = {"RULETA": ruleta_config}
         item = {k: v for k, v in item.items() if v is not None}
 
         quiz_order, quiz_questions = _load_default_quiz_from_catalog(game_type, candidate)
@@ -1421,13 +1481,15 @@ def _handle_post(event):
             item["quizOrder"] = quiz_order
             item["quizQuestions"] = quiz_questions
 
-        if game_type in ("EMPAREJA2", "T1MER", "STACK", "BASKET"):
-            item["participantFields"] = participant_fields
+        item["participantFields"] = participant_fields
         if game_type == "STACK":
             item["type"] = {"STACK": stack_config}
             item["requiresValidation"] = False
         if game_type == "BASKET":
             item["type"] = {"BASKET": dict(basket_rules.BASKET_CONFIG)}
+            item["requiresValidation"] = False
+        if game_type == "DRIVE":
+            item["type"] = {"DRIVE": dict(drive_rules.DRIVE_CONFIG)}
             item["requiresValidation"] = False
         item["kivly"] = {"enabled": False}
         
@@ -1441,6 +1503,7 @@ def _handle_post(event):
                 key: value for key, value in item.items()
                 if key not in {"validationCodes", "validationCodesInitialized", "validationCodeCounter", "validationCodeOffset"}
             }
+            public_item["setupReview"] = _review_for_client(public_item["setupReview"], 1)
             return _resp(201, {"message": "Game created successfully", "game": public_item})
         except ClientError as e:
             code = e.response["Error"]["Code"]
@@ -1496,16 +1559,21 @@ def _handle_put(event):
         return _resp(400, {"error": "settings.stack must be an object."})
     if "basket" in settings and not isinstance(settings["basket"], dict):
         return _resp(400, {"error": "settings.basket must be an object."})
+    if "drive" in settings and not isinstance(settings["drive"], dict):
+        return _resp(400, {"error": "settings.drive must be an object."})
     empareja2_settings = settings.get("empareja2")
     prize_update = settings.get("prizeDelivered")
     l3tras_settings = settings.get("l3tras")
     impostor_settings = settings.get("impostor")
     stack_settings = settings.get("stack")
     basket_settings = settings.get("basket")
-    if "rulet4" in settings and not isinstance(settings["rulet4"], dict):
-        return _resp(400, {"error": "settings.rulet4 must be an object."})
-    rulet4_settings = settings.get("rulet4")
+    drive_settings = settings.get("drive")
+    if "ruleta" in settings and not isinstance(settings["ruleta"], dict):
+        return _resp(400, {"error": "settings.ruleta must be an object."})
+    ruleta_settings = settings.get("ruleta")
     participant_fields = body.get("participantFields")
+    if "participantFields" in body and participant_fields is None:
+        return _resp(400, {"error": "participantFields must be an object."})
     join_channel = body.get("joinChannel")
     play_mode = body.get("playMode")
     if "showRaffleOnHome" in body and type(body["showRaffleOnHome"]) is not bool:
@@ -1530,7 +1598,8 @@ def _handle_put(event):
         and not impostor_settings
         and stack_settings is None
         and basket_settings is None
-        and rulet4_settings is None
+        and drive_settings is None
+        and ruleta_settings is None
         and participant_fields is None
         and join_channel is None
         and play_mode is None
@@ -1559,6 +1628,19 @@ def _handle_put(event):
         return _resp(404, {"error": "Game not found (or not owner)", "gameId": game_id})
     if (item.get("ownerUserId") or "") != owner_user_id:
         return _resp(403, {"error": "Forbidden", "detail": "Not owner of this game."})
+
+    if participant_fields is not None:
+        try:
+            participant_fields = normalize_participant_fields(item.get("gameType") or "", participant_fields, strict=True)
+            from stand_common import kivly_registration
+            proposed_meta = {**item, **({"prizeNotification": prize_notification}
+                                      if "prizeNotification" in body else {})}
+            resolved = kivly_registration.apply_account_settings(dynamodb, proposed_meta)
+            validate_participant_phone_requirement(resolved, participant_fields)
+        except ValueError as exc:
+            return _resp(400, {"error": str(exc)})
+        if "formConfig" in item and participant_fields != normalize_participant_fields(item["gameType"], item.get("participantFields")):
+            return _resp(409, {"error": "FormEditorRequired"})
 
     if "setupReview" in body:
         return _save_setup_review(item, owner_user_id, body)
@@ -1607,7 +1689,10 @@ def _handle_put(event):
                 return _resp(409, {"error": "AwardDeliveryCannotBeReversed"})
             try:
                 stack_prizes.redeem(dynamodb, game_id, pid, award["id"])
-                return _resp(200, _json_sanitize({"message": "Game updated successfully", "game": item}))
+                public_item = dict(item)
+                if "setupReview" in public_item:
+                    public_item["setupReview"] = _review_for_client(public_item["setupReview"], 1)
+                return _resp(200, _json_sanitize({"message": "Game updated successfully", "game": public_item}))
             except stack_prizes.PrizeError as exc:
                 return _resp(exc.status, {"error": exc.code})
     if game_lifecycle.state(item) != "active":
@@ -1698,12 +1783,20 @@ def _handle_put(event):
             log("Prize catalog image verification failed", {"gameId": game_id, "error": str(exc)})
             return _resp(500, {"error": "PrizeImageVerificationFailed", "detail": str(exc)})
 
-    rulet4_config = None
-    if rulet4_settings is not None:
-        if (item.get("gameType") or "").upper() != "RULET4":
-            return _resp(400, {"error": "settings.rulet4 is only valid for RULET4 games."})
+    ruleta_config = None
+    if ruleta_settings is not None:
+        if (item.get("gameType") or "").upper() != "RULETA":
+            return _resp(400, {"error": "settings.ruleta is only valid for RULETA games."})
+        shared_catalog = None
+        if (
+            any(isinstance(p, dict) and p.get("sharedPrizeId") for p in (ruleta_settings.get("panels") or []))
+            or ruleta_settings.get("prizeReservations")
+        ):
+            shared_catalog = shared_prizes.migrate(users_table, games_table, owner_user_id)
         try:
-            rulet4_config = validate_rulet4_config(rulet4_settings, base=rulet4_game_config(item))
+            ruleta_config = validate_ruleta_config(
+                ruleta_settings, base=ruleta_game_config(item), shared_catalog=shared_catalog,
+            )
         except ValueError as exc:
             return _resp(400, {"error": str(exc)})
     stack_config = None
@@ -1719,30 +1812,27 @@ def _handle_put(event):
             return _resp(400, {"error": "settings.basket is only valid for BASKET games."})
         if basket_settings != basket_rules.BASKET_CONFIG:
             return _resp(400, {"error": "BASKET mechanics are fixed for configVersion '1'."})
+    if drive_settings is not None:
+        if (item.get("gameType") or "").upper() != "DRIVE":
+            return _resp(400, {"error": "settings.drive is only valid for DRIVE games."})
+        if drive_settings != drive_rules.DRIVE_CONFIG:
+            return _resp(400, {"error": "DRIVE mechanics are fixed for configVersion '1'."})
     access = None
     if join_channel is not None or play_mode is not None:
         try:
             access = access_for_update(item, play_mode, join_channel)
         except GameAccessError as exc:
             return _resp(400, {"error": str(exc)})
-    if participant_fields is not None:
-        try:
-            participant_fields = normalize_participant_fields(item.get("gameType") or "", participant_fields, strict=True)
-        except ValueError as exc:
-            return _resp(400, {"error": str(exc)})
-        if "formConfig" in item and participant_fields != normalize_participant_fields(item["gameType"], item.get("participantFields")):
-            return _resp(409, {"error": "FormEditorRequired"})
-
-    if rulet4_config is not None:
+    if ruleta_config is not None:
         names = {"#type": "type"}
-        values = {":now": now, **config_values, ":gameType": "RULET4"}
-        condition = config_condition +         " AND #gameType = :gameType"
+        values = {":now": now, **config_values, ":gameType": "RULETA"}
+        condition = config_condition + " AND gameType = :gameType"
         if "type" in item:
-            names["#rulet4"] = "RULET4"
-            values[":config"] = rulet4_config
-            expression = "SET #type.#rulet4 = :config, updatedAt = :now"
+            names["#ruleta"] = "RULETA"
+            values[":config"] = ruleta_config
+            expression = "SET #type.#ruleta = :config, updatedAt = :now"
         else:
-            values[":config"] = {"RULET4": rulet4_config}
+            values[":config"] = {"RULETA": ruleta_config}
             expression = "SET #type = :config, updatedAt = :now"
             condition += " AND attribute_not_exists(#type)"
         try:
@@ -1754,7 +1844,7 @@ def _handle_put(event):
         except ClientError as exc:
             if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
                 return _resp(409, {"error": "Game changed; reload configuration before saving."})
-            log("Update RULET4 config failed", {"gameId": game_id, "error": str(exc)})
+            log("Update RULETA config failed", {"gameId": game_id, "error": str(exc)})
             return _resp(500, {"error": "UpdateFailed"})
 
     if stack_config is not None:

@@ -11,7 +11,7 @@ MAX_PNG_DECODED_BYTES = 64 * 1024 * 1024
 PRIZE_IMAGE_URL_TTL = 3600
 
 VALIDATION_PRIZE_GAMES = frozenset({"EMPAREJA2", "CUPIDO", "SEMAFORO", "L3TRAS"})
-RANKING_PRIZE_GAMES = frozenset({"T1MER", "STACK", "BASKET"})
+RANKING_PRIZE_GAMES = frozenset({"T1MER", "STACK", "BASKET", "DRIVE"})
 PRIZE_SLOTS = frozenset({"validation", "ranking", "raffle"})
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _PRIZE_KEY_RE = re.compile(

@@ -15,6 +15,8 @@ from stand_common.utils import (
 from stand_common.email_verification import (
     VerificationError, RegistrationError, registration_values, verification_table,
     require_verified_registration, complete_registration, identity_id,
+    _profile_value,
+    resume_requirements,
     find_existing_player_by_email, find_verified_player,
 )
 from stand_common import game_access, kivly_registration, kivly_participation, client_index
@@ -267,8 +269,8 @@ def _t1mer_web_assignment(player: dict) -> dict:
 
 
 def _web_assignment(game_type: str, player: dict) -> dict:
-    if game_type == "RULET4":
-        from stand_common.rulet4_gameplay import public_assignment
+    if game_type == "RULETA":
+        from stand_common.ruleta_gameplay import public_assignment
         return public_assignment(player, _t1mer_web_assignment(player)["displayName"])
     if game_type == "EMPAREJA2":
         return _empareja2_web_assignment(player)
@@ -277,6 +279,9 @@ def _web_assignment(game_type: str, player: dict) -> dict:
         return public_assignment(player, gp_table)
     if game_type == "BASKET":
         from stand_common.basket import public_assignment
+        return public_assignment(player, gp_table)
+    if game_type == "DRIVE":
+        from stand_common.drive import public_assignment
         return public_assignment(player, gp_table)
     return _t1mer_web_assignment(player)
 
@@ -322,7 +327,10 @@ def _apply_resume_fields(existing, values, resume):
         elif field == "phone":
             current_valid = kivly_registration.is_valid_phone(old)
         else:
-            current_valid = isinstance(old, str) and bool(old.strip())
+            try:
+                current_valid = bool(_profile_value(field, old))
+            except RegistrationError:
+                current_valid = False
         if current_valid:
             continue
         name = f"#{field}"
@@ -340,6 +348,23 @@ def _apply_resume_fields(existing, values, resume):
             ExpressionAttributeValues=values_by_name,
         )
         existing[field] = value
+
+
+def _complete_required_fields(meta, existing, values, verified_record):
+    needed, _, _ = resume_requirements(meta, existing)
+    resume = verified_record.get("resume")
+    if not resume:
+        resume = {
+            "playerId": existing["playerId"],
+            "fields": [name for name in ("username", "phone", *OPTIONAL_PARTICIPANT_FIELDS)
+                       if needed.get(name)],
+        }
+    existing.setdefault("gameId", meta["gameId"])
+    _apply_resume_fields(existing, values, resume)
+    _, trusted, _ = resume_requirements(meta, existing)
+    registration_values(meta, {"email": existing["email"], **trusted, **{
+        name: value for name, value in values.items() if name == "loyaltyConsentVersion"
+    }})
 
 
 def _complete_verified_player(table, record, player):
@@ -484,7 +509,10 @@ def _handle_web_assign(event: dict) -> dict:
     if not existing and int(meta.get("playersCount", 0)) >= max_players:
         return {"ok": False, "reason": "player_limit_reached", "maxPlayers": max_players}
     if existing:
-        _apply_resume_fields(existing, values, verified_record.get("resume"))
+        try:
+            _complete_required_fields(meta, existing, values, verified_record)
+        except RegistrationError as exc:
+            return {"ok": False, "reason": str(exc)}
         if membership:
             kivly_participation.bind_existing_player(dynamo_r, existing, membership)
             kivly_participation.require_unique_player(
@@ -589,6 +617,7 @@ def _handle_web_assign(event: dict) -> dict:
                         kivly_participation.require_unique_player(
                             dynamo_r, {**winner, "kivly": {**(winner.get("kivly") or {}), "membership": membership}},
                         )
+                    _complete_required_fields(meta, winner, values, verified_record)
                     return _existing_web_response(
                         verified_table, verified_record, game_id, game_type, winner, meta["ownerUserId"],
                     )
@@ -636,6 +665,8 @@ def lambda_handler(event, context):
         return {"ok": False, "reason": "unsupported_source"}
     except VerificationError as e:
         return {"ok": False, "reason": e.code}
+    except RegistrationError as e:
+        return {"ok": False, "reason": str(e)}
     except (kivly_registration.RegistrationError, kivly_registration.KivlyError) as exc:
         status, payload = kivly_registration.error_response(exc)
         return {**payload, "reason": payload["error"], "status": status}

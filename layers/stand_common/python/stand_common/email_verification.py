@@ -11,7 +11,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from stand_common.email_sender import format_sender
 from stand_common.utils import (
-    is_valid_email, is_valid_phone, normalize_email, web_participant_fields, mask_email, log,
+    is_valid_email, is_valid_phone, normalize_email, effective_participant_fields, mask_email, log,
     OPTIONAL_PARTICIPANT_FIELDS,
 )
 from stand_common.kivly_registration import (
@@ -37,7 +37,10 @@ class RegistrationError(ValueError):
 
 
 def registration_values(meta, body):
-    fields = web_participant_fields(meta.get("gameType") or "", meta.get("participantFields"))
+    try:
+        fields = effective_participant_fields(meta)
+    except ValueError:
+        raise RegistrationError("InvalidParticipantFields") from None
     values = {}
     for name, limit in (("email", 254), ("phone", 64)):
         if name == "phone" and not fields["phone"]["enabled"]:
@@ -56,7 +59,7 @@ def registration_values(meta, body):
             value = normalize_email(value)
             if not is_valid_email(value):
                 raise RegistrationError("invalid_email")
-        if name == "phone" and fields["phone"]["required"] and not is_valid_phone(value):
+        if name == "phone" and not is_valid_phone(value):
             raise RegistrationError("invalid_phone")
         values[name] = value
     raw = body.get("username")
@@ -71,29 +74,36 @@ def registration_values(meta, body):
     for name in OPTIONAL_PARTICIPANT_FIELDS:
         if not fields[name]["enabled"]:
             continue
-        raw = body.get(name)
-        if raw is not None and not isinstance(raw, str):
-            raise RegistrationError(f"invalid_{name}")
-        value = (raw or "").strip()
-        if not value:
-            continue
-        if len(value) > (300 if name == "address" else 160) or re.search(r"[\x00-\x1f\x7f-\x9f]", value):
-            raise RegistrationError(f"invalid_{name}")
-        if name == "sex" and value not in ("male", "female"):
-            raise RegistrationError("invalid_sex")
-        if name == "birthDate":
-            try:
-                date = datetime.strptime(value, "%Y-%m-%d").date()
-            except ValueError:
-                raise RegistrationError("invalid_birthDate") from None
-            if date.isoformat() != value or date > datetime.now(timezone.utc).date():
-                raise RegistrationError("invalid_birthDate")
-        values[name] = value
+        value = _profile_value(name, body.get(name), fields[name].get("required", False))
+        if value:
+            values[name] = value
     try:
         values.update(consent_values(meta, body))
     except KivlyRegistrationError as exc:
         raise VerificationError(exc.code, exc.status) from None
     return values
+
+
+def _profile_value(name, raw, required=False):
+    if raw is not None and not isinstance(raw, str):
+        raise RegistrationError(f"invalid_{name}")
+    value = (raw or "").strip()
+    if not value:
+        if required:
+            raise RegistrationError(f"missing_{name}")
+        return None
+    if len(value) > (300 if name == "address" else 160) or re.search(r"[\x00-\x1f\x7f-\x9f]", value):
+        raise RegistrationError(f"invalid_{name}")
+    if name == "sex" and value not in ("male", "female"):
+        raise RegistrationError("invalid_sex")
+    if name == "birthDate":
+        try:
+            date = datetime.strptime(value, "%Y-%m-%d").date()
+        except ValueError:
+            raise RegistrationError("invalid_birthDate") from None
+        if date.isoformat() != value or date > datetime.now(timezone.utc).date():
+            raise RegistrationError("invalid_birthDate")
+    return value
 
 
 def find_existing_player_by_email(player_table, game_id, email, key_expression):
@@ -143,7 +153,10 @@ def resume_requirements(meta, player=None, profile=None):
     ``profile`` is the operator-level client index profile, used when the email
     has no player in this game yet but was verified in another of the owner's games.
     """
-    fields = web_participant_fields(meta.get("gameType") or "", meta.get("participantFields"))
+    try:
+        fields = effective_participant_fields(meta)
+    except ValueError:
+        raise RegistrationError("InvalidParticipantFields") from None
     needed = {"username": False, "phone": False, "consent": False, "loyaltyConsent": False}
     values = {}
     known = player or ({"username": profile.get("name"), "phone": profile.get("phone")} if profile else None)
@@ -164,17 +177,20 @@ def resume_requirements(meta, player=None, profile=None):
     stored_phone = known.get("phone") if known else None
     if fields["phone"]["enabled"] and is_valid_phone(stored_phone):
         values["phone"] = stored_phone.strip()
-    elif (fields["phone"]["enabled"] and not known) or phone_required:
+    elif phone_required:
         needed["phone"] = True
     for name in OPTIONAL_PARTICIPANT_FIELDS:
         if not fields[name]["enabled"]:
             continue
         needed[name] = False
-        stored = player.get(name) if player else None
-        if isinstance(stored, str) and stored.strip():
-            values[name] = stored.strip()
+        try:
+            stored = _profile_value(name, player.get(name) if player else None)
+        except RegistrationError:
+            stored = None
+        if stored:
+            values[name] = stored
         else:
-            needed[name] = True
+            needed[name] = fields[name].get("required", False)
 
     if not profile and not (
         player and player.get("verifiedAt")

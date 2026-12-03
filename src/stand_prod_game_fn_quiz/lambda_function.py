@@ -303,7 +303,8 @@ def lambda_handler(event, context):
                     payload = opt.get("payload")
                     _, _, answer_id = _parse_quiz_payload(payload or "")
                     opts_out.append({"title": opt.get("title"), "payload": payload, "answerId": answer_id})
-                questions_out.append({"id": qid, "text": qcfg.get("text"), "options": opts_out})
+                questions_out.append({"id": qid, "text": qcfg.get("text"), "options": opts_out,
+                                      **{key: qcfg[key] for key in ("type", "min", "max") if key in qcfg}})
 
             # Players export
             players_items = _scan_players_in_game(game_id)

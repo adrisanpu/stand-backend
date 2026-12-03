@@ -1,4 +1,4 @@
-"""Tests for stand_prod_game_validate/validators/generic.py (single-code: T1MER, RULET4)."""
+"""Tests for stand_prod_game_validate/validators/generic.py (single-code: T1MER, RULETA)."""
 import sys
 from pathlib import Path
 
@@ -142,47 +142,47 @@ def test_t1mer_inc_validated_count_called():
 
 
 # ---------------------------------------------------------------------------
-# RULET4 tests
+# RULETA tests
 # ---------------------------------------------------------------------------
 
-def test_rulet4_happy_path():
-    p = _player(1, 5678, game_type="RULET4")
-    ctx = _ctx([p], ["5678"], game_type="RULET4")
+def test_ruleta_happy_path():
+    p = _player(1, 5678, game_type="RULETA")
+    ctx = _ctx([p], ["5678"], game_type="RULETA")
     result = validate_generic(ctx)
     assert result["valid"] is True
     assert result["playerId"] == 1
     assert result["username"] == "user1"
     assert result["profilePicUrl"] == ""
-    assert "RULET4" in result["message"]
+    assert "RULETA" in result["message"]
 
 
-def test_rulet4_profile_pic_url_passed_through():
-    p = _player(1, 5678, game_type="RULET4", photo_key="players/pic.jpg")
-    ctx = _ctx([p], ["5678"], game_type="RULET4")
+def test_ruleta_profile_pic_url_passed_through():
+    p = _player(1, 5678, game_type="RULETA", photo_key="players/pic.jpg")
+    ctx = _ctx([p], ["5678"], game_type="RULETA")
     result = validate_generic(ctx)
     assert result["valid"] is True
     assert result["profilePicUrl"] == "https://media.example.com/players/pic.jpg"
 
 
 def test_legacy_instagram_identity_is_ignored():
-    p = _player(1, 5678, game_type="RULET4")
+    p = _player(1, 5678, game_type="RULETA")
     p.pop("username")
     p.update({"instagramUsername": "@legacy", "instagramProfilePicUrl": "https://legacy.example.com/p.jpg"})
-    result = validate_generic(_ctx([p], ["5678"], game_type="RULET4"))
+    result = validate_generic(_ctx([p], ["5678"], game_type="RULETA"))
     assert result["username"] == ""
     assert result["profilePicUrl"] == ""
 
 
-def test_rulet4_no_match():
-    ctx = _ctx([], ["9999"], game_type="RULET4")
+def test_ruleta_no_match():
+    ctx = _ctx([], ["9999"], game_type="RULETA")
     result = validate_generic(ctx)
     assert result["valid"] is False
     assert result["reason"] == "no_code_match"
 
 
-def test_rulet4_already_validated():
-    p = _player(1, 5678, game_type="RULET4", validated=True)
-    ctx = _ctx([p], ["5678"], game_type="RULET4")
+def test_ruleta_already_validated():
+    p = _player(1, 5678, game_type="RULETA", validated=True)
+    ctx = _ctx([p], ["5678"], game_type="RULETA")
     result = validate_generic(ctx)
     assert result["valid"] is False
     assert result["reason"] == "already_validated"

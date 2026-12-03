@@ -96,6 +96,23 @@ def reservation_limits(dynamo, owner, meta):
         limits[pid] = None if value is None or previous is None else previous + int(value)
         if limits[pid] is not None and limits[pid] > MAX_UNITS:
             raise InventoryError("InventoryTooLarge", 400)
+    if (meta.get("gameType") or "").upper() == "RULETA":
+        ruleta_cfg = (meta.get("type") or {}).get("RULETA")
+        if isinstance(ruleta_cfg, dict):
+            referenced = {
+                panel.get("sharedPrizeId")
+                for panel in (ruleta_cfg.get("panels") or [])
+                if isinstance(panel, dict) and panel.get("sharedPrizeId")
+            }
+            for pid, value in (ruleta_cfg.get("prizeReservations") or {}).items():
+                if pid not in referenced:
+                    continue
+                if value is not None and not integer(value):
+                    raise InventoryError("InvalidEventReservation", 400)
+                previous = limits.get(pid, 0)
+                limits[pid] = None if value is None or previous is None else previous + int(value)
+                if limits[pid] is not None and limits[pid] > MAX_UNITS:
+                    raise InventoryError("InventoryTooLarge", 400)
     return limits
 
 
@@ -294,7 +311,7 @@ def project_legacy_player(dynamo, meta, player, existing_records=None):
     candidates = []
     catalog = {} if meta.get("lifecycleState") or meta.get("stackPrizeProgram") else meta.get("prizeCatalog") or {}
     rank = None
-    if "ranking" in catalog and meta.get("gameType") in ("STACK", "BASKET"):
+    if "ranking" in catalog and meta.get("gameType") in ("STACK", "BASKET", "DRIVE"):
         from stand_common.stack import get_ranking
         rank = next((r["rank"] for r in get_ranking(
             meta["gameId"], dynamo.Table(os.environ["GAMEPLAYER_TABLE"]), None,
@@ -310,7 +327,7 @@ def project_legacy_player(dynamo, meta, player, existing_records=None):
         if not eligible or not prize.get("name"):
             continue
         if any(game_lifecycle.native_matches(slot, prize, row)
-               or meta.get("gameType") in ("STACK", "BASKET") and row["prize"].get("id") == "legacy_" + slot
+               or meta.get("gameType") in ("STACK", "BASKET", "DRIVE") and row["prize"].get("id") == "legacy_" + slot
                for row in existing):
             continue
         identity = game_lifecycle.native_identity(slot, prize)
@@ -320,7 +337,7 @@ def project_legacy_player(dynamo, meta, player, existing_records=None):
             "condition": slot, "ruleId": "native_" + slot,
             "state": "delivered" if blob.get(delivered_attr) else "available",
             "prize": {**prize, "source": "stand",
-                      "id": "legacy_" + slot if meta.get("gameType") in ("STACK", "BASKET") else identity},
+                      "id": "legacy_" + slot if meta.get("gameType") in ("STACK", "BASKET", "DRIVE") else identity},
         })
     registration_table = os.environ.get("KIVLY_REGISTRATION_TABLE")
     if registration_table and meta.get("gameType") == "STACK":
@@ -479,6 +496,36 @@ def definitions(dynamo, owner, games=None):
                                        else associated["limit"] + game["limit"])
             else:
                 entries[pid]["games"].append(game)
+        if (meta.get("gameType") or "").upper() == "RULETA":
+            ruleta_cfg = (meta.get("type") or {}).get("RULETA")
+            if isinstance(ruleta_cfg, dict):
+                referenced = {
+                    panel.get("sharedPrizeId")
+                    for panel in (ruleta_cfg.get("panels") or [])
+                    if isinstance(panel, dict) and panel.get("sharedPrizeId")
+                }
+                reservations = ruleta_cfg.get("prizeReservations") or {}
+                for pid in sorted(referenced):
+                    if pid not in entries:
+                        entries[pid] = {"id": pid, "name": pid, "source": "stand", "games": []}
+                    limit = reservations.get(pid)
+                    game = {
+                        "gameId": meta["gameId"],
+                        "name": meta.get("gameName") or meta["gameId"],
+                        "active": bool(meta.get("isActive", True)) and not meta.get("archivedAt")
+                            and not meta.get("deletionStartedAt") and meta.get("lifecycleState", "active") == "active"
+                            and limit != 0,
+                        "limit": int(limit) if limit is not None else None,
+                    }
+                    associated = next((g for g in entries[pid]["games"] if g["gameId"] == game["gameId"]), None)
+                    if associated:
+                        associated["active"] = associated["active"] or game["active"]
+                        associated["limit"] = (
+                            None if associated["limit"] is None or game["limit"] is None
+                            else associated["limit"] + game["limit"]
+                        )
+                    else:
+                        entries[pid]["games"].append(game)
     return entries, unresolved
 
 

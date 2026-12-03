@@ -182,7 +182,7 @@ def set_game_type_blob(table, game_id: str, game_type_upper: str, payload: dict,
 
 GAME_DISPLAY_NAMES = {
     "T1MER": "T1MER",
-    "RULET4": "RULET4",
+    "RULETA": "RULETA",
     "L3TRAS": "L3TRAS",
     "EMPAREJA2": "EMPAREJA2",
     "CUPIDO": "CUPIDO",
@@ -229,17 +229,19 @@ def mask_email(email: str) -> str:
 
 
 OPTIONAL_PARTICIPANT_FIELDS = ("address", "company", "sex", "jobTitle", "birthDate")
+REQUIRED_CAPABLE_PARTICIPANT_FIELDS = ("phone", "address", "company", "sex", "birthDate")
 
 
 def default_participant_fields(game_type: str) -> dict:
     return {"email": {"required": True}, "instagram": {"required": False},
-            "phone": {"required": True, "enabled": True},
+            "phone": {"required": False, "enabled": False},
             "profilePhoto": {"enabled": False},
-            **{name: {"enabled": False} for name in OPTIONAL_PARTICIPANT_FIELDS}}
+            **{name: {"enabled": False, **({"required": False} if name != "jobTitle" else {})}
+               for name in OPTIONAL_PARTICIPANT_FIELDS}}
 
 
 def normalize_participant_fields(game_type: str, fields: dict | None = None, *, strict=False) -> dict:
-    """Resolve omitted fields using legacy defaults; required also means requested."""
+    """Resolve omitted options without converting legacy optional fields to required."""
     result = default_participant_fields(game_type)
     if fields is None:
         return result
@@ -250,8 +252,8 @@ def normalize_participant_fields(game_type: str, fields: dict | None = None, *, 
             raise ValueError(f"Unsupported participant field: {name}.")
         if not isinstance(config, dict):
             raise ValueError(f"participantFields.{name} must be an object.")
-        allowed = ({"enabled"} if name in OPTIONAL_PARTICIPANT_FIELDS or name == "profilePhoto"
-                   else {"required", "enabled"} if name == "phone" else {"required"})
+        allowed = ({"required", "enabled"} if name in REQUIRED_CAPABLE_PARTICIPANT_FIELDS
+                   else {"enabled"} if name in ("jobTitle", "profilePhoto") else {"required"})
         if set(config) - allowed:
             raise ValueError(f"Unsupported participantFields.{name} option.")
         if "required" in config:
@@ -262,17 +264,44 @@ def normalize_participant_fields(game_type: str, fields: dict | None = None, *, 
             if not isinstance(config["enabled"], bool):
                 raise ValueError(f"participantFields.{name}.enabled must be a boolean.")
             result[name]["enabled"] = config["enabled"]
-    if strict and (result["email"]["required"] is False
-                   or result["phone"]["required"] is False or result["phone"]["enabled"] is False):
-        raise ValueError("All games require name, email and phone.")
+        if name in REQUIRED_CAPABLE_PARTICIPANT_FIELDS:
+            if config.get("required") is True and "enabled" not in config:
+                result[name]["enabled"] = True
+            if result[name]["required"] and not result[name]["enabled"]:
+                raise ValueError(f"participantFields.{name}.required requires enabled=true.")
+    if strict and result["email"]["required"] is False:
+        raise ValueError("All games require name and verified email.")
     result["email"] = {"required": True}
-    result["phone"] = {"required": True, "enabled": True}
     return result
 
 
 def web_participant_fields(game_type: str, fields: dict | None = None) -> dict:
     result = normalize_participant_fields(game_type, fields)
     return result
+
+
+def participant_phone_requirement(meta: dict) -> str | None:
+    """Runtime dependencies remain authoritative even when activated after setup."""
+    if ((meta.get("gameType") or "").upper() == "STACK"
+            and isinstance(meta.get("kivly"), dict) and meta["kivly"].get("enabled") is True):
+        return "KivlyPhoneRequired"
+    notification = meta.get("prizeNotification")
+    if isinstance(notification, dict) and notification.get("email") is True:
+        return "PrizeEmailPhoneRequired"
+    return None
+
+
+def effective_participant_fields(meta: dict) -> dict:
+    result = normalize_participant_fields(meta.get("gameType") or "", meta.get("participantFields"))
+    if participant_phone_requirement(meta):
+        result["phone"] = {"enabled": True, "required": True}
+    return result
+
+
+def validate_participant_phone_requirement(meta: dict, fields: dict) -> None:
+    error = participant_phone_requirement(meta)
+    if error and not (fields["phone"]["enabled"] and fields["phone"]["required"]):
+        raise ValueError(error)
 
 
 def is_valid_phone(value) -> bool:

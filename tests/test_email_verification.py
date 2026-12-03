@@ -93,7 +93,8 @@ def rig(monkeypatch):
         "gameType": "T1MER",
         "isActive": True,
         "maxPlayers": 10,
-        "participantFields": default_participant_fields("T1MER"),
+        "participantFields": {**default_participant_fields("T1MER"),
+                              "phone": {"enabled": True, "required": True}},
         "playersCount": 0,
     })
     return {"dynamo": dynamo, "ses": ses, "invoke": invoke}
@@ -438,7 +439,7 @@ def test_email_registration_ignores_legacy_instagram_participant_field(rig):
         item for item in rig["dynamo"].rows("verification")
         if item.get("id", "").startswith("challenge:")
     )
-    assert challenge["registration"] == {"email": EMAIL, "username": "Player", "phone": "+34612345678"}
+    assert challenge["registration"] == {"email": EMAIL, "username": "Player"}
 
 
 def test_phone_is_bound_to_the_verified_form_not_the_final_join_body(rig):
@@ -718,7 +719,7 @@ def test_username_is_bound_persisted_recovered_and_used_for_display(rig, monkeyp
     game["gameType"] = game_type
     game["participantFields"] = {
         "email": {"required": True}, "instagram": {"required": True},
-        "phone": {"required": False},
+        "phone": {"required": False, "enabled": True},
     }
     rig["dynamo"].seed("games", game)
     monkeypatch.setattr(assign_mod, "ASSIGNERS", {
@@ -790,21 +791,21 @@ def test_new_verified_registration_recovers_existing_name_without_renaming(rig, 
     assert rig["dynamo"].rows("players")[0]["username"] == "Original"
 
 
-def test_verified_registration_recovers_legacy_player_without_requiring_stored_name(rig):
+def test_verified_registration_fills_missing_legacy_name_without_new_player(rig):
     rig["dynamo"].seed("players", {
         "gameId": GAME_ID, "playerId": 7, "email": EMAIL, "type": {"T1MER": {}},
     })
     challenge = response_body(request_code(username="New registration name"))
     result = response_body(join(rig, challenge["challengeId"], sent_code(rig)))
     assert result["alreadyJoined"] is True
-    assert result["assignment"]["displayName"] == EMAIL.split("@", 1)[0]
-    assert "username" not in rig["dynamo"].rows("players")[0]
+    assert result["assignment"]["displayName"] == "New registration name"
+    assert rig["dynamo"].rows("players")[0]["username"] == "New registration name"
     recovered = public_mod._handle_get_player({
         "requestContext": {"http": {"method": "POST"}},
         "body": json.dumps({"gameId": GAME_ID, "playerToken": result["playerToken"]}),
     })
     assert recovered["statusCode"] == 200
-    assert response_body(recovered)["assignment"]["displayName"] == verification.mask_email(EMAIL)
+    assert response_body(recovered)["assignment"]["displayName"] == "New registration name"
 
 
 @pytest.mark.parametrize("username", [123, False, [], {}, "a" * 101, "Ana\x00", "Ana\x85B"])

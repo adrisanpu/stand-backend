@@ -762,7 +762,7 @@ def allocate_rule(dynamo, meta, player, program, rule, job_id, rank=None, existi
 def start(dynamo, meta, player, attempt, *, game_type="STACK"):
     if meta.get("stackPrizeState", "open") != "open" or stack_auto_close.starts_closed(meta):
         raise PrizeError("StackClosing")
-    if game_type not in ("STACK", "BASKET") or game_type != (meta.get("gameType") or "").upper():
+    if game_type not in ("STACK", "BASKET", "DRIVE") or game_type != (meta.get("gameType") or "").upper():
         raise PrizeError("UnsupportedGameType", 400)
     if "stackPrizeProgram" in meta:
         program = upgrade_program(meta["stackPrizeProgram"])
@@ -782,7 +782,7 @@ def start(dynamo, meta, player, attempt, *, game_type="STACK"):
 def finish(dynamo, meta, player, final_attempt, score, *, game_type="STACK"):
     if meta.get("stackPrizeState") == "closed":
         raise PrizeError("StackClosed")
-    if game_type not in ("STACK", "BASKET") or game_type != (meta.get("gameType") or "").upper():
+    if game_type not in ("STACK", "BASKET", "DRIVE") or game_type != (meta.get("gameType") or "").upper():
         raise PrizeError("UnsupportedGameType", 400)
     gp = dynamo.Table(os.environ["GAMEPLAYER_TABLE"])
     ranking = get_ranking(meta["gameId"], gp, None, game_type=game_type)["results"]
@@ -1115,7 +1115,7 @@ def _release_inventory(dynamo, meta, rows):
 def reassign_ranking(dynamo, meta):
     """After a removal, give live top_finish prizes to players who moved into the top."""
     game_type = (meta.get("gameType") or "").upper()
-    if game_type not in ("STACK", "BASKET") or meta.get("stackPrizeState", "open") != "open":
+    if game_type not in ("STACK", "BASKET", "DRIVE") or meta.get("stackPrizeState", "open") != "open":
         return None
     program = upgrade_program(meta.get("stackPrizeProgram") or legacy_program(meta))
     rules = [r for r in program["rules"] if r["condition"] == "top_finish"]

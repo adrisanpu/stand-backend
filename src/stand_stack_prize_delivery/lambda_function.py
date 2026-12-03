@@ -14,7 +14,7 @@ from stand_common import game_lifecycle
 from stand_common import game_forms
 from stand_common.email_sender import format_sender
 from stand_common.reward_email import build_reward_message
-from stand_common.utils import _iso_now, is_valid_email, issue_prize_token, log
+from stand_common.utils import _iso_now, is_valid_email, is_valid_phone, issue_prize_token, log
 
 dynamo = boto3.resource("dynamodb")
 
@@ -552,6 +552,9 @@ def notify(row):
             wallet_url = _kivly_wallet_link(dynamo, row, conn, client.get_context(), customer)
             links.append(("Kivly Wallet", wallet_url))
         elif source == "stand":
+            if not is_valid_phone(player.get("phone")):
+                email_status(key, "failed", "PrizeEmailPhoneRequired")
+                return
             if expected_state not in ("available", "delivered"):
                 email_status(key, "failed", "RewardNotAvailable")
                 return

@@ -6,12 +6,13 @@ import base64
 
 import boto3
 from stand_common.utils import log, _json_sanitize, _resp, _get_claims, verify_player_token
-from stand_common.rulet4_gameplay import spin as rulet4_spin
+from stand_common.ruleta_gameplay import RuletaSpinError, spin as ruleta_spin
 from stand_common import stack_prizes
 
 import games.t1mer as t1mer
 import games.stack as stack
 import games.basket as basket
+import games.drive as drive
 from stand_common.stack import response_status as stack_response_status, get_ranking as stack_ranking
 
 # ===== ENV =====
@@ -91,10 +92,10 @@ def _handle_post(event):
     if not (claims.get("sub") and claims["sub"] == meta.get("ownerUserId")) and not (
         player_claims and player_claims.get("gameId") == game_id
         and str(player_claims.get("playerId")) == str(body.get("playerId"))
-        and meta.get("gameType") in ("T1MER", "STACK", "BASKET")
+        and meta.get("gameType") in ("T1MER", "STACK", "BASKET", "DRIVE")
     ):
         return _resp(403, {"ok": False, "error": "Forbidden"})
-    closing_finish = (meta.get("gameType") in ("STACK", "BASKET")
+    closing_finish = (meta.get("gameType") in ("STACK", "BASKET", "DRIVE")
                       and meta.get("stackPrizeState") == "closing" and body.get("action") == "finish")
     if not meta.get("isActive", True) and not closing_finish:
         return _resp(403, {"ok": False, "error": "GameInactive"})
@@ -115,12 +116,12 @@ def _handle_post(event):
         if game_forms.pending(meta, player, "after_registration"):
             return _resp(409, {"ok": False, "error": "QuizRequired"})
 
-    if game_type == "RULET4":
+    if game_type == "RULETA":
         owner = _get_claims(event).get("sub")
         if not owner or owner != meta.get("ownerUserId"):
             return _resp(403, {"ok": False, "error": "Forbidden"})
         if set(body) - {"gameId", "playerId"}:
-            return _resp(400, {"ok": False, "error": "InvalidRulet4Fields"})
+            return _resp(400, {"ok": False, "error": "InvalidRuletaFields"})
         player_id = body.get("playerId")
         if (isinstance(player_id, str) and len(player_id) <= 20
                 and player_id.isascii() and player_id.isdigit()):
@@ -133,9 +134,11 @@ def _handle_post(event):
         if not player:
             return _resp(404, {"ok": False, "error": "PlayerNotFound"})
         try:
-            result = rulet4_spin(meta, player, gp_table)
+            result = ruleta_spin(meta, player, gp_table, dynamo=dynamo_r)
+        except RuletaSpinError as exc:
+            return _resp(exc.status, {"ok": False, "error": exc.code})
         except ValueError:
-            return _resp(400, {"ok": False, "error": "InvalidRulet4Config"})
+            return _resp(400, {"ok": False, "error": "InvalidRuletaConfig"})
         return _resp(200, _json_sanitize({
             "ok": True, "gameId": game_id, "playerId": player_id, "result": result,
         }))
@@ -169,6 +172,10 @@ def _handle_post(event):
         result = basket.store_score(game_id, gp_table, body, meta)
         return _resp(stack_response_status(result), _json_sanitize(result))
 
+    if game_type == "DRIVE":
+        result = drive.handle_score(meta, body, gp_table)
+        return _resp(stack_response_status(result), _json_sanitize(result))
+
     return _resp(400, {"ok": False, "error": "UnsupportedGame", "message": f"{game_type} no soporta score."})
 
 
@@ -200,7 +207,7 @@ def _handle_get(event):
 
     log("score_get_request", {"gameId": game_id, "gameType": game_type, "limit": limit})
 
-    if game_type in ("STACK", "BASKET"):
+    if game_type in ("STACK", "BASKET", "DRIVE"):
         return _resp(200, _json_sanitize(
             stack_ranking(
                 game_id, gp_table, limit, profile_pic_url_fn=_player_profile_pic_url,

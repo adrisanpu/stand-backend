@@ -2,6 +2,13 @@
 
 Backend for the Stand project: AWS Serverless Application Model (SAM) app with Python 3.13 Lambda functions.
 
+This is a separate repository from `stand-frontend` and `stand-website`.
+The shared participant platform owns registration, sessions, results, rankings
+and verified prize delivery; decoupled frontend stages do not receive backend
+credentials. See the [frontend game architecture](../stand-frontend/docs/GAME_MODULE_ARCHITECTURE.md).
+Check deployed versions before integrating: local source changes do not imply
+that a dev or production stack has been updated.
+
 ## Editable Home and mobile gameplay
 
 The stand renders only a Home canvas; gameplay runs through participant-token
@@ -59,6 +66,7 @@ used by publication, so it cannot delete images during a concurrent publish.
 - [AWS SAM CLI](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-sam-cli.html)
 - Python 3.13
 - AWS CLI configured (for deploy)
+- Docker for `sam local` commands
 
 ## Development
 
@@ -67,15 +75,15 @@ used by publication, so it cannot delete images during a concurrent publish.
 sam build
 python scripts/check_common_layer.py .aws-sam/build/StandCommonLayer
 
-# Local invoke (example)
-sam local invoke StandProdUserFnUserSam --event events/user.json
-
-# Deploy prod
-sam deploy --config-env prod
-
-# Deploy dev (after one-time setup — see docs/DEV_ENVIRONMENT.md)
-sam deploy --config-env dev
+# Offline tests (use a Python 3.13 virtual environment)
+python -m pip install -r requirements-test.txt
+python -m pytest tests/ -q
 ```
+
+For local invocation, provide a valid event fixture for the chosen Lambda.
+Deployment needs explicit authorization, configured AWS credentials and the
+appropriate environment; see [docs/DEV_ENVIRONMENT.md](docs/DEV_ENVIRONMENT.md).
+Never put credentials, tokens or secrets in source control.
 
 Deploy config is in `samconfig.toml`:
 
@@ -146,6 +154,44 @@ Keep the backup until the cutover is accepted. Rollback requires coordinating
 old code with old-schema data, not merely redeploying old code. Production is
 excluded: a future production deployment needs its own coordinated migration.
 
+## RULETA hard cutover and panel-prize reservations
+
+`RULETA` replaces the legacy `RULET4` game type with a hard cutover (no runtime
+alias for `RULET4`):
+
+- **Public spin endpoint:** `POST /v1/public/ruleta/spin` (one spin per
+  participant, server-side selection, idempotent replay of an already-recorded
+  spin).
+- **Panel configuration & prize reservations:** each roulette panel has its own
+  wheel probability weight (`count`) and may optionally link a catalog prize
+  via `sharedPrizeId`. Event-level stock reservations live in
+  `settings.ruleta.prizeReservations[sharedPrizeId]` so multiple panels linked
+  to the same catalog prize share a single reservation pool. Reservations sync
+  atomically against the user's shared prize inventory on `PUT /v1/game`.
+- **Exhaustion behavior:** panels linked to an exhausted prize are excluded from
+  the spin draw while remaining panel weights are recalculated automatically. If
+  zero eligible panels remain, `POST /v1/public/ruleta/spin` returns `409` with
+  `error: "NoPrizesAvailable"` without consuming the participant's attempt.
+- **Backend-verified prize claims:** winning a prize-linked panel atomically
+  consumes one reserved unit and creates an immediate `native_prize` award
+  (`condition: "ruleta_panel"`), reflected in `GET /v1/public/player` via
+  `nativePrizes` and `prizeOutcome`.
+
+### Data migration (`RULET4` -> `RULETA`)
+
+`scripts/migrate_rulet4_to_ruleta.py` performs the one-time cutover of game
+records (`gameType` and `type.RULET4` -> `type.RULETA`), active-game roulette
+spin resets (preserving closed games and all non-roulette games), and any
+user/plan access lists referencing `RULET4`. It defaults to a read-only dry run:
+
+```bash
+# Dry-run inspection (no writes)
+python scripts/migrate_rulet4_to_ruleta.py --games-table stand-dev-game-table --players-table stand-dev-gameplayer-table --region us-east-1 --profile stand-deploy-cli
+
+# Apply during a coordinated maintenance window after DynamoDB backup
+python scripts/migrate_rulet4_to_ruleta.py --games-table stand-dev-game-table --players-table stand-dev-gameplayer-table --region us-east-1 --profile stand-deploy-cli --apply
+```
+
 ## Structure
 
 - `template.yaml` – SAM template (APIs, Lambdas, roles)
@@ -166,17 +212,18 @@ Native dependencies must target Lambda Linux x86_64/Python 3.13, not Windows.
 
 ## Required initial configuration review
 
-New games persist `game.setupReview` with `version: 1`, an opaque `revision`,
+New games persist `game.setupReview` with `version: 2`, an opaque `revision`,
 `confirmedSections` and `completed: false`. Owner list/get/configuration and
 creation responses return it; legacy games without the marker are exempt.
-The six section IDs follow UI order: `appearance` (Home), `configuration` (Game),
-`form`, `questionnaire`, `conditions` (Prizes), `prizes` (Raffle).
+The seven section IDs follow UI order: `appearance` (Home), `client`, `form`,
+`configuration` (Game), `questionnaire`, `conditions` (Prizes), `prizes`
+(Raffle). Version-1 clients and existing version-1 records retain compatibility.
 
 Owner-authenticated `PUT /v1/game` accepts
-`{gameId, setupReview: {section, confirmed, expectedRevision}}`.
+`{gameId, setupReview: {version: 2, section, confirmed, expectedRevision}}`.
 Every mutation returns the new revision in `{ok, gameId, setupReview}`.
-After all six confirmations, explicitly finish with
-`{gameId, setupReview: {finish: true, expectedRevision}}`.
+After all seven confirmations, explicitly finish with
+`{gameId, setupReview: {version: 2, finish: true, expectedRevision}}`.
 Stale revisions return 409 `SetupReviewChanged`; premature finish returns
 409 `SetupReviewIncomplete`; legacy updates return 409 `SetupReviewNotRequired`.
 Unconfirming a panel clears completion. Existing ownership and lifecycle checks
@@ -195,7 +242,8 @@ used by the event home, gameplay, registration and questionnaire. The normal
 owner `GET /v1/game?gameId=...` also returns `formConfig`, `formLogoUrl` and
 `formBannerUrl` alongside `game`, so the event home uses the same saved settings.
 Media URLs are signed on reads; persisted settings continue to contain only keys.
-`disabled`, `after_registration`, `after_game`, `prize` or `raffle`.
+The quiz moment can be `disabled`, `after_registration`, `after_game`, `prize`
+or `raffle`.
 It stores owned image keys, never signed URLs. After-game placement is rejected
 for INFOCARDS and IMPOSTOR until a suitable final participant event is supported.
 
@@ -204,6 +252,14 @@ using `POST /v1/public/player` with
 `{gameId, playerToken, action: "quiz", answers, revision}`. The transaction locks
 the questionnaire on the game and writes `quizAnswers`, `quizCompleted` and
 `quizCompletedAt` in `type.<GAME>` without replacing gameplay progress.
+Question types are `single`, `multiple` and `rating`; an omitted type means
+legacy single choice. Single answers remain option-payload strings, multiple
+answers are non-empty arrays of distinct option payloads, and rating answers
+are integers within the question's `min` and `max`. Ratings have no options,
+and bounds must be integers between -100 and 100 with min less than max.
+There are technical limits of 50 questions and 50 options per choice question.
+SEMAFORO accepts only single-choice questions. Deploy the shared layer and
+affected functions before the frontend so newly saved types and answers work.
 Question/moment changes are rejected after any answers exist; presentation
 changes do not reset answers. Identical retries are idempotent.
 The normal player response includes the questionnaire and completion state.
@@ -285,7 +341,7 @@ multi-page list in the frontend.
 Owner-only `GET /v1/game?gameId=...&configuration=true` returns the usual owned
 game metadata plus `configuration` (the existing type-specific blob) and an
 opaque `rewardConditionsRevision`. It permits reading legacy inactive events,
-not archives/deleted events or another owner's event. Effective STACK/RULET4
+not archives/deleted events or another owner's event. Effective STACK/RULETA
 settings remain under `game.type`. No selection from browser storage is needed.
 Existing mechanic PUTs reject inactive events; affected mechanic writes also
 condition on activity/ownership at commit, so a concurrent close cannot silently
@@ -618,8 +674,9 @@ persist both fields together. Existing records are exposed as mobile/Web without
 a table migration; configured participant and plan limits are unchanged.
 
 Instagram is not a participant registration field or game access channel.
-Participant registration uses a required full name (`username`), mandatory verified
-email and mandatory phone in every game. Existing Instagram values remain in stored records but are
+Participant registration uses a required full name (`username`) and mandatory verified
+email. Phone is disabled by default, configurable, and required by active integrations
+described below. Existing Instagram values remain in stored records but are
 not requested or used by the public registration contract.
 
 `POST /v1/public/player` accepts `{ "gameId": "...", "playerToken": "..." }`
@@ -662,18 +719,18 @@ for history but are not used for gameplay.
 
 ### Configurable web registration fields (`/play`)
 
-Game POST/PUT accepts `participantFields`. Public registration for EMPAREJA2,
-T1MER, STACK and RULET4 resolves it to this policy:
+Game POST/PUT accepts and persists `participantFields` for every supported game.
+Public web registration resolves omitted configuration to this policy:
 
 ```json
 {
   "email": { "required": true },
-  "phone": { "required": true, "enabled": true },
-  "address": { "enabled": false },
-  "company": { "enabled": false },
-  "sex": { "enabled": false },
+  "phone": { "required": false, "enabled": false },
+  "address": { "enabled": false, "required": false },
+  "company": { "enabled": false, "required": false },
+  "sex": { "enabled": false, "required": false },
   "jobTitle": { "enabled": false },
-  "birthDate": { "enabled": false },
+  "birthDate": { "enabled": false, "required": false },
   "profilePhoto": { "enabled": false }
 }
 ```
@@ -684,14 +741,18 @@ and play views). When disabled, `POST /v1/game/player/photo` returns
 `ProfilePhotoDisabled` (HTTP 400).
 
 Email is always required and verified, including legacy games stored with
-`email.required: false`. Phone is always enabled and mandatory, including legacy
-disabled/optional configurations. Writes cannot disable email or phone. The
-optional profile fields are collected only when enabled and supplied, validated
+`email.required: false`. Phone, address, company, sex and birth date each support
+independent boolean `enabled` and `required` options. Missing options default to
+false; legacy enabled-only profiles stay optional. Explicit phone options are
+respected outside integration overrides. `required: true` implies enabled when
+`enabled` is omitted; explicit `enabled: false, required: true` is rejected.
+Writes cannot disable email. Enabled profile fields are collected when supplied, validated
 and bound to the verification challenge; they do not modify Kivly customers.
 `sex` accepts only `male` or `female` when supplied; empty values are omitted and
 other values return `invalid_sex` (HTTP 400). The configurator offers sex instead
 of job title, retaining address, company and birth date. `jobTitle` remains a
-legacy-compatible field; historical values are preserved in authenticated
+legacy-compatible enabled-only, always optional field (`required` is not accepted);
+historical values are preserved in authenticated
 responses/exports and are never converted into `sex`.
 Registration starts with email, then missing identity/details and consent, then
 verification. Complete returning participants are not asked to fill optional fields.
@@ -700,6 +761,45 @@ administrative responses/CSV include those values. The game configuration Lambda
 `instagram` field, but the public endpoint hides and ignores it. PUT replaces the
 field configuration, filling omitted keys from defaults. Malformed configuration
 returns 400 before writes.
+
+Active account-level Kivly on STACK or `prizeNotification.email: true` forces the
+effective public/form-editor phone configuration to
+`{"enabled":true,"required":true}`, including activation after setup.
+The operator form response (read and successful save) additionally includes
+`phoneRequiredBy: "kivly" | "prizeEmail" | null`. It uses the same resolved
+integration conditions as the override, with Kivly taking precedence when both
+apply. It is null for manually required phone without an active integration.
+This additive, response-only field tells the frontend when to lock phone controls;
+do not include it in form save payloads.
+Account activation does not rewrite saved per-game preferences; the override is computed
+on each metadata/registration request. Saving explicit fields without enabled,
+required phone returns HTTP 400 `KivlyPhoneRequired` or
+`PrizeEmailPhoneRequired` (Kivly takes precedence). Enabling an integration alone
+is allowed and immediately applies this effective requirement. Disabling it
+restores saved preferences. Frontends must re-fetch metadata after activation,
+render enabled fields, enforce `required`, and send `required` on configuration
+saves. Profile photo remains optional and accepts only `enabled`.
+
+New and returning registrations validate required values before sending email
+and revalidate at confirmation/assignment. Resume returns `detailsRequired: true`
+with `fields.<name>: true` only for missing/invalid required values. Enabled
+optional values never block resume; they may be supplied if no valid stored value
+exists. Required legacy values are filled only after email verification without
+renaming valid identities or creating a second participant. Field errors are HTTP
+400 `missing_<name>` / `invalid_<name>` for `username`, `email`, `phone`, `address`,
+`company`, `sex`, `birthDate` (legacy `jobTitle` can return `invalid_jobTitle`).
+Malformed stored registration settings return `InvalidParticipantFields`.
+Configuration errors are HTTP 400 with descriptive `error` strings, for example
+`participantFields.company.required must be a boolean.`,
+`participantFields.company.required requires enabled=true.`, or
+`Unsupported participantFields.jobTitle option.` Explicit null is not an object.
+
+Native STAND prize email preserves its signed award-token QR (not a phone QR);
+Kivly mail preserves its wallet links. The phone integration policy is enforced
+without changing redemption semantics or manufacturing an upstream result.
+Native delivery also rejects missing/invalid contact phone as
+`emailState: "failed", emailError: "PrizeEmailPhoneRequired"` without sending or
+consuming the award; complete the profile through verified resume, then retry.
 
 Web registration always requires the full name in `username`. This name is
 trimmed, limited to 100 Unicode characters and cannot contain control characters
@@ -710,8 +810,8 @@ challenge and signed registration binding. Verification submits only the challen
 ID and code, never a replacement name. New players store it as top-level `username`;
 assignments, player recovery and rankings use it before existing fallbacks
 (STACK rankings still never use email). Repeat email registrations
-recover the existing player without renaming it, including legacy players without
-names. Existing session/access recovery does not require a new name and retains
+recover the existing player without renaming valid existing names; missing/invalid
+legacy names are completed using the verified submission. Existing session/access recovery does not require a new name and retains
 legacy fallbacks. Usernames are not unique. Photo upload remains optional in every
 game and separate from email verification.
 
@@ -879,21 +979,11 @@ prizes, including raffle wins. For existing validation/raffle prizes, display
 configuration does not change award eligibility or delivery semantics. STACK
 ranking claims use the configured ranking prize as described below.
 
-### RULET4 server-side configuration and spins
+### RULETA server-side configuration and spins
 
-Owner game POST/PUT accepts `settings.rulet4.panels`, persisted as `type.RULET4`.
-Each panel has a unique `id`, a `label`, a hex `color` and a positive integer
-`count` (probability weight, not stock). There are at most 32 panels and 360 total
-weight. Missing stored configuration uses defaults; malformed configuration
-is rejected rather than silently replaced.
-
-`GET /v1/public/game` exposes `rulet4Config`. RULET4 supports the existing web
-registration flow. `POST /v1/public/rulet4/spin` accepts `gameId` and `playerToken`;
-the owner route `POST /v1/game/score` accepts `gameId` and `playerId`.
-Both select and persist one server-side result per player, including its
-configuration snapshot. Retries and session recovery return that same result.
-The paired frontend uses these endpoints for operator and mobile play.
-This increment does not change the general email/phone registration contract.
+See [RULETA hard cutover and panel-prize reservations](#ruleta-hard-cutover-and-panel-prize-reservations)
+for the current configuration, spin endpoint, prize behavior and migration.
+Do not use the removed RULET4 runtime endpoints for new integrations.
 
 ### Operator player management
 

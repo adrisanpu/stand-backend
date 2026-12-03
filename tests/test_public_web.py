@@ -209,7 +209,9 @@ def test_public_game_hides_legacy_instagram_registration_field():
     assert json.loads(response["body"])["participantFields"] == {
         "email": {"required": True},
         "phone": {"required": True, "enabled": True},
-        "profilePhoto": {"enabled": False}, **{name: {"enabled": False} for name in OPTIONAL_PARTICIPANT_FIELDS},
+        "profilePhoto": {"enabled": False},
+        **{name: {"enabled": False, **({"required": False} if name != "jobTitle" else {})}
+           for name in OPTIONAL_PARTICIPANT_FIELDS},
     }
 
 
@@ -747,6 +749,8 @@ def test_web_assign_dedup_email(mock_meta, mock_find, mock_assignment, verified_
     }
     mock_find.return_value = {
         "playerId": 3,
+        "email": "player@example.com",
+        "username": "Player",
         "validationCode": 1234,
         "validated": False,
         "type": {"EMPAREJA2": {"characterName": "X", "partnerCharacterName": "Y", "characterId": 1, "pairGroupId": "3"}},

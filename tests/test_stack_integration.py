@@ -204,7 +204,7 @@ def test_public_join_forwards_stack_assignment():
          patch.object(public_mod, "_get_game", return_value=META), \
          patch.object(public_mod, "verification_table"), \
          patch.object(public_mod, "confirm_code", return_value=({
-             "registration": {"email": "ana@example.com", "username": "Ana", "phone": "+34 612345678"},
+             "registration": {"email": "ana@example.com", "username": "Ana"},
          }, "receipt")), \
          patch.object(public_mod, "_invoke_assign_web", return_value=result):
         response = public_mod._handle_join({"body": json.dumps({
@@ -246,6 +246,7 @@ def test_missing_persisted_config_is_rejected_without_silent_defaults(field):
 
 def test_public_score_dispatcher_and_recover_end_to_end_offline(monkeypatch, verified_web_assignment):
     table = AttemptTable()
+    table.player.update(email="ana@example.com", username="Ana", phone="+34 612345678")
     monkeypatch.setattr(dispatcher.stack, "ClientError", ConditionalFailure)
     token = issue_player_token("ABCDEF", 7, SECRET)
     mock_games = MagicMock()

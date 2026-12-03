@@ -1343,11 +1343,11 @@ Resources:
             Method: POST
             Auth:
               Authorizer: NONE
-        PublicRulet4SpinPost:
+        PublicRuletaSpinPost:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/public/rulet4/spin
+            Path: /v1/public/ruleta/spin
             Method: POST
             Auth:
               Authorizer: NONE

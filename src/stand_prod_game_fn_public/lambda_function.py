@@ -13,6 +13,7 @@ from stand_common.stack import (
     get_ranking as stack_ranking,
 )
 from stand_common import basket as basket_rules
+from stand_common import drive as drive_rules
 from botocore.exceptions import BotoCoreError, ClientError
 from boto3.dynamodb.conditions import Key
 from stand_common.utils import (
@@ -28,6 +29,7 @@ from stand_common.utils import (
     verify_prize_token,
     mask_email,
     web_participant_fields,
+    effective_participant_fields,
     is_valid_join_code,
     issue_player_token,
     get_game_type_blob,
@@ -43,10 +45,14 @@ from stand_common.email_verification import (
     request_code, confirm_code, find_verified_player, resume_requirements,
 )
 from stand_common.prizes import serialize_prize_catalog
-from stand_common.rulet4 import game_config as rulet4_game_config
-from stand_common.rulet4_gameplay import public_assignment as rulet4_assignment, spin as rulet4_spin
+from stand_common.ruleta import game_config as ruleta_game_config, public_config as ruleta_public_config
+from stand_common.ruleta_gameplay import (
+    RuletaSpinError,
+    public_assignment as ruleta_assignment,
+    spin as ruleta_spin,
+)
 from stand_common import kivly_registration, kivly_rewards, stack_auto_close, stack_prizes, wallet_passes
-from stand_common import client_index, game_forms, mobile_gameplay
+from stand_common import client_index, game_forms, game_lifecycle, mobile_gameplay
 
 GAMES_TABLE = os.environ.get("GAMES_TABLE", "stand-prod-game-table")
 GAMEPLAYER_TABLE = os.environ.get("GAMEPLAYER_TABLE", "stand-prod-gameplayer-table")
@@ -234,13 +240,16 @@ def _handle_get_game(event):
     item = _get_game(game_id)
     if not item:
         return _resp(404, {"ok": False, "error": "GameNotFound"})
-    closed_stack = (item.get("gameType") == "STACK" and "stackPrizeProgram" in item
+    closed_stack = (item.get("gameType") in ("STACK", "DRIVE") and "stackPrizeProgram" in item
                     and item.get("stackPrizeState") in ("closing", "closed"))
     if not item.get("isActive", True) and not closed_stack and not item.get("lifecycleState"):
         return _resp(403, {"ok": False, "error": "GameInactive"})
 
     game_type = (item.get("gameType") or "").upper()
-    configured_fields = web_participant_fields(game_type, item.get("participantFields"))
+    try:
+        configured_fields = effective_participant_fields(item)
+    except ValueError:
+        return _resp(400, {"ok": False, "error": "InvalidParticipantFields"})
     pf = {name: value for name, value in configured_fields.items() if name != "instagram"}
     recent = item.get("recentPairs") or []
     if not isinstance(recent, list):
@@ -276,19 +285,26 @@ def _handle_get_game(event):
         payload["prizeCatalog"] = _public_prize_catalog(item)
     if game_type == "T1MER":
         payload["ranking"] = _t1mer_ranking(game_id, 10)
-    elif game_type in ("STACK", "BASKET"):
+    elif game_type in ("STACK", "BASKET", "DRIVE"):
         if game_type == "STACK":
             try:
                 payload["stackConfig"] = stack_game_config(item)
             except ValueError:
                 return _resp(400, {"ok": False, "error": "InvalidStackConfig"})
-        else:
+        elif game_type == "BASKET":
             try:
                 payload["basketConfig"] = basket_rules.game_config(item)
             except ValueError:
                 return _resp(400, {"ok": False, "error": "InvalidBasketConfig"})
             payload["basketStartSnapshot"] = True
             payload["basketFinishSupported"] = True
+        else:
+            try:
+                payload["driveConfig"] = drive_rules.game_config(item)
+            except ValueError:
+                return _resp(400, {"ok": False, "error": "InvalidDriveConfig"})
+            payload["driveStartSnapshot"] = True
+            payload["driveFinishSupported"] = True
         payload["ranking"] = stack_ranking(
             game_id, gp_table, 10, profile_pic_url_fn=_player_profile_pic_url, game_type=game_type,
         )["results"]
@@ -309,12 +325,12 @@ def _handle_get_game(event):
             )
         if loyalty["enabled"] and reward:
             payload["kivlyReward"] = {"name": reward["name"]}
-    if game_type == "RULET4":
+    if game_type == "RULETA":
         try:
-            payload["rulet4Config"] = rulet4_game_config(item)
+            payload["ruletaConfig"] = ruleta_public_config(ruleta_game_config(item))
         except ValueError:
-            return _resp(400, {"ok": False, "error": "InvalidRulet4Config"})
-    if game_type in {"EMPAREJA2", "T1MER", "STACK", "RULET4"}:
+            return _resp(400, {"ok": False, "error": "InvalidRuletaConfig"})
+    if game_type in {"EMPAREJA2", "T1MER", "STACK", "RULETA", "DRIVE"}:
         payload.update(_client_appearance(item))
 
     return _resp(200, _json_sanitize(payload))
@@ -453,12 +469,18 @@ def _handle_email_resume(event, body, game_id, meta):
         except (ClientError, client_index.ClientIndexError) as exc:
             log("email_resume_profile_lookup_failed", {"errorType": type(exc).__name__, "gameId": game_id})
     needed, stored_values, loyalty_version = resume_requirements(meta, player, profile)
+    participant_fields = effective_participant_fields(meta)
+    collectable = {
+        name: needed.get(name, False) or (
+            participant_fields[name]["enabled"] and name not in stored_values
+        ) for name in ("phone", *OPTIONAL_PARTICIPANT_FIELDS)
+    }
     supplied_fields = {
         "username": needed["username"],
-        "phone": needed["phone"],
+        "phone": collectable["phone"],
         "consent": needed["consent"],
         "loyaltyConsentVersion": needed["loyaltyConsent"],
-        **{name: needed.get(name, False) for name in OPTIONAL_PARTICIPANT_FIELDS},
+        **{name: collectable[name] for name in OPTIONAL_PARTICIPANT_FIELDS},
     }
     allowed = {"gameId", "email", "mode", "language"}
     allowed.update(name for name, required in supplied_fields.items() if required)
@@ -473,7 +495,7 @@ def _handle_email_resume(event, body, game_id, meta):
 
     candidate = {"email": email, **stored_values}
     for field in ("username", "phone", *OPTIONAL_PARTICIPANT_FIELDS):
-        if needed.get(field) and field in body:
+        if (needed.get(field) or collectable.get(field)) and field in body:
             candidate[field] = body[field]
     if "phone" in candidate and candidate["phone"] and not is_valid_phone(candidate["phone"]):
         raise RegistrationError("invalid_phone")
@@ -485,6 +507,7 @@ def _handle_email_resume(event, body, game_id, meta):
         "consent": needed["consent"] and body.get("consent") is not True,
         "loyaltyConsent": needed["loyaltyConsent"] and
                           body.get("loyaltyConsentVersion") != loyalty_version,
+        **{name: needed.get(name, False) and name not in body for name in OPTIONAL_PARTICIPANT_FIELDS},
     }
     if any(pending.values()):
         return _resp(200, {
@@ -503,7 +526,7 @@ def _handle_email_resume(event, body, game_id, meta):
         resume = {
             "playerId": int(player["playerId"]),
             "fields": [field for field in ("username", "phone", *OPTIONAL_PARTICIPANT_FIELDS)
-                       if needed.get(field) and values.get(field)],
+                       if (needed.get(field) or collectable.get(field)) and values.get(field)],
         }
     request_context = event.get("requestContext") or {}
     source_ip = (request_context.get("http") or {}).get("sourceIp") or (
@@ -799,6 +822,34 @@ def _stack_prizes(meta: dict, player: dict, rank) -> list[dict]:
     }]
 
 
+def _t1mer_prize_outcome(meta: dict, awards: list, check_pending_calcs) -> str:
+    """Explicit, verifiable prize outcome for T1MER participants."""
+    if awards:
+        return "won"
+    catalog = meta.get("prizeCatalog") or {}
+    active_slots = [
+        slot for slot, prize in catalog.items()
+        if isinstance(prize, dict) and prize.get("name") and prize.get("limit") != 0
+    ]
+    if not active_slots:
+        return "not_applicable"
+    if (
+        meta.get("isActive", True) is False
+        and meta.get("lifecycleState") == "inactive"
+        and meta.get("closeCycle")
+        and meta.get("nativeSettledCycle") == meta.get("closeCycle")
+    ):
+        if "raffle" in active_slots and not meta.get("archivedAt"):
+            return "pending"
+        try:
+            if check_pending_calcs():
+                return "pending"
+        except Exception:
+            return "pending"
+        return "lost"
+    return "pending"
+
+
 def _t1mer_assignment_from_player(player: dict) -> dict:
     code = player.get("validationCode")
     blob = (player.get("type") or {}).get("T1MER") or {}
@@ -883,13 +934,13 @@ def _handle_score(event):
     meta = _get_game(game_id)
     if not meta:
         return _resp(404, {"ok": False, "error": "GameNotFound"})
-    closing_finish = (meta.get("gameType") in ("STACK", "BASKET")
+    closing_finish = (meta.get("gameType") in ("STACK", "BASKET", "DRIVE")
                       and meta.get("stackPrizeState") == "closing"
                       and body.get("action") == "finish")
     if not meta.get("isActive", True) and not closing_finish:
         return _resp(403, {"ok": False, "error": "GameInactive"})
     game_type = (meta.get("gameType") or "").upper()
-    if game_type not in ("T1MER", "STACK", "BASKET"):
+    if game_type not in ("T1MER", "STACK", "BASKET", "DRIVE"):
         return _resp(400, {"ok": False, "error": "UnsupportedGameType"})
     # Participant score/attempts are mobile-only; the operator score endpoint is unaffected.
     if not _is_mobile_play(meta):
@@ -897,18 +948,21 @@ def _handle_score(event):
 
     player = _get_player(game_id, claims["playerId"])
     if not player:
-        return _resp(404 if game_type in ("STACK", "BASKET") else 403,
+        return _resp(404 if game_type in ("STACK", "BASKET", "DRIVE") else 403,
                      {"ok": False, "error": "PlayerNotFound"})
     kivly_registration.require_player(dynamo_r, meta, player)
 
-    if game_type in ("STACK", "BASKET"):
+    if game_type in ("STACK", "BASKET", "DRIVE"):
         if body.get("action") != "finish":
             game_forms.require(meta, player, "after_registration")
         allowed = {"gameId", "playerToken", "action", "attemptId"}
         if body.get("action") == "finish":
-            allowed.add("shots" if game_type == "BASKET" else "placements")
+            if game_type == "DRIVE":
+                allowed.update({"distance", "reason"})
+            else:
+                allowed.add("shots" if game_type == "BASKET" else "placements")
         if set(body) - allowed:
-            return _resp(400, {"ok": False, "error": "InvalidStackFields"})
+            return _resp(400, {"ok": False, "error": "InvalidDriveFields" if game_type == "DRIVE" else "InvalidStackFields"})
         payload = {
             "gameId": game_id,
             "playerId": claims["playerId"],
@@ -916,8 +970,13 @@ def _handle_score(event):
             "attemptId": body.get("attemptId"),
         }
         if body.get("action") == "finish":
-            replay_field = "shots" if game_type == "BASKET" else "placements"
-            payload[replay_field] = body.get(replay_field)
+            if game_type == "DRIVE":
+                payload["distance"] = body.get("distance")
+                if "reason" in body:
+                    payload["reason"] = body.get("reason")
+            else:
+                replay_field = "shots" if game_type == "BASKET" else "placements"
+                payload[replay_field] = body.get(replay_field)
         result = _invoke_score_payload(payload, player_token)
         return _resp(stack_response_status(result), _json_sanitize(result))
     if timer is None or score is None:
@@ -928,12 +987,39 @@ def _handle_score(event):
     return _resp(status, _json_sanitize(result))
 
 
-def _handle_rulet4_spin(event):
+def _has_ruleta_panel_prizes(meta: dict) -> bool:
+    ruleta_cfg = (meta.get("type") or {}).get("RULETA")
+    if not isinstance(ruleta_cfg, dict):
+        return False
+    return any(isinstance(p, dict) and p.get("sharedPrizeId") for p in (ruleta_cfg.get("panels") or []))
+
+
+def _ruleta_prize_outcome(meta: dict, player: dict, awards: list) -> str:
+    """Explicit, verifiable prize outcome for RULETA participants."""
+    if awards:
+        return "won"
+    has_panel_prizes = _has_ruleta_panel_prizes(meta)
+    catalog = meta.get("prizeCatalog") or {}
+    active_slots = [
+        slot for slot, prize in catalog.items()
+        if isinstance(prize, dict) and prize.get("name") and prize.get("limit") != 0
+    ]
+    if not has_panel_prizes and not active_slots:
+        return "not_applicable"
+    spun = get_game_type_blob(player, "RULETA").get("result") is not None
+    if not spun:
+        return "pending"
+    if "raffle" in active_slots and not meta.get("archivedAt"):
+        return "pending"
+    return "lost"
+
+
+def _handle_ruleta_spin(event):
     body = _read_json_body(event)
     if not isinstance(body, dict):
         return _resp(400, {"ok": False, "error": "InvalidJson"})
     if set(body) - {"gameId", "playerToken"}:
-        return _resp(400, {"ok": False, "error": "InvalidRulet4Fields"})
+        return _resp(400, {"ok": False, "error": "InvalidRuletaFields"})
     game_id = body.get("gameId")
     if not isinstance(game_id, str) or not is_valid_join_code(game_id):
         return _resp(400, {"ok": False, "error": "InvalidGameId"})
@@ -946,7 +1032,7 @@ def _handle_rulet4_spin(event):
         return _resp(404, {"ok": False, "error": "GameNotFound"})
     if not meta.get("isActive", True):
         return _resp(403, {"ok": False, "error": "GameInactive"})
-    if (meta.get("gameType") or "").upper() != "RULET4":
+    if (meta.get("gameType") or "").upper() != "RULETA":
         return _resp(400, {"ok": False, "error": "UnsupportedGameType"})
     player = _get_player(game_id, claims["playerId"])
     if not player:
@@ -954,9 +1040,11 @@ def _handle_rulet4_spin(event):
     try:
         game_forms.require(meta, player, "after_registration")
         kivly_registration.require_player(dynamo_r, meta, player)
-        result = rulet4_spin(meta, player, gp_table)
+        result = ruleta_spin(meta, player, gp_table, dynamo=dynamo_r)
+    except RuletaSpinError as exc:
+        return _resp(exc.status, {"ok": False, "error": exc.code})
     except ValueError:
-        return _resp(400, {"ok": False, "error": "InvalidRulet4Config"})
+        return _resp(400, {"ok": False, "error": "InvalidRuletaConfig"})
     return _resp(200, _json_sanitize({
         "ok": True, "gameId": game_id, "playerId": claims["playerId"], "result": result,
     }))
@@ -1152,10 +1240,39 @@ def _impostor_assignment_from_player(meta: dict, player: dict, game_id: str) -> 
     }
 
 
+def _drive_prize_outcome(
+    meta: dict,
+    stack_prizes_payload: dict | None,
+    native_awards: list,
+    check_pending_calcs,
+) -> str:
+    """Explicit, verifiable prize outcome for DRIVE participants."""
+    if stack_prizes_payload is not None:
+        if stack_prizes_payload.get("awards"):
+            return "won"
+        rules = (meta.get("stackPrizeProgram") or {}).get("rules") or []
+        if not rules:
+            return "not_applicable"
+        if stack_prizes_payload.get("pending"):
+            return "pending"
+        if meta.get("stackPrizeState") == "closed":
+            has_raffle = any(isinstance(r, dict) and r.get("kind") == "raffle" for r in rules)
+            if has_raffle and not meta.get("archivedAt") and not (meta.get("raffleWinners") or []):
+                return "pending"
+            try:
+                if check_pending_calcs():
+                    return "pending"
+            except Exception:
+                return "pending"
+            return "lost"
+        return "pending"
+    return _t1mer_prize_outcome(meta, native_awards, check_pending_calcs)
+
+
 def _player_response(meta: dict, player: dict, game_id: str, player_id: int, token: str):
     """Shared PlayerResponse: {ok, gameId, gameType, playerToken, assignment, prizes}."""
     game_type = (meta.get("gameType") or "").upper()
-    managed_result = (game_type in ("STACK", "BASKET")
+    managed_result = (game_type in ("STACK", "BASKET", "DRIVE")
                       and ("stackPrizeProgram" in meta
                            or "prizeProgram" in get_game_type_blob(player, game_type).get("attempt", {}))
                       and get_game_type_blob(player, game_type).get("attempt", {}).get("status") == "finished")
@@ -1180,8 +1297,13 @@ def _player_response(meta: dict, player: dict, game_id: str, player_id: int, tok
             return _resp(403, {"ok": False, "error": "GameInactive"})
         assignment = basket_rules.public_assignment(player, gp_table, _player_profile_pic_url)
         prizes = []
-    elif game_type == "RULET4":
-        assignment = rulet4_assignment(player, _player_display_label(player), _player_profile_pic_url(player))
+    elif game_type == "DRIVE":
+        if not meta.get("isActive", True) and meta.get("stackPrizeState") not in ("closing", "closed") and not meta.get("lifecycleState"):
+            return _resp(403, {"ok": False, "error": "GameInactive"})
+        assignment = drive_rules.public_assignment(player, gp_table, _player_profile_pic_url)
+        prizes = []
+    elif game_type == "RULETA":
+        assignment = ruleta_assignment(player, _player_display_label(player), _player_profile_pic_url(player))
         prizes = []
     elif game_type in mobile_gameplay.TYPES:
         try:
@@ -1218,14 +1340,16 @@ def _player_response(meta: dict, player: dict, game_id: str, player_id: int, tok
         payload["prizeUnavailable"] = prize_inventory.native_unavailable(dynamo_r, meta, player)
     if "prizeCatalog" in meta:
         payload["prizeCatalog"] = _public_prize_catalog(meta)
-    if game_type in ("STACK", "BASKET") and "stackPrizeProgram" in meta:
+    if game_type in ("STACK", "BASKET", "DRIVE") and "stackPrizeProgram" in meta:
         payload["stackPrizes"] = stack_prizes.public_awards(
             dynamo_r, meta, player,
             lambda aid: issue_prize_token(game_id, player_id, "a", PLAYER_TOKEN_SECRET, award_id=aid),
         )
         if meta.get("lifecycleState") or "prizeProgram" in get_game_type_blob(player, game_type).get("attempt", {}):
             payload["prizes"] = []
-    elif meta.get("lifecycleState") or prize_inventory.enabled() or (game_type in mobile_gameplay.TYPES and meta.get("prizeCatalog")):
+    elif (meta.get("lifecycleState") or prize_inventory.enabled()
+          or (game_type in mobile_gameplay.TYPES and meta.get("prizeCatalog"))
+          or (game_type == "RULETA" and _has_ruleta_panel_prizes(meta))):
         awards = [row for row in stack_prizes.records(dynamo_r, game_id)
                   if row.get("playerId") == player_id and row.get("id", "").startswith("award_")
                   and row["prize"].get("source") == "stand"]
@@ -1239,6 +1363,22 @@ def _player_response(meta: dict, player: dict, game_id: str, player_id: int, tok
             if row["state"] == "available" else None,
         } for row in awards]
         payload["prizes"] = []
+    if game_type == "T1MER":
+        t1mer_awards = payload.get("nativePrizes") or []
+        payload["prizeOutcome"] = _t1mer_prize_outcome(
+            meta, t1mer_awards, lambda: game_lifecycle.pending_calculations(dynamo_r, game_id),
+        )
+    elif game_type == "RULETA":
+        ruleta_awards = payload.get("nativePrizes") or []
+        payload["prizeOutcome"] = _ruleta_prize_outcome(meta, player, ruleta_awards)
+    elif game_type == "DRIVE":
+        drive_awards = payload.get("nativePrizes") or []
+        payload["prizeOutcome"] = _drive_prize_outcome(
+            meta,
+            payload.get("stackPrizes"),
+            drive_awards,
+            lambda: game_lifecycle.pending_calculations(dynamo_r, game_id),
+        )
     channels = stack_prizes.notification_channels(meta)
     payload["prizeNotification"] = channels
     if not channels["play"]:
@@ -1633,8 +1773,8 @@ def lambda_handler(event, context):
             return _handle_redeem(event)
         if path.endswith("/score") and method == "POST":
             return _handle_score(event)
-        if path.endswith("/rulet4/spin") and method == "POST":
-            return _handle_rulet4_spin(event)
+        if path.endswith("/ruleta/spin") and method == "POST":
+            return _handle_ruleta_spin(event)
         if path.endswith("/kivly/reward") and method == "POST":
             return _handle_kivly_reward(event)
 
