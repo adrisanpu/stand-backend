@@ -165,7 +165,7 @@ def test_game_settings_ignore_old_per_game_club_configuration():
     assert settings == {"enabled": False, "clubName": "", "privacyUrl": "", "termsUrl": ""}
 
 
-@pytest.mark.parametrize("game_type", ["STACK", "T1MER", "L3TRAS", "EMPAREJA2", "IMPOSTOR", "RULETA", "INFOCARDS", "SEMAFORO"])
+@pytest.mark.parametrize("game_type", ["STACK", "T1MER", "LETRAS", "EMPAREJA2", "IMPOSTOR", "RULETA", "SEMAFORO"])
 def test_account_connection_applies_only_to_stack_without_game_opt_in(monkeypatch, game_type):
     conn = {
         "locationId": "location",

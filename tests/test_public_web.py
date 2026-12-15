@@ -57,7 +57,7 @@ def test_stand_wallet_pass_endpoint_is_disabled_by_default(monkeypatch):
     client.assert_not_called()
 
 
-@pytest.mark.parametrize("game_type", ["L3TRAS", "SEMAFORO", "CUPIDO", "INFOCARDS"])
+@pytest.mark.parametrize("game_type", ["LETRAS", "SEMAFORO", "CUPIDO"])
 def test_mobile_games_cannot_reach_legacy_validator_or_expose_private_records(game_type, monkeypatch):
     game_id = "ABC123"
     monkeypatch.setattr(public_mod, "VALIDATE_LAMBDA", "validator")
@@ -73,16 +73,6 @@ def test_mobile_games_cannot_reach_legacy_validator_or_expose_private_records(ga
     assert result["statusCode"] == 400
     assert json.loads(result["body"])["error"] == "UseParticipantPlayAction"
     invoke.assert_not_called()
-
-
-def test_infocards_participant_read_requires_a_valid_player_token(monkeypatch):
-    read = MagicMock()
-    monkeypatch.setattr(public_mod.mobile_gameplay, "assignment", read)
-    result = public_mod._handle_get_player({"httpMethod": "POST", "body": json.dumps({
-        "gameId": "ABC123", "playerToken": "invalid",
-    })})
-    assert result["statusCode"] == 403
-    read.assert_not_called()
 
 
 @pytest.fixture

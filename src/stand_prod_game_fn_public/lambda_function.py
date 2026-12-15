@@ -53,6 +53,7 @@ from stand_common.ruleta_gameplay import (
 )
 from stand_common import kivly_registration, kivly_rewards, stack_auto_close, stack_prizes, wallet_passes
 from stand_common import client_index, empareja2_catalog, game_forms, game_lifecycle, mobile_gameplay
+from stand_common.letras_word import letras_public_config
 
 GAMES_TABLE = os.environ.get("GAMES_TABLE", "stand-prod-game-table")
 GAMEPLAYER_TABLE = os.environ.get("GAMEPLAYER_TABLE", "stand-prod-gameplayer-table")
@@ -339,7 +340,9 @@ def _handle_get_game(event):
             payload["ruletaConfig"] = ruleta_public_config(ruleta_game_config(item))
         except ValueError:
             return _resp(400, {"ok": False, "error": "InvalidRuletaConfig"})
-    if game_type in {"EMPAREJA2", "T1MER", "STACK", "RULETA", "DRIVE"}:
+    if game_type == "LETRAS":
+        payload["letrasConfig"] = letras_public_config(item)
+    if game_type in {"EMPAREJA2", "T1MER", "STACK", "RULETA", "DRIVE", "LETRAS"}:
         payload.update(_client_appearance(item))
 
     return _resp(200, _json_sanitize(payload))
@@ -1116,6 +1119,42 @@ def _has_ruleta_panel_prizes(meta: dict) -> bool:
     return any(isinstance(p, dict) and p.get("sharedPrizeId") for p in (ruleta_cfg.get("panels") or []))
 
 
+def _letras_prize_outcome(
+    meta: dict,
+    player: dict,
+    awards: list,
+    prize_unavailable: list,
+    check_pending_calcs,
+) -> str:
+    """Explicit, verifiable prize outcome for LETRAS participants."""
+    if awards:
+        return "won"
+    catalog = meta.get("prizeCatalog") or {}
+    active_slots = [
+        slot for slot, prize in catalog.items()
+        if isinstance(prize, dict) and prize.get("name") and prize.get("limit") != 0
+    ]
+    if not active_slots:
+        return "not_applicable"
+    if player.get("validated") and prize_unavailable and "raffle" not in active_slots:
+        return "lost"
+    if (
+        meta.get("isActive", True) is False
+        and meta.get("lifecycleState") == "inactive"
+        and meta.get("closeCycle")
+        and meta.get("nativeSettledCycle") == meta.get("closeCycle")
+    ):
+        if "raffle" in active_slots and not meta.get("archivedAt"):
+            return "pending"
+        try:
+            if check_pending_calcs():
+                return "pending"
+        except Exception:
+            return "pending"
+        return "lost"
+    return "pending"
+
+
 def _ruleta_prize_outcome(meta: dict, player: dict, awards: list) -> str:
     """Explicit, verifiable prize outcome for RULETA participants."""
     if awards:
@@ -1479,12 +1518,14 @@ def _player_response(meta: dict, player: dict, game_id: str, player_id: int, tok
         awards = [row for row in stack_prizes.records(dynamo_r, game_id)
                   if row.get("playerId") == player_id and row.get("id", "").startswith("award_")
                   and row["prize"].get("source") == "stand"]
+        from stand_common.prize_models import valid_model_id
         payload["nativePrizes"] = [{
             "id": row["id"], "name": row["prize"]["name"], "condition": row["condition"],
             "source": "stand", "state": row["state"],
             "emailState": stack_prizes.email_delivery_state(row),
             "emailError": row.get("emailError"),
             "imageUrl": stack_prizes.image_url(row["prize"], meta),
+            **({"modelId": valid_model_id(row["prize"].get("modelId"))} if valid_model_id(row["prize"].get("modelId")) else {}),
             "token": issue_prize_token(game_id, player_id, "a", PLAYER_TOKEN_SECRET, award_id=row["id"])
             if row["state"] == "available" else None,
         } for row in awards]
@@ -1503,6 +1544,15 @@ def _player_response(meta: dict, player: dict, game_id: str, player_id: int, tok
             meta,
             payload.get("stackPrizes"),
             drive_awards,
+            lambda: game_lifecycle.pending_calculations(dynamo_r, game_id),
+        )
+    elif game_type == "LETRAS":
+        letras_awards = payload.get("nativePrizes") or []
+        payload["prizeOutcome"] = _letras_prize_outcome(
+            meta,
+            player,
+            letras_awards,
+            payload.get("prizeUnavailable") or [],
             lambda: game_lifecycle.pending_calculations(dynamo_r, game_id),
         )
     channels = stack_prizes.notification_channels(meta)

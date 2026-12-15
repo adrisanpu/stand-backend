@@ -367,15 +367,6 @@ Resources:
                 Resource:
                   - !Sub "${UserMediaBucket.Arn}/players/*"
                   - !Sub "${UserMediaBucket.Arn}/games/*"
-              - Effect: Allow
-                Action: s3:ListBucket
-                Resource: !GetAtt InfocardsUploadsBucket.Arn
-                Condition:
-                  StringLike:
-                    s3:prefix: "infocards/*"
-              - Effect: Allow
-                Action: s3:DeleteObject
-                Resource: !Sub "${InfocardsUploadsBucket.Arn}/infocards/*"
         - PolicyName: KivlyOwnerCredentials
           PolicyDocument:
             Version: "2012-10-17"
@@ -586,13 +577,6 @@ Resources:
                 Action:
                   - s3:PutObject
                 Resource: !Sub "${UserMediaBucket.Arn}/players/*"
-        - PolicyName: ParticipantInfocardsRead
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Effect: Allow
-                Action: s3:GetObject
-                Resource: !Sub "${InfocardsUploadsBucket.Arn}/infocards/*"
         - PolicyName: WalletPassCredentials
           PolicyDocument:
             Version: "2012-10-17"
@@ -892,17 +876,6 @@ Resources:
             AllowedOrigins: ["*"]
             MaxAge: 3600
 
-  InfocardsUploadsBucket:
-    Type: AWS::S3::Bucket
-    Properties:
-      BucketName: !Sub "stand-${Environment}-infocards-uploads-${AWS::AccountId}"
-      CorsConfiguration:
-        CorsRules:
-          - AllowedHeaders: ["*"]
-            AllowedMethods: [POST, PUT, GET]
-            AllowedOrigins: ["*"]
-            MaxAge: 3600
-
   UserMediaBucket:
     Type: AWS::S3::Bucket
     Properties:
@@ -1070,7 +1043,6 @@ Resources:
         Variables:
           USER_MEDIA_BUCKET: !Ref UserMediaBucket
           EMAIL_VERIFICATION_TABLE: !Ref StandEmailVerificationTable
-          INFOCARDS_BUCKET: !Ref InfocardsUploadsBucket
           CLIENT_INDEX_TABLE: !Ref StandClientIndexTable
           CHAR_BUCKET: !Ref StandProdEmpareja2CharBucket
       Events:
@@ -1381,7 +1353,6 @@ Resources:
           VALIDATE_LAMBDA: !Ref StandProdGameValidate
           SCORE_LAMBDA: !Ref StandProdGameScore
           USER_MEDIA_BUCKET: !Ref UserMediaBucket
-          INFOCARDS_BUCKET: !Ref InfocardsUploadsBucket
           CHAR_BUCKET: !Ref StandProdEmpareja2CharBucket
           CHAR_URL_TTL: "120"
           EMAIL_VERIFICATION_TABLE: !Ref StandEmailVerificationTable
@@ -1728,132 +1699,6 @@ Resources:
             ApiId: !Ref GameApi
             Path: /v1/user/media
             Method: DELETE
-
-# =========================
-# INFOCARDS
-# =========================
-
-  StandProdInfocardsRole:
-    Type: AWS::IAM::Role
-    Properties:
-      RoleName: !Sub "stand-${Environment}-infocards-role"
-      AssumeRolePolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: lambda.amazonaws.com
-            Action: sts:AssumeRole
-      Policies:
-        - PolicyName: !Sub "stand-${Environment}-infocards-policy"
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Sid: CloudWatchLogs
-                Effect: Allow
-                Action:
-                  - logs:CreateLogGroup
-                  - logs:CreateLogStream
-                  - logs:PutLogEvents
-                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/*"
-              - Sid: DynamoDB
-                Effect: Allow
-                Action:
-                  - dynamodb:GetItem
-                  - dynamodb:UpdateItem
-                Resource:
-                  - !Sub
-                    - "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}"
-                    - TableName: !Ref StandProdGameTable
-              - Sid: S3InfocardsUploads
-                Effect: Allow
-                Action:
-                  - s3:GetObject
-                  - s3:PutObject
-                Resource: !Sub "arn:aws:s3:::stand-${Environment}-infocards-uploads-${AWS::AccountId}/*"
-              - Sid: S3InfocardsPresign
-                Effect: Allow
-                Action:
-                  - s3:GetObject
-                Resource: !Sub "arn:aws:s3:::stand-${Environment}-infocards-uploads-${AWS::AccountId}/*"
-              - Sid: BedrockInvoke
-                Effect: Allow
-                Action:
-                  - bedrock:InvokeModel
-                Resource: !Sub "arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-lite-v1:0"
-  StandProdInfocardsFnGet:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub "stand-${Environment}-infocards-fn-get"
-      Description: Returns info cards for an INFOCARDS game (GET) and persists updated cards with media keys (PUT).
-      CodeUri: src/stand_prod_infocards_fn_get/
-      Handler: lambda_function.lambda_handler
-      Role: !GetAtt StandProdInfocardsRole.Arn
-      Layers:
-        - !Ref StandCommonLayer
-      Environment:
-        Variables:
-          INFOCARDS_BUCKET: !Ref InfocardsUploadsBucket
-      Events:
-        InfocardsGet:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/infocards
-            Method: GET
-        InfocardsPut:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/infocards
-            Method: PUT
-
-  StandProdInfocardsFnUploadUrl:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub "stand-${Environment}-infocards-fn-upload-url"
-      Description: Generates S3 presigned PUT URLs for infocards content uploads.
-      CodeUri: src/stand_prod_infocards_fn_upload_url/
-      Handler: lambda_function.lambda_handler
-      Role: !GetAtt StandProdInfocardsRole.Arn
-      Layers:
-        - !Ref StandCommonLayer
-      Timeout: 15
-      Environment:
-        Variables:
-          INFOCARDS_BUCKET: !Ref InfocardsUploadsBucket
-      Events:
-        InfocardsUploadUrlPost:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/infocards/upload-url
-            Method: POST
-
-  StandProdInfocardsFnProcess:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub "stand-${Environment}-infocards-fn-process"
-      Description: Processes uploaded content with Bedrock AI to generate info cards.
-      CodeUri: src/stand_prod_infocards_fn_process/
-      Handler: lambda_function.lambda_handler
-      Role: !GetAtt StandProdInfocardsRole.Arn
-      Layers:
-        - !Ref StandCommonLayer
-      Timeout: 120
-      MemorySize: 256
-      Environment:
-        Variables:
-          INFOCARDS_BUCKET: !Ref InfocardsUploadsBucket
-          BEDROCK_REGION: us-east-1
-          BEDROCK_MODEL_ID: amazon.nova-lite-v1:0
-      Events:
-        InfocardsProcessPost:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/infocards/process
-            Method: POST
 
 # =========================
 # OUTPUTS

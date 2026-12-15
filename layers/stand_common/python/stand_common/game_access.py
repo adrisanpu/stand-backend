@@ -7,8 +7,8 @@ _MOBILE_WEB = {"playModes": PLAY_MODES, "joinChannels": JOIN_CHANNELS}
 GAME_ACCESS_CAPABILITIES = {
     game_type: _MOBILE_WEB
     for game_type in (
-        "EMPAREJA2", "T1MER", "STACK", "BASKET", "DRIVE", "L3TRAS", "RULETA", "CUPIDO",
-        "SEMAFORO", "INFOCARDS", "IMPOSTOR",
+        "EMPAREJA2", "T1MER", "STACK", "BASKET", "DRIVE", "LETRAS", "RULETA", "CUPIDO",
+        "SEMAFORO", "IMPOSTOR",
     )
 }
 _DEFAULT_CAPABILITIES = _MOBILE_WEB

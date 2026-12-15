@@ -20,12 +20,11 @@ class Media:
             "games/owner/ABC123/ranking/prize.png",
             "games/staged/owner/ABC123/ranking/staged.png",
             "players/OTHER/1/profile.png", "games/owner/OTHER/prize.png", "users/owner/logos/logo.png",
-            "infocards/ABC123/source.pdf", "infocards/OTHER/source.pdf",
         }
         self.fail = False
 
     def list_objects_v2(self, Bucket, Prefix, ContinuationToken="", **_):
-        assert Bucket == ("infocards" if Prefix.startswith("infocards/") else "media")
+        assert Bucket == "media"
         keys = [key for key in sorted(self.keys) if key.startswith(Prefix) and key > ContinuationToken]
         page = {"Contents": [{"Key": key} for key in keys[:2]], "IsTruncated": len(keys) > 2}
         if len(keys) > 2:
@@ -47,7 +46,7 @@ def archived(rig, monkeypatch):
     for key, value in {
         "EMAIL_VERIFICATION_TABLE": "verification", "KIVLY_REGISTRATION_TABLE": "registration",
         "CLIENT_INDEX_TABLE": "client-index",
-        "USER_MEDIA_BUCKET": "media", "INFOCARDS_BUCKET": "infocards",
+        "USER_MEDIA_BUCKET": "media",
     }.items():
         monkeypatch.setenv(key, value)
     saved = meta(rig)
@@ -147,7 +146,7 @@ def test_pending_prizes_do_not_block_permanent_deletion(archived, changes):
     assert response["statusCode"] == 200
     assert prizes.records(archived, "ABC123") == []
     assert prizes.players(archived, "ABC123") == []
-    assert media.keys == {"players/OTHER/1/profile.png", "games/owner/OTHER/prize.png", "users/owner/logos/logo.png", "infocards/OTHER/source.pdf"}
+    assert media.keys == {"players/OTHER/1/profile.png", "games/owner/OTHER/prize.png", "users/owner/logos/logo.png"}
 
 
 @pytest.mark.parametrize("row", [
@@ -187,7 +186,7 @@ def test_permanent_deletion_cleans_only_this_events_local_data(archived):
     assert meta(archived) == {"gameId": "ABC123", "deletedAt": meta(archived)["deletedAt"], "isActive": False}
     assert [row["id"] for row in archived.Table("verification").rows.values()] == ["rate:recipient", "challenge:other"]
     assert [row["id"] for row in archived.Table("registration").rows.values()] == ["customer:shared", "request:other"]
-    assert media.keys == {"players/OTHER/1/profile.png", "games/owner/OTHER/prize.png", "users/owner/logos/logo.png", "infocards/OTHER/source.pdf"}
+    assert media.keys == {"players/OTHER/1/profile.png", "games/owner/OTHER/prize.png", "users/owner/logos/logo.png"}
     assert prizes.players(archived, "OTHER") and prizes.records(archived, "OTHER")
     assert response_body(invoke(archived, "GET", query={"archived": "true"}))["count"] == 0
     assert invoke(archived, "GET", query={"gameId": "ABC123"})["statusCode"] == 404
@@ -315,7 +314,7 @@ def test_media_cleanup_follows_continuation_tokens_after_deleting_previous_pages
     assert invoke(archived, "DELETE", {
         "gameId": "ABC123", "permanent": True, "confirmation": "Event",
     }, media=media)["statusCode"] == 200
-    assert media.keys == {"players/OTHER/1/profile.png", "games/owner/OTHER/prize.png", "users/owner/logos/logo.png", "infocards/OTHER/source.pdf"}
+    assert media.keys == {"players/OTHER/1/profile.png", "games/owner/OTHER/prize.png", "users/owner/logos/logo.png"}
 
 
 def test_preflight_deadline_never_starts_an_unchecked_deletion(archived):
@@ -364,7 +363,7 @@ def test_pending_coordinator_without_awards_is_deleted(archived):
 
 def test_type_writes_keep_owner_and_archive_guards_on_both_steps():
     table = MagicMock()
-    set_game_type_blob(table, "ABC123", "INFOCARDS", {"cards": []},
+    set_game_type_blob(table, "ABC123", "EMPAREJA2", {"cards": []},
                        condition_expression="ownerUserId = :owner", condition_values={":owner": "owner"})
     assert table.update_item.call_count == 2
     for call in table.update_item.call_args_list:
@@ -376,7 +375,7 @@ def test_type_write_surfaces_a_midflight_archive_instead_of_reporting_success():
     table = MagicMock()
     table.update_item.side_effect = [{}, FakeDynamoError("ConditionalCheckFailedException")]
     with pytest.raises(FakeDynamoError):
-        set_game_type_blob(table, "ABC123", "INFOCARDS", {"cards": []})
+        set_game_type_blob(table, "ABC123", "EMPAREJA2", {"cards": []})
     assert table.update_item.call_args.kwargs["ConditionExpression"] == GAME_MUTABLE_CONDITION
 
 

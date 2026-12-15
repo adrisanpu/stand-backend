@@ -5,7 +5,7 @@ from html import escape
 from io import BytesIO
 from urllib.parse import parse_qs, urlsplit
 
-from stand_common.kivly import reward_image_url
+from stand_common.prize_models import load_model_png
 from stand_common.utils import is_valid_email, is_valid_phone
 
 
@@ -163,10 +163,10 @@ def build_message(
         "Staff will check available rewards and redeem them in Kivly. "
         "This email does not reflect later changes or guarantee that the reward is still unredeemed.\n"
     )
-    photo = reward_image_url(prize.get("imageUrl"))
+    prize_model_png = load_model_png(prize.get("modelId"))
     message.add_alternative(
         _reward_email_html(
-            name, title, hero_image=photo,
+            name, title, prize_image=prize_model_png is not None,
             instructions=(
                 "Muestra este QR al personal. No necesitas wallet. El personal comprobara y canjeara el premio en Kivly.",
                 "Show this QR to staff. No wallet needed. Staff will check and redeem the reward in Kivly.",
@@ -198,6 +198,7 @@ def build_message(
         message.get_payload()[1].set_content(
             _reward_email_html(
                 name, title, club_name=club_name, logo=logo_png is not None,
+                prize_image=prize_model_png is not None,
                 instructions=("Muestra tu tarjeta de wallet o este QR al personal del local.",),
                 wallet_links=(
                     (("A\u00f1adir tarjeta a mi wallet", wallet_url, "Apple Wallet o Google Wallet"),)
@@ -218,6 +219,11 @@ def build_message(
                 logo_png, maintype="image", subtype="png", cid="<club-logo>",
                 filename="club-logo.png", disposition="inline",
             )
+    if prize_model_png is not None:
+        message.get_payload()[1].add_related(
+            prize_model_png, maintype="image", subtype="png", cid="<prize-photo>",
+            filename="stand-prize.png", disposition="inline",
+        )
     message.get_payload()[1].add_related(
         image.getvalue(), maintype="image", subtype="png", cid="<reward-qr>",
         filename="kivly-qr.png", disposition="inline",

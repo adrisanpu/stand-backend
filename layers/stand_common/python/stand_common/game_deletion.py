@@ -31,7 +31,7 @@ def permanent_delete(dynamo, meta, s3, secret):
         raise prizes.PrizeError("GameMustBeArchived")
     required = (
         "EMAIL_VERIFICATION_TABLE", "KIVLY_REGISTRATION_TABLE", "CLIENT_INDEX_TABLE",
-        "USER_MEDIA_BUCKET", "INFOCARDS_BUCKET",
+        "USER_MEDIA_BUCKET",
     )
     if not all(os.environ.get(key) for key in required):
         raise prizes.PrizeError("GameDeletionUnavailable", 503)
@@ -85,7 +85,6 @@ def permanent_delete(dynamo, meta, s3, secret):
         (media_bucket, f"players/{game_id}/"),
         (media_bucket, f"games/{meta['ownerUserId']}/{game_id}/"),
         (media_bucket, f"games/staged/{meta['ownerUserId']}/{game_id}/"),
-        (os.environ["INFOCARDS_BUCKET"], f"infocards/{game_id}/"),
     ):
         query = {"Bucket": bucket, "Prefix": prefix, "MaxKeys": 1000}
         while True:

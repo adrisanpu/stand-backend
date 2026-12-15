@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT / "src" / "stand_prod_game_fn_assign"))
 
 from assigners.generic import assign_generic
 from assigners import empareja2
-from assigners.l3tras import assign_l3tras
+from assigners.letras import assign_letras
 
 # Common fields expected in type[gameType] (no extra fields per type).
 COMMON_FIELDS = (
@@ -86,36 +86,36 @@ class TestAssignGenericUnknownType:
 
 
 # ---------------------------------------------------------------------------
-# L3TRAS assigner
+# LETRAS assigner
 # ---------------------------------------------------------------------------
 
 
-def _l3tras_meta(objective_word="STAND", normalize="UPPER"):
-    return {"type": {"L3TRAS": {"objectiveWord": objective_word, "normalize": normalize}}}
+def _letras_meta(objective_word="STAND"):
+    return {"type": {"LETRAS": {"objectiveWord": objective_word}}}
 
 
-class TestAssignL3tras:
+class TestAssignLetras:
     def test_letter_by_player_index(self):
-        ctx = _ctx("L3TRAS", player_id=1)
-        ctx["gameType"] = "L3TRAS"
-        ctx["gameMeta"] = _l3tras_meta("AB")
-        patch = assign_l3tras(ctx)
-        assert patch["type"]["L3TRAS"]["letter"] == "A"
-        assert patch["type"]["L3TRAS"]["raffleEligible"] is True
+        ctx = _ctx("LETRAS", player_id=1)
+        ctx["gameType"] = "LETRAS"
+        ctx["gameMeta"] = _letras_meta("AB")
+        patch = assign_letras(ctx)
+        assert patch["type"]["LETRAS"]["letter"] == "A"
+        assert patch["type"]["LETRAS"]["raffleEligible"] is True
 
     def test_letter_wraps(self):
-        ctx = _ctx("L3TRAS", player_id=3)
-        ctx["gameType"] = "L3TRAS"
-        ctx["gameMeta"] = _l3tras_meta("AB")
-        patch = assign_l3tras(ctx)
-        assert patch["type"]["L3TRAS"]["letter"] == "A"
+        ctx = _ctx("LETRAS", player_id=3)
+        ctx["gameType"] = "LETRAS"
+        ctx["gameMeta"] = _letras_meta("AB")
+        patch = assign_letras(ctx)
+        assert patch["type"]["LETRAS"]["letter"] == "A"
 
     def test_default_word_when_missing_meta(self):
-        ctx = _ctx("L3TRAS", player_id=1)
-        ctx["gameType"] = "L3TRAS"
+        ctx = _ctx("LETRAS", player_id=1)
+        ctx["gameType"] = "LETRAS"
         ctx["gameMeta"] = {}
-        patch = assign_l3tras(ctx)
-        assert patch["type"]["L3TRAS"]["letter"] == "S"
+        patch = assign_letras(ctx)
+        assert patch["type"]["LETRAS"]["letter"] == "S"
 
 
 def test_empareja2_assigner_returns_player_patch_without_dm_payloads(monkeypatch):

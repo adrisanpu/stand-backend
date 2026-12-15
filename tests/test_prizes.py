@@ -57,7 +57,7 @@ def test_prize_catalog_slot_matrix_and_optional_catalog_compatibility():
     assert allowed_prize_slots("EMPAREJA2", False) == {"validation"}
     assert allowed_prize_slots("T1MER", False) == {"ranking"}
     assert allowed_prize_slots("STACK", True) == {"ranking", "raffle"}
-    assert allowed_prize_slots("L3TRAS", True) == {"validation", "raffle"}
+    assert allowed_prize_slots("LETRAS", True) == {"validation", "raffle"}
 
     catalog = validate_prize_catalog(
         {"validation": {"name": "Premio", "limit": None}},

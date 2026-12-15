@@ -211,11 +211,11 @@ def _put_player(item: dict) -> None:
 # Import here (not top) to avoid circular imports
 from assigners.empareja2 import assign_empareja2
 from assigners.generic import assign_generic
-from assigners.l3tras import assign_l3tras
+from assigners.letras import assign_letras
 
 ASSIGNERS = {
     "EMPAREJA2": assign_empareja2,
-    "L3TRAS": assign_l3tras,
+    "LETRAS": assign_letras,
 }
 
 

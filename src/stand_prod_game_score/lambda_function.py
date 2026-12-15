@@ -143,8 +143,8 @@ def _handle_post(event):
             "ok": True, "gameId": game_id, "playerId": player_id, "result": result,
         }))
 
-    if game_type == "L3TRAS":
-        log("score_l3tras_ack", {"gameId": game_id, "success": body.get("success")})
+    if game_type == "LETRAS":
+        log("score_letras_ack", {"gameId": game_id, "success": body.get("success")})
         return _resp(200, {"ok": True, "gameId": game_id, "gameType": game_type})
 
     if game_type == "T1MER":

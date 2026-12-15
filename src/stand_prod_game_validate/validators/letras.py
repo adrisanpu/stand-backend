@@ -6,10 +6,10 @@ def _profile_pic_url(ctx: dict, player_item: dict) -> str:
     return (profile_pic_url(player_item) if profile_pic_url else "") or ""
 
 
-def validate_l3tras(ctx: dict):
+def validate_letras(ctx: dict):
     game_id = ctx["gameId"]
     codes = ctx["codes"]
-    game_type = (ctx.get("gameType") or "L3TRAS").upper()
+    game_type = (ctx.get("gameType") or "LETRAS").upper()
 
     to_int = ctx["to_int_code"]
     query_by_code = ctx["query_players_by_code"]

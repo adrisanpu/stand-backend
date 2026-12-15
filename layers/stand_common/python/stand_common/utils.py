@@ -124,7 +124,7 @@ def get_game_type_blob(game_item: dict, game_type_upper: str) -> dict:
     """
     Return the type-specific blob for a game from the game item.
     game_item: item from stand-prod-game-table (get_item/query).
-    game_type_upper: e.g. "INFOCARDS", "EMPAREJA2".
+    game_type_upper: e.g. "EMPAREJA2".
     """
     t = (game_item or {}).get("type") or {}
     return t.get((game_type_upper or "").upper()) or {}
@@ -140,7 +140,7 @@ def set_game_type_blob(table, game_id: str, game_type_upper: str, payload: dict,
     Write the type-specific blob for a game in stand-prod-game-table.
     table: boto3 dynamodb Table resource (games_table).
     game_id: PK of the game.
-    game_type_upper: e.g. "INFOCARDS".
+    game_type_upper: e.g. "EMPAREJA2".
     payload: dict to store under type.<game_type_upper>.
     updated_at: optional ISO string to set updatedAt.
     condition_expression: optional e.g. "attribute_exists(gameId)".
@@ -183,11 +183,10 @@ def set_game_type_blob(table, game_id: str, game_type_upper: str, payload: dict,
 GAME_DISPLAY_NAMES = {
     "T1MER": "T1MER",
     "RULETA": "RULETA",
-    "L3TRAS": "L3TRAS",
+    "LETRAS": "LETRAS",
     "EMPAREJA2": "EMPAREJA2",
     "CUPIDO": "CUPIDO",
     "SEMAFORO": "SEMAFORO",
-    "INFOCARDS": "INFOCARDS",
     "IMPOSTOR": "IMPOSTOR",
     "STACK": "STACK",
 }

@@ -1,4 +1,4 @@
-"""Tests for stand_prod_game_validate/validators/l3tras.py (single code per request)."""
+"""Tests for stand_prod_game_validate/validators/letras.py (single code per request)."""
 import sys
 from pathlib import Path
 
@@ -6,10 +6,10 @@ ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT / "layers" / "stand_common" / "python"))
 sys.path.insert(0, str(ROOT / "src" / "stand_prod_game_validate"))
 
-from validators.l3tras import validate_l3tras
+from validators.letras import validate_letras
 
 
-def _player(pid, code, letter, game_type="L3TRAS", quiz_required=False, quiz_completed=False, photo_key=None):
+def _player(pid, code, letter, game_type="LETRAS", quiz_required=False, quiz_completed=False, photo_key=None):
     item = {
         "playerId": pid,
         "validationCode": code,
@@ -28,7 +28,7 @@ def _player(pid, code, letter, game_type="L3TRAS", quiz_required=False, quiz_com
     return item
 
 
-def _ctx(players, codes, game_meta=None, game_type="L3TRAS"):
+def _ctx(players, codes, game_meta=None, game_type="LETRAS"):
     db = {p["validationCode"]: [p] for p in players}
 
     def to_int(c):
@@ -63,10 +63,10 @@ def _ctx(players, codes, game_meta=None, game_type="L3TRAS"):
     }
 
 
-def test_l3tras_single_code_ok():
+def test_letras_single_code_ok():
     players = [_player(1, 1001, "S")]
     ctx = _ctx(players, ["1001"])
-    r = validate_l3tras(ctx)
+    r = validate_letras(ctx)
     assert r["valid"] is True
     assert len(r["players"]) == 1
     assert r["players"][0]["letter"] == "S"
@@ -76,29 +76,29 @@ def test_l3tras_single_code_ok():
     assert r["results"][0]["letter"] == "S"
 
 
-def test_l3tras_profile_pic_url():
+def test_letras_profile_pic_url():
     players = [_player(1, 1001, "S", photo_key="players/p.jpg")]
     ctx = _ctx(players, ["1001"])
-    r = validate_l3tras(ctx)
+    r = validate_letras(ctx)
     assert r["valid"] is True
     assert r["players"][0]["profilePicUrl"] == "https://media.example.com/players/p.jpg"
 
 
-def test_l3tras_rejects_zero_or_many_codes():
+def test_letras_rejects_zero_or_many_codes():
     players = [_player(1, 1001, "S")]
-    assert validate_l3tras(_ctx(players, []))["reason"] == "invalid_code_count"
-    assert validate_l3tras(_ctx(players, ["1001", "1002"]))["reason"] == "invalid_code_count"
+    assert validate_letras(_ctx(players, []))["reason"] == "invalid_code_count"
+    assert validate_letras(_ctx(players, ["1001", "1002"]))["reason"] == "invalid_code_count"
 
 
-def test_l3tras_unknown_code():
+def test_letras_unknown_code():
     players = [_player(1, 111, "A")]
-    r = validate_l3tras(_ctx(players, ["999"]))
+    r = validate_letras(_ctx(players, ["999"]))
     assert r["valid"] is False
     assert r["reason"] == "no_code_match"
 
 
-def test_l3tras_quiz_not_completed():
+def test_letras_quiz_not_completed():
     players = [_player(1, 111, "A", quiz_required=True, quiz_completed=False)]
-    r = validate_l3tras(_ctx(players, ["111"]))
+    r = validate_letras(_ctx(players, ["111"]))
     assert r["valid"] is False
     assert r["reason"] == "quiz_not_completed"

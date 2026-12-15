@@ -189,13 +189,13 @@ def is_quiz_completed(player_item: dict, game_type_upper: str) -> bool:
 # ===== Validators registry =====
 from validators.empareja2 import validate_empareja2
 from validators.generic import validate_generic
-from validators.l3tras import validate_l3tras
+from validators.letras import validate_letras
 from validators.semaforo import validate_semaforo
 
 VALIDATORS = {
     "EMPAREJA2": validate_empareja2,
     "SEMAFORO": validate_semaforo,
-    "L3TRAS": validate_l3tras,
+    "LETRAS": validate_letras,
 }
 
 # ===== Entry =====

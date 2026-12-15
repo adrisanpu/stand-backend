@@ -274,8 +274,8 @@ def test_enabling_notification_without_rewriting_fields_immediately_changes_effe
 
 
 @pytest.mark.parametrize("game_type", [
-    "EMPAREJA2", "T1MER", "STACK", "BASKET", "RULETA", "L3TRAS",
-    "SEMAFORO", "INFOCARDS", "IMPOSTOR",
+    "EMPAREJA2", "T1MER", "STACK", "BASKET", "RULETA", "LETRAS",
+    "SEMAFORO", "IMPOSTOR",
 ])
 def test_creation_persists_required_profile_configuration_for_every_game(monkeypatch, game_type):
     table = MagicMock()

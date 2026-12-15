@@ -483,6 +483,8 @@ def definitions(dynamo, owner, games=None):
                 continue
             if pid not in entries:
                 entries[pid] = {**prize, "id": pid, "source": prize.get("source", "stand"), "games": []}
+            elif not entries[pid].get("modelId") and prize.get("modelId"):
+                entries[pid]["modelId"] = prize["modelId"]
             game = {"gameId": meta["gameId"], "name": meta.get("gameName") or meta["gameId"],
                     "active": bool(meta.get("isActive", True)) and not meta.get("archivedAt")
                         and not meta.get("deletionStartedAt") and meta.get("lifecycleState", "active") == "active"

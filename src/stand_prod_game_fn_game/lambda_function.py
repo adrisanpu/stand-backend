@@ -19,6 +19,7 @@ from stand_common.stack import game_config as stack_game_config, validate_config
 from stand_common import basket as basket_rules
 from stand_common import drive as drive_rules
 from stand_common.ruleta import game_config as ruleta_game_config, validate_config as validate_ruleta_config
+from stand_common.letras_word import normalize_letras_hex_color
 from botocore.exceptions import ClientError
 from boto3.dynamodb.conditions import Key
 from stand_common.utils import (
@@ -76,7 +77,7 @@ catalog_table = dynamodb.Table(CATALOG_TABLE)
 prize_s3 = boto3.client("s3")
 
 # ========= CONST =========
-SUPPORTED_GAME_TYPES = {"EMPAREJA2", "T1MER", "RULETA", "L3TRAS", "SEMAFORO", "INFOCARDS", "IMPOSTOR", "STACK", "BASKET", "DRIVE"}
+SUPPORTED_GAME_TYPES = {"EMPAREJA2", "T1MER", "RULETA", "LETRAS", "SEMAFORO", "IMPOSTOR", "STACK", "BASKET", "DRIVE"}
 
 JOIN_CODE_MAX_ATTEMPTS = 10
 LEGACY_SETUP_REVIEW_SECTIONS = ("appearance", "configuration", "form", "questionnaire", "conditions", "prizes")
@@ -884,8 +885,9 @@ def _handle_get(event):
         if (item.get("gameType") or "").upper() == "EMPAREJA2":
             payload["settings"] = {"empareja2": (item.get("type") or {}).get("EMPAREJA2") or {}}
             payload["empareja2CatalogPairCount"] = _empareja2_catalog_pair_count()
-        elif (item.get("gameType") or "").upper() == "L3TRAS":
-            payload["settings"] = {"l3tras": (item.get("type") or {}).get("L3TRAS") or {}}
+        elif (item.get("gameType") or "").upper() == "LETRAS":
+            raw_letras = (item.get("type") or {}).get("LETRAS") or {}
+            payload["settings"] = {"letras": {k: v for k, v in raw_letras.items() if k != "validationTimeLimitSeconds"}}
         elif (item.get("gameType") or "").upper() == "IMPOSTOR":
             payload["settings"] = {"impostor": (item.get("type") or {}).get("IMPOSTOR") or {}}
         elif (item.get("gameType") or "").upper() == "STACK":
@@ -1447,7 +1449,7 @@ def _handle_post(event):
 
     for _ in range(JOIN_CODE_MAX_ATTEMPTS):
         candidate = _new_join_code()
-        requires_validation = (game_type or "").upper() != "INFOCARDS"
+        requires_validation = True
         item = {
             "gameId": candidate,
             "ownerUserId": owner_user_id,
@@ -1529,7 +1531,7 @@ def _handle_put(event):
     body: { "gameId": "XXXXXX", "isActive": true/false?, "settings": { "empareja2": { "numPairs": N?, "maxValidations": M? } }? }
     - isActive: optional boolean. If provided, updates isActive and updatedAt.
     - settings.empareja2: optional. If provided, merges into type.EMPAREJA2 (numPairs: int >= 1 or None, maxValidations: int >= 0 or None).
-    - settings.l3tras: optional. Merges into type.L3TRAS (objectiveWord, always stored uppercase).
+    - settings.letras: optional. Merges into type.LETRAS (objectiveWord, always stored uppercase; optional primaryColor/accentColor).
     - setupReview: exclusive update with {section, confirmed, expectedRevision} or
       {finish: true, expectedRevision}. Returns persisted setupReview; all six
       sections must be confirmed before finishing. Missing setupReview means
@@ -1563,7 +1565,7 @@ def _handle_put(event):
         return _resp(400, {"error": "settings.drive must be an object."})
     empareja2_settings = settings.get("empareja2")
     prize_update = settings.get("prizeDelivered")
-    l3tras_settings = settings.get("l3tras")
+    letras_settings = settings.get("letras")
     impostor_settings = settings.get("impostor")
     stack_settings = settings.get("stack")
     basket_settings = settings.get("basket")
@@ -1594,7 +1596,7 @@ def _handle_put(event):
         is_active is None
         and not empareja2_settings
         and not prize_update
-        and not l3tras_settings
+        and not letras_settings
         and not impostor_settings
         and stack_settings is None
         and basket_settings is None
@@ -1970,36 +1972,36 @@ def _handle_put(event):
             log("Update type.EMPAREJA2 failed", {"error": str(e)})
             return _resp(500, {"error": "UpdateFailed", "detail": str(e)})
 
-    if l3tras_settings is not None and isinstance(l3tras_settings, dict) and l3tras_settings:
-        if (item.get("gameType") or "").upper() != "L3TRAS":
-            return _resp(400, {"error": "settings.l3tras is only valid for L3TRAS games."})
-        current_blob = (item.get("type") or {}).get("L3TRAS") or {}
-        merged = {**current_blob}
-        if "objectiveWord" in l3tras_settings and l3tras_settings["objectiveWord"] is not None:
-            raw = str(l3tras_settings["objectiveWord"]).strip()
+    if letras_settings is not None and isinstance(letras_settings, dict) and letras_settings:
+        if (item.get("gameType") or "").upper() != "LETRAS":
+            return _resp(400, {"error": "settings.letras is only valid for LETRAS games."})
+        if "validationTimeLimitSeconds" in letras_settings:
+            return _resp(400, {"error": "settings.letras.validationTimeLimitSeconds is no longer supported."})
+        current_blob = (item.get("type") or {}).get("LETRAS") or {}
+        merged = {k: v for k, v in current_blob.items() if k not in ("validationTimeLimitSeconds", "normalize")}
+        if "objectiveWord" in letras_settings and letras_settings["objectiveWord"] is not None:
+            raw = str(letras_settings["objectiveWord"]).strip()
             letters_only = "".join(c for c in raw if c.isalpha())
             if not letters_only:
-                return _resp(400, {"error": "settings.l3tras.objectiveWord must contain at least one letter."})
+                return _resp(400, {"error": "settings.letras.objectiveWord must contain at least one letter."})
             if len(letters_only) > 40:
-                return _resp(400, {"error": "settings.l3tras.objectiveWord must be at most 40 letters."})
+                return _resp(400, {"error": "settings.letras.objectiveWord must be at most 40 letters."})
             merged["objectiveWord"] = letters_only.upper()
-        if "validationTimeLimitSeconds" in l3tras_settings and l3tras_settings["validationTimeLimitSeconds"] is not None:
-            try:
-                tls = int(l3tras_settings["validationTimeLimitSeconds"])
-            except Exception:
-                return _resp(400, {"error": "settings.l3tras.validationTimeLimitSeconds must be an integer."})
-            if tls < 15 or tls > 3600:
-                return _resp(
-                    400,
-                    {"error": "settings.l3tras.validationTimeLimitSeconds must be between 15 and 3600 (seconds)."},
-                )
-            merged["validationTimeLimitSeconds"] = tls
-        merged.pop("normalize", None)
+        for color_key in ("primaryColor", "accentColor"):
+            if color_key in letras_settings:
+                try:
+                    normalized_color = normalize_letras_hex_color(letras_settings[color_key])
+                except ValueError:
+                    return _resp(400, {"error": f"settings.letras.{color_key} must be a valid #RRGGBB hex color."})
+                if normalized_color is None:
+                    merged.pop(color_key, None)
+                else:
+                    merged[color_key] = normalized_color
         try:
             set_game_type_blob(
                 games_table,
                 game_id,
-                "L3TRAS",
+                "LETRAS",
                 merged,
                 updated_at=now,
                 condition_expression=config_condition,
@@ -2008,7 +2010,7 @@ def _handle_put(event):
         except ClientError as e:
             if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
                 return _resp(404, {"error": "Game not found (or not owner)", "gameId": game_id})
-            log("Update type.L3TRAS failed", {"error": str(e)})
+            log("Update type.LETRAS failed", {"error": str(e)})
             return _resp(500, {"error": "UpdateFailed", "detail": str(e)})
 
     if impostor_settings is not None and isinstance(impostor_settings, dict) and impostor_settings:

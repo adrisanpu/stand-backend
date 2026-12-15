@@ -14,15 +14,15 @@ def game(monkeypatch):
     monkeypatch.setenv("GAMEPLAYER_TABLE", "players")
     monkeypatch.setattr(mobile, "now_ms", lambda: 100_000)
     monkeypatch.setattr(mobile.kivly_registration, "require_player", MagicMock())
-    return {"gameId": "ABC123", "gameType": "L3TRAS", "isActive": True,
-            "type": {"L3TRAS": {"objectiveWord": "AA", "validationTimeLimitSeconds": 15}}}
+    return {"gameId": "ABC123", "gameType": "LETRAS", "isActive": True,
+            "type": {"LETRAS": {"objectiveWord": "AA"}}}
 
 
 @pytest.fixture
 def world(monkeypatch, game):
     rows = {i: {"gameId": game["gameId"], "playerId": i, "username": f"Player {i}",
                 "validationCode": 1000 + i, "type": {
-                    "L3TRAS": {"letter": "A"}, "SEMAFORO": {"quizCompleted": True, "quizAnswers": {"q2": "a"}},
+                    "LETRAS": {"letter": "A"}, "SEMAFORO": {"quizCompleted": True, "quizAnswers": {"q2": "a"}},
                 }} for i in range(1, 4)}
     db = MagicMock()
     db.Table.return_value.get_item.side_effect = lambda Key, **_: {"Item": copy.deepcopy(rows[Key["playerId"]])}
@@ -72,15 +72,54 @@ def test_word_cannot_finish_without_token_owner(game, world):
     assert not world[0][1].get("validated")
 
 
-def test_expired_word_restarts_server_timer_and_discards_old_letters(game, world, monkeypatch):
+def test_letras_has_no_timer_and_preserves_legacy_expired_progress(game, world, monkeypatch):
     move(game, world, "code", code="1001")
-    assert world[0][1]["mobilePlay"]["expiresAt"] == 115000
-    monkeypatch.setattr(mobile, "now_ms", lambda: 116000)
-    assert mobile.assignment(game, world[0][1])["play"]["phase"] == "expired"
+    assert "expiresAt" not in world[0][1]["mobilePlay"]
+    monkeypatch.setattr(mobile, "now_ms", lambda: 999_999_999)
+    public = mobile.assignment(game, world[0][1])
+    assert public["play"]["phase"] == "collecting"
+    assert "expiresAt" not in public["play"]
+    # Defensive check: even if legacy state still had expired/expiresAt, progress stays collectible
+    world[0][1]["mobilePlay"]["phase"] = "expired"
+    world[0][1]["mobilePlay"]["expiresAt"] = 1000
+    public_legacy = mobile.assignment(game, world[0][1])
+    assert public_legacy["play"]["phase"] == "collecting"
+    assert "expiresAt" not in public_legacy["play"]
     move(game, world, "code", code="1002")
+    assert world[0][1]["mobilePlay"]["phase"] == "finished"
+    assert world[0][1]["validated"] and world[0][2]["validated"]
+    assert "expiresAt" not in world[0][1]["mobilePlay"]
+
+
+def test_letras_reset_clears_incomplete_progress_but_cannot_reset_finished(game, world):
+    move(game, world, "code", code="1001")
     assert world[0][1]["mobilePlay"]["slots"] == ["A", None]
-    assert world[0][1]["mobilePlay"]["playerIds"] == [2]
-    assert world[0][1]["mobilePlay"]["expiresAt"] == 131000
+    move(game, world, "reset")
+    assert world[0][1]["mobilePlay"]["phase"] == "idle"
+    move(game, world, "code", code="1001")
+    move(game, world, "code", code="1002")
+    assert world[0][1]["mobilePlay"]["phase"] == "finished"
+    with pytest.raises(mobile.PlayError) as error:
+        move(game, world, "reset")
+    assert error.value.code == "AlreadyFinished"
+
+
+def test_letras_supports_40_letter_word(game, world):
+    long_word = "ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMN"
+    assert len(long_word) == 40
+    game["type"]["LETRAS"]["objectiveWord"] = long_word
+    rows, _, _, awards = world
+    rows.clear()
+    for idx, ch in enumerate(long_word, start=1):
+        rows[idx] = {
+            "gameId": game["gameId"], "playerId": idx, "username": f"Player {idx}",
+            "validationCode": 1000 + idx, "type": {"LETRAS": {"letter": ch}},
+        }
+    for idx in range(1, 41):
+        move(game, world, "code", code=str(1000 + idx))
+    assert rows[1]["mobilePlay"]["phase"] == "finished"
+    assert len(rows[1]["mobilePlay"]["validatedIds"]) == 40
+    assert awards.call_count == 40
 
 
 def test_retry_returns_same_result_without_second_write(game, world):
@@ -184,12 +223,6 @@ def test_after_game_questionnaire_does_not_deadlock_pair_validation(game, world)
     assert world[0][1]["mobilePlay"]["phase"] == "finished"
 
 
-def test_registration_questionnaire_hides_infocards_until_completed(game, world):
-    game.update(gameType="INFOCARDS", formConfig={**game_forms.DEFAULT, "quizMoment": "after_registration"},
-                type={"INFOCARDS": {"cards": [{"id": "secret", "title": "Private content"}]}})
-    assert "cards" not in mobile.assignment(game, world[0][1])
-
-
 def test_cupido_pair_is_distinct_and_has_no_unimplemented_matching_claim(game, world):
     game["gameType"] = "CUPIDO"
     with pytest.raises(mobile.PlayError) as error:
@@ -197,23 +230,6 @@ def test_cupido_pair_is_distinct_and_has_no_unimplemented_matching_claim(game, w
     assert error.value.code == "SameCode"
     move(game, world, "pair", code="1002")
     assert world[0][1]["mobilePlay"]["result"] == "won"
-
-
-def test_infocards_only_presigns_game_keys_and_strips_storage_fields(game, world, monkeypatch):
-    game.update(gameType="INFOCARDS", type={"INFOCARDS": {"cards": [
-        {"id": "second", "title": "Second", "order": 2, "imageKey": "infocards/FOREIGN/private"},
-        {"id": "first", "title": "First", "order": 1, "imageKey": "infocards/ABC123/image"},
-    ]}})
-    monkeypatch.setenv("INFOCARDS_BUCKET", "cards")
-    s3 = MagicMock()
-    s3.generate_presigned_url.return_value = "signed"
-    monkeypatch.setattr(mobile.boto3, "client", lambda *_: s3)
-    cards = mobile.assignment(game, world[0][1])["cards"]
-    assert [card["id"] for card in cards] == ["first", "second"]
-    assert cards[0]["imageUrl"] == "signed"
-    assert cards[1]["imageUrl"] is None
-    assert "imageKey" not in json.dumps(cards)
-    s3.generate_presigned_url.assert_called_once()
 
 
 def test_transaction_guards_active_game_state_owner_and_all_player_validation(game, monkeypatch):
@@ -261,6 +277,37 @@ def test_public_play_executes_and_rereads_safe_assignment(game, world, monkeypat
     })})
     assert response["statusCode"] == 200
     payload = json.loads(response["body"])
-    assert payload["assignment"]["gameType"] == "L3TRAS"
+    assert payload["assignment"]["gameType"] == "LETRAS"
     assert payload["assignment"]["play"]["slots"] == ["A", None]
     assert "playerIds" not in payload["assignment"]["play"]
+    assert payload["prizeOutcome"] == "not_applicable"
+
+
+def test_letras_prize_outcome_states():
+    meta_no_prizes = {"gameId": "ABC123", "gameType": "LETRAS", "isActive": True}
+    assert public_mod._letras_prize_outcome(meta_no_prizes, {"validated": True}, [], [], lambda: False) == "not_applicable"
+
+    meta_val = {
+        "gameId": "ABC123", "gameType": "LETRAS", "isActive": True,
+        "prizeCatalog": {"validation": {"name": "Camiseta", "limit": 5}},
+    }
+    assert public_mod._letras_prize_outcome(meta_val, {"validated": True}, [{"id": "award_1"}], [], lambda: False) == "won"
+    assert public_mod._letras_prize_outcome(meta_val, {"validated": True}, [], [{"slot": "validation"}], lambda: False) == "lost"
+    assert public_mod._letras_prize_outcome(meta_val, {"validated": False}, [], [], lambda: False) == "pending"
+
+    meta_closed = {
+        **meta_val, "isActive": False, "lifecycleState": "inactive",
+        "closeCycle": 1, "nativeSettledCycle": 1,
+    }
+    assert public_mod._letras_prize_outcome(meta_closed, {"validated": False}, [], [], lambda: False) == "lost"
+    assert public_mod._letras_prize_outcome(meta_closed, {"validated": False}, [], [], lambda: True) == "pending"
+
+
+def test_letras_public_config_defaults_and_colors():
+    from stand_common.letras_word import letras_public_config, DEFAULT_LETRAS_PRIMARY_COLOR, DEFAULT_LETRAS_ACCENT_COLOR
+
+    cfg = letras_public_config({"type": {"LETRAS": {"objectiveWord": "gol", "primaryColor": "#12ab34", "accentColor": "#ff9900"}}})
+    assert cfg == {"objectiveWord": "GOL", "primaryColor": "#12AB34", "accentColor": "#FF9900"}
+    fallback = letras_public_config({"type": {"LETRAS": {"objectiveWord": "GOL", "primaryColor": "invalid"}}})
+    assert fallback["primaryColor"] == DEFAULT_LETRAS_PRIMARY_COLOR
+    assert fallback["accentColor"] == DEFAULT_LETRAS_ACCENT_COLOR

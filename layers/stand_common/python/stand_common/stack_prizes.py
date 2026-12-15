@@ -17,6 +17,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from stand_common import kivly_registration as registration
 from stand_common import prize_inventory, stack_auto_close
 from stand_common.kivly import reward_image_url
+from stand_common.prize_models import normalize_model_id, valid_model_id
 from stand_common.prizes import prize_image_key
 from stand_common.stack import get_ranking
 from stand_common.utils import _iso_now, get_game_type_blob, log
@@ -179,6 +180,7 @@ def legacy_program(meta):
         catalog.append({"id": "legacy_" + slot, "source": "stand", "name": prize["name"],
                         "stockTotal": 1000,
                         "imageKey": prize.get("imageKey"), "limit": prize.get("limit"),
+                        **({"modelId": valid_model_id(prize.get("modelId"))} if valid_model_id(prize.get("modelId")) else {}),
                         **({"sharedPrizeId": prize["sharedPrizeId"]} if prize.get("sharedPrizeId") else {})})
         rule = {"id": "legacy_" + slot, "condition": condition, "mode": "all",
                 "allocations": [{"prizeId": "legacy_" + slot, "quantity": 1}]}
@@ -280,7 +282,7 @@ def validate_program(raw, meta, conn, rewards, raffles_enabled, shared_catalog=N
             raise PrizeError("InvalidStackPrizeStock", 400)
         value["stockTotal"] = stock_total
         if value["source"] == "stand":
-            if set(prize) - {"id", "source", "name", "imageKey", "imageUrl", "limit", "stockTotal", "sharedPrizeId"}:
+            if set(prize) - {"id", "source", "name", "imageKey", "imageUrl", "limit", "stockTotal", "sharedPrizeId", "modelId"}:
                 raise PrizeError("InvalidStackPrize", 400)
             shared_id = prize.get("sharedPrizeId")
             shared = next((entry for entry in shared_catalog or []
@@ -291,17 +293,26 @@ def validate_program(raw, meta, conn, rewards, raffles_enabled, shared_catalog=N
             if key and not shared and not any(prize_image_key(meta["ownerUserId"], meta["gameId"], slot, key)
                                               for slot in ("ranking", "raffle", "validation")):
                 raise PrizeError("InvalidStackPrizeImage", 400)
+            if shared:
+                model_id = valid_model_id(shared.get("modelId"))
+            else:
+                try:
+                    model_id = normalize_model_id(prize.get("modelId"))
+                except ValueError:
+                    raise PrizeError("InvalidStackPrizeModel", 400) from None
             limit = prize.get("limit")
             if limit is not None and (type(limit) is not int or limit < 0):
                 raise PrizeError("InvalidStackPrizeLimit", 400)
             value.update(name=shared["name"] if shared else name.strip(),
                          imageKey=key, limit=limit)
+            if model_id is not None:
+                value["modelId"] = model_id
             if shared:
                 value["sharedPrizeId"] = shared_id
         elif value["source"] == "kivly":
             if game_type == "BASKET":
                 raise PrizeError("InvalidStackPrizeSource", 400)
-            if set(prize) - {"id", "source", "name", "rewardId", "locationId", "stockTotal", "imageUrl", "imageKey"}:
+            if set(prize) - {"id", "source", "name", "rewardId", "locationId", "stockTotal", "imageUrl", "imageKey", "modelId"}:
                 raise PrizeError("InvalidStackPrize", 400)
             if "imageKey" in prize:
                 key = prize["imageKey"]
@@ -311,6 +322,12 @@ def validate_program(raw, meta, conn, rewards, raffles_enabled, shared_catalog=N
                 ):
                     raise PrizeError("InvalidStackPrizeImage", 400)
                 value["imageKey"] = key
+            try:
+                model_id = normalize_model_id(prize.get("modelId"))
+            except ValueError:
+                raise PrizeError("InvalidStackPrizeModel", 400) from None
+            if model_id is not None:
+                value["modelId"] = model_id
             if not conn or prize.get("locationId") != conn["locationId"]:
                 raise PrizeError("KivlyConnectionChanged")
             selected = next((r for r in rewards if r["id"] == prize.get("rewardId")), None)
@@ -453,8 +470,15 @@ def promotional_rules(meta):
                     if key in rule}),
                 **({"requireInstagramFollow": True} if rule.get("requireInstagramFollow") is True else {}),
                 "names": [p["name"] for p in configured],
-                "prizes": [{"id": p["id"], "name": p["name"], "imageUrl": image_url(p, meta)}
-                           for p in configured],
+                "prizes": [
+                    {
+                        "id": p["id"],
+                        "name": p["name"],
+                        "imageUrl": image_url(p, meta),
+                        **({"modelId": valid_model_id(p.get("modelId"))} if valid_model_id(p.get("modelId")) else {}),
+                    }
+                    for p in configured
+                ],
             })
     return result
 
@@ -957,7 +981,9 @@ def public_awards(dynamo, meta, player, issue_token):
             continue
         prize = row["prize"]
         awards.append({"id": row["id"], "source": prize["source"], "name": prize["name"],
-                       "imageUrl": image_url(prize, meta), "condition": row["condition"], "state": row["state"],
+                       "imageUrl": image_url(prize, meta),
+                       **({"modelId": valid_model_id(prize.get("modelId"))} if valid_model_id(prize.get("modelId")) else {}),
+                       "condition": row["condition"], "state": row["state"],
                        "deliveryChannel": "wallet",
                        "emailState": email_delivery_state(row), "emailError": row.get("emailError"),
                        "token": issue_token(row["id"]) if prize["source"] == "stand" and row["state"] == "available" else None})
@@ -1040,7 +1066,10 @@ def redeem(dynamo, game_id, player_id, award_id):
             prize_inventory.write(dynamo, operations)
         except prize_inventory.InventoryError as exc:
             raise PrizeError(exc.code, exc.status) from None
-        return {"name": row["prize"]["name"], "limit": None, "imageUrl": image_url(row["prize"], meta)}
+        return {
+            "name": row["prize"]["name"], "limit": None, "imageUrl": image_url(row["prize"], meta),
+            **({"modelId": valid_model_id(row["prize"].get("modelId"))} if valid_model_id(row["prize"].get("modelId")) else {}),
+        }
     try:
         table(dynamo).update_item(
             Key=key, UpdateExpression="SET #s = :delivered, deliveredAt = :now",
@@ -1052,7 +1081,10 @@ def redeem(dynamo, game_id, player_id, award_id):
         if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
             raise PrizeError("AlreadyDelivered") from None
         raise
-    return {"name": row["prize"]["name"], "limit": None, "imageUrl": image_url(row["prize"])}
+    return {
+        "name": row["prize"]["name"], "limit": None, "imageUrl": image_url(row["prize"]),
+        **({"modelId": valid_model_id(row["prize"].get("modelId"))} if valid_model_id(row["prize"].get("modelId")) else {}),
+    }
 
 RELEASABLE_STATES = {"stand": {"available"}, "kivly": {"connection_required"}}
 

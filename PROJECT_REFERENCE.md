@@ -17,9 +17,9 @@ that a dev or production stack has been updated.
 ## Editable Home and mobile gameplay
 
 The stand renders only a Home canvas; gameplay runs through participant-token
-endpoints on phones. L3TRAS gathers codes on one phone; SEMAFORO and CUPIDO validate
+endpoints on phones. LETRAS gathers codes on one phone; SEMAFORO and CUPIDO validate
 from one participant's phone; SEMAFORO's cross quiz alternates turns there.
-INFOCARDS serves participant-authorized swipeable cards. CUPIDO remains development-only.
+CUPIDO remains development-only.
 `POST /public/player` with `action: "play"` uses revision/request IDs for retries;
 the server owns timing, validation, results, rewards, and private-answer evaluation.
 
@@ -250,7 +250,7 @@ Media URLs are signed on reads; persisted settings continue to contain only keys
 The quiz moment can be `disabled`, `after_registration`, `after_game`, `prize`
 or `raffle`.
 It stores owned image keys, never signed URLs. After-game placement is rejected
-for INFOCARDS and IMPOSTOR until a suitable final participant event is supported.
+for IMPOSTOR until a suitable final participant event is supported.
 
 Questions retain `quizOrder`/`quizQuestions`. A participant submits all answers
 using `POST /v1/public/player` with
@@ -318,9 +318,8 @@ and SAM route/environment changes together.
 
 The game table (`stand-prod-game-table` in prod, `stand-dev-game-table` in dev) uses a generic **`type`** attribute (DynamoDB Map) for game-type-specific configuration, mirroring the pattern used in **stand-prod-gameplayer-table**. This avoids adding a new top-level column for each new game type.
 
-- **Structure:** `type.<GAME_TYPE>` where `GAME_TYPE` is the same value as `gameType` in uppercase (e.g. `INFOCARDS`, `EMPAREJA2`).
-- **Example:** For an INFOCARDS game, cards are stored under `type.INFOCARDS.cards`; the blob can include other keys (e.g. `sourceUploadKey`) as needed.
-- **Usage:** Use the helpers from `stand_common.utils`: `get_game_type_blob(game_item, "INFOCARDS")` to read and `set_game_type_blob(games_table, game_id, "INFOCARDS", {"cards": [...]}, updated_at=...)` to write. New game types that need type-specific blobs should follow the same pattern and reuse the `type` column instead of defining new top-level attributes.
+- **Structure:** `type.<GAME_TYPE>` where `GAME_TYPE` is the same value as `gameType` in uppercase (e.g. `EMPAREJA2`).
+- **Usage:** Use the helpers from `stand_common.utils`: `get_game_type_blob(game_item, "EMPAREJA2")` to read and `set_game_type_blob(games_table, game_id, "EMPAREJA2", {...}, updated_at=...)` to write. New game types that need type-specific blobs should follow the same pattern and reuse the `type` column instead of defining new top-level attributes.
 
 ## Owner game listing
 
@@ -372,15 +371,6 @@ Native catalog saves with `preserveRewardConditions: true` similarly retain the
 latest existing T1MER top, with a catalog comparison at write time.
 The legacy whole-program API remains compatible; there is no new rule engine.
 
-INFOCARDS persists optional `cardLayouts` (`top/left/right/bottom`, keyed by card
-ID) alongside cards in `type.INFOCARDS`, instead of leaving these edits only in
-one browser. Regeneration preserves other blob settings. Editing, media upload
-requests and AI generation reject inactive events, with active write guards on
-card writes. Reads remain available for the administration's read-only
-view. Registration, catalogs and integrations are not part of mechanic saves.
-No tables, dependencies, services or automatic deployment are added. Deploy the
-game handler/shared layer and affected INFOCARDS functions together with the
-compatible frontend.
 
 ## Prize delivery and Wallet (delivery 1C)
 
@@ -647,10 +637,9 @@ settings/logos and global rate limits are never deleted.
 After checks, `deletionStartedAt` permanently prevents restoration while the
 handler deletes event-specific verification/registration records, email identity
 mappings, players, awards/jobs and media under this event's exact photo/prize/staging
-prefixes and `infocards/{gameId}/` in the INFOCARDS upload bucket. Shared content
+prefixes. Shared content
 is untouched. Metadata/configuration writers reject archived/deleted events
-at write time, including delayed INFOCARDS generation and both steps of the
-type-blob helper, so stale requests cannot restore deleted event content.
+at write time, including both steps of the type-blob helper, so stale requests cannot restore deleted event content.
 Auxiliary tables have no event index; this infrequent owner action
 uses paginated filtered scans, with no new index or service. Cleanup is bounded
 to 18 seconds/500 steps per request. A partial failure or `GameDeletionInProgress`
@@ -930,7 +919,7 @@ Authenticated `PUT /v1/game` accepts a `prizeCatalog` replacement:
 ```
 
 Catalog slots are optional and omitted slots are not configured. Validation is
-available for EMPAREJA2, CUPIDO, SEMAFORO and L3TRAS; ranking for T1MER and
+available for EMPAREJA2, CUPIDO, SEMAFORO and LETRAS; ranking for T1MER and
 STACK; raffle prizes retain the existing paid-plan availability. `name` is a
 non-empty string (up to 200 characters), `limit` is a non-negative integer or
 `null`, and ranking `topX` is an integer from 1 to 100. `imageKey` may be

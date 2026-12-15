@@ -174,9 +174,9 @@ def _is_validated(it: dict) -> bool:
 
 
 def _requires_validation(game: dict, game_type: str) -> bool:
-    """True if game uses validation code for raffle eligibility; False for no-validation games (e.g. INFOCARDS)."""
+    """True if game uses validation code for raffle eligibility."""
     blob = get_game_type_blob(game or {}, game_type)
-    default = False if (game_type or "").upper() == "INFOCARDS" else True
+    default = True
     val = blob.get("requiresValidation", default)
     if isinstance(val, str):
         return val.strip().lower() in ("1", "true", "yes")

@@ -173,21 +173,6 @@ def test_user_media_registration_rejects_foreign_s3_key(monkeypatch):
     table.update_item.assert_not_called()
 
 
-def test_infocards_processing_rejects_keys_from_other_games():
-    process = _load("audit_infocards_process", "src", "stand_prod_infocards_fn_process", "lambda_function.py")
-    process.GAMES_TABLE = "games"
-    process.games_table = MagicMock()
-    process.games_table.get_item.return_value = {"Item": {"gameId": "GAME01", "ownerUserId": "owner"}}
-    process.s3 = MagicMock()
-    response = process.lambda_handler(
-        _http_event(
-            "POST",
-            {"gameId": "GAME01", "fileKeys": ["infocards/GAME02/secret.pdf"]},
-        ),
-        None,
-    )
-    assert response["statusCode"] == 400
-    process.s3.get_object.assert_not_called()
 
 
 def test_t1mer_score_response_uses_submitted_timer():

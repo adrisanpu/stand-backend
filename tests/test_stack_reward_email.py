@@ -234,8 +234,8 @@ def test_reward_email_rejects_invalid_sender_name(email_rig, monkeypatch):
 
 
 @pytest.mark.parametrize("game_type", [
-    "EMPAREJA2", "T1MER", "STACK", "RULETA", "L3TRAS",
-    "CUPIDO", "SEMAFORO", "INFOCARDS", "IMPOSTOR",
+    "EMPAREJA2", "T1MER", "STACK", "RULETA", "LETRAS",
+    "CUPIDO", "SEMAFORO", "IMPOSTOR",
 ])
 def test_native_stand_reward_email_uses_shared_format_for_every_game(email_rig, game_type):
     worker, rig, _, _, ses = email_rig
@@ -683,30 +683,26 @@ def test_email_branding_uses_selected_logo_and_resolved_wallet_for_owner(rig, mo
     )
 
 
-def test_stand_email_prize_image_is_loaded_only_from_owner_game_asset(rig, monkeypatch):
+def test_stand_email_prize_image_loads_packaged_model_png_and_ignores_legacy_photo(rig, monkeypatch):
     worker = delivery_module(monkeypatch, rig)
-    monkeypatch.setenv("GAMES_TABLE", "games")
-    monkeypatch.setenv("USER_MEDIA_BUCKET", "user-media")
-    game = meta(rig)
-    rig.Table("games").put_item(Item=game)
-    image_key = "games/owner/ABC123/ranking/01234567-89ab-cdef-0123-456789abcdef.png"
     s3 = MagicMock()
-    s3.get_object.return_value = {
-        "Body": BytesIO(TEST_LOGO_PNG), "ContentType": "image/png",
-        "ContentLength": len(TEST_LOGO_PNG),
-    }
     monkeypatch.setattr(worker.boto3, "client", lambda service: s3)
 
     image = worker._stand_prize_image(
         rig, {"gameId": "ABC123", "ownerUserId": "owner"},
-        {"source": "stand", "name": "Coffee", "imageKey": image_key},
+        {"source": "stand", "name": "Chupito", "modelId": "chupito",
+         "imageKey": "games/owner/ABC123/ranking/01234567-89ab-cdef-0123-456789abcdef.png"},
     )
+    assert image is not None and image.startswith(b"\x89PNG\r\n\x1a\n")
 
-    assert image == TEST_LOGO_PNG
-    s3.get_object.assert_called_once_with(Bucket="user-media", Key=image_key)
-    with pytest.raises(worker.RewardEmailAssetError):
-        worker._stand_prize_image(
-            rig, {"gameId": "ABC123", "ownerUserId": "owner"},
-            {"source": "stand", "name": "Coffee", "imageKey": "games/other/ABC123/ranking/prize.png"},
-        )
-    assert s3.get_object.call_count == 1
+    legacy_only = worker._stand_prize_image(
+        rig, {"gameId": "ABC123", "ownerUserId": "owner"},
+        {"source": "stand", "name": "Coffee",
+         "imageKey": "games/owner/ABC123/ranking/01234567-89ab-cdef-0123-456789abcdef.png"},
+    )
+    assert legacy_only is None
+    assert worker._stand_prize_image(
+        rig, {"gameId": "ABC123", "ownerUserId": "owner"},
+        {"source": "kivly", "name": "VIP", "modelId": "entrada"},
+    ).startswith(b"\x89PNG\r\n\x1a\n")
+    s3.get_object.assert_not_called()

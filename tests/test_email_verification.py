@@ -683,7 +683,7 @@ def test_verified_join_atomically_creates_player_count_and_identity(rig):
 
 
 @pytest.mark.parametrize("game_type", [
-    "L3TRAS", "CUPIDO", "SEMAFORO", "INFOCARDS", "IMPOSTOR",
+    "LETRAS", "CUPIDO", "SEMAFORO", "IMPOSTOR",
 ])
 def test_other_web_games_allow_verified_email_join_and_recovery(rig, game_type):
     game = rig["dynamo"].Table("games").get_item(Key={"gameId": GAME_ID})["Item"]

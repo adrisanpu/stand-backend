@@ -1,7 +1,7 @@
 """Token-facing, server-authoritative single-phone social games.
 
 The public player POST uses action=play, move, revision and requestId. Moves are
-code/reset (L3TRAS), pair (CUPIDO/SEMAFORO), ready/answer (SEMAFORO).
+code/reset (LETRAS), pair (CUPIDO/SEMAFORO), ready/answer (SEMAFORO).
 Only the initiating phone advances the pair's quiz; no phone synchronization is
 implied. Validation and its awards precede the optional cross quiz, as in the
 original game. Public assignments never serialize stored quiz expectations.
@@ -15,10 +15,10 @@ import boto3
 from boto3.dynamodb.conditions import Key, Attr
 
 from stand_common import game_forms, kivly_registration, stack_prizes, game_lifecycle
-from stand_common.l3tras_word import l3tras_word_from_game_meta
+from stand_common.letras_word import letras_word_from_game_meta
 from stand_common.utils import _iso_now, get_game_type_blob, mask_email
 
-TYPES = frozenset({"L3TRAS", "SEMAFORO", "CUPIDO", "INFOCARDS"})
+TYPES = frozenset({"LETRAS", "SEMAFORO", "CUPIDO"})
 
 
 class PlayError(Exception):
@@ -60,25 +60,6 @@ def _eligible(dynamo, meta, player):
         raise PlayError("QuizRequired")
 
 
-def _cards(meta):
-    bucket = os.environ.get("INFOCARDS_BUCKET")
-    result = []
-    for raw in get_game_type_blob(meta, "INFOCARDS").get("cards") or []:
-        if not isinstance(raw, dict):
-            continue
-        card = {k: raw[k] for k in ("id", "title", "body", "order", "imagePositionX", "imagePositionY") if k in raw}
-        for kind in ("image", "video"):
-            key = raw.get(f"{kind}Key")
-            card[f"{kind}Url"] = None
-            if key and isinstance(key, str) and key.startswith(f"infocards/{meta['gameId']}/"):
-                if not bucket:
-                    raise PlayError("CardsUnavailable", 503)
-                card[f"{kind}Url"] = boto3.client("s3").generate_presigned_url(
-                    "get_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=3600)
-        result.append(card)
-    return sorted(result, key=lambda row: row.get("order", 0))
-
-
 def assignment(meta, player):
     gt = meta["gameType"]
     if game_forms.pending(meta, player, "after_registration"):
@@ -91,11 +72,12 @@ def assignment(meta, player):
     play = {k: state[k] for k in ("revision", "phase", "expiresAt", "word", "slots", "strikes",
                                  "roundIndex", "result", "participants", "lastCorrect") if k in state}
     play["serverNow"] = now_ms()
-    if gt == "L3TRAS":
-        play.setdefault("word", l3tras_word_from_game_meta(meta))
+    if gt == "LETRAS":
+        play.pop("expiresAt", None)
+        play.setdefault("word", letras_word_from_game_meta(meta))
         play.setdefault("slots", [None] * len(play["word"]))
-        if state.get("phase") == "collecting" and now_ms() >= state.get("expiresAt", 0):
-            play["phase"] = "expired"
+        if play.get("phase") == "expired":
+            play["phase"] = "collecting" if any(play.get("slots") or []) else "idle"
     if gt == "SEMAFORO" and state.get("phase") == "quiz":
         rounds = state.get("rounds") or []
         index = int(state.get("roundIndex", 0))
@@ -110,7 +92,7 @@ def assignment(meta, player):
         "validationCode": player.get("validationCode"), "validated": bool(player.get("validated")),
         "play": play,
     }
-    if gt == "L3TRAS":
+    if gt == "LETRAS":
         result["letter"] = blob.get("letter")
     if gt == "SEMAFORO":
         answer = (blob.get("quizAnswers") or {}).get("q1")
@@ -118,8 +100,6 @@ def assignment(meta, player):
                        for option in question["options"] if option["payload"] == answer), None)
         if status:
             result["statusLabel"] = status
-    if gt == "INFOCARDS":
-        result["cards"] = _cards(meta)
     return result
 
 
@@ -196,7 +176,7 @@ def reconcile_awards(dynamo, meta, player):
 
 def act(dynamo, meta, player, body):
     gt = meta["gameType"]
-    if gt not in TYPES - {"INFOCARDS"}:
+    if gt not in TYPES:
         raise PlayError("UnsupportedGameType", 400)
     if (not meta.get("isActive", True) or meta.get("lifecycleState", "active") != "active"
             or meta.get("archivedAt")):
@@ -217,21 +197,27 @@ def act(dynamo, meta, player, body):
     move, clock = body.get("move"), now_ms()
     table = dynamo.Table(os.environ["GAMEPLAYER_TABLE"])
     validated = []
-    if gt == "L3TRAS":
+    if gt == "LETRAS":
         if move == "reset":
-            if old["phase"] == "finished":
+            if old["phase"] == "finished" or player.get("validated"):
                 raise PlayError("AlreadyFinished")
             state = {"phase": "idle"}
         elif move == "code":
             if old["phase"] == "finished" or player.get("validated"):
                 raise PlayError("AlreadyFinished")
-            word = l3tras_word_from_game_meta(meta)
+            word = letras_word_from_game_meta(meta)
             if len(word) > 40:
                 raise PlayError("InvalidWord", 400)
-            if old["phase"] == "idle" or clock >= old.get("expiresAt", clock + 1):
-                duration = int(get_game_type_blob(meta, gt).get("validationTimeLimitSeconds") or 60)
+            if old["phase"] == "idle" or not isinstance(state.get("slots"), list):
                 state = {"phase": "collecting", "word": word, "slots": [None] * len(word),
-                         "codes": [], "playerIds": [], "expiresAt": clock + max(15, min(duration, 3600)) * 1000}
+                         "codes": [], "playerIds": []}
+            else:
+                state["phase"] = "collecting"
+                state.pop("expiresAt", None)
+                state.setdefault("word", word)
+                state.setdefault("slots", [None] * len(state["word"]))
+                state.setdefault("codes", [])
+                state.setdefault("playerIds", [])
             code = body.get("code")
             if not isinstance(code, str) or not re.fullmatch(r"[0-9]{4}", code):
                 raise PlayError("InvalidCode", 400)

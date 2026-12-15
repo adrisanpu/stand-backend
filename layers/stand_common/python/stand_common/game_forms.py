@@ -226,7 +226,7 @@ def save(dynamo, meta, body):
         raise FormError("InvalidQuizQuestions", 400)
     if value["quizMoment"] != "disabled" and not qs:
         raise FormError("QuizQuestionsRequired", 400)
-    if value["quizMoment"] == "after_game" and meta["gameType"] in ("INFOCARDS", "IMPOSTOR"):
+    if value["quizMoment"] == "after_game" and meta["gameType"] == "IMPOSTOR":
         raise FormError("QuizMomentUnavailable", 400)
     try:
         if body["participantFields"] is None:

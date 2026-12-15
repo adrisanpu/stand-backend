@@ -34,7 +34,7 @@ def load(name, path):
 game = load("access_crud", ROOT / "src" / "stand_prod_game_fn_game" / "lambda_function.py")
 quiz = load("access_quiz", ROOT / "src" / "stand_prod_game_fn_quiz" / "lambda_function.py")
 
-ALL_TYPES = ["EMPAREJA2", "T1MER", "STACK", "BASKET", "DRIVE", "L3TRAS", "RULETA", "CUPIDO", "SEMAFORO", "INFOCARDS", "IMPOSTOR"]
+ALL_TYPES = ["EMPAREJA2", "T1MER", "STACK", "BASKET", "DRIVE", "LETRAS", "RULETA", "CUPIDO", "SEMAFORO", "IMPOSTOR"]
 APPROVED = {gt: {("mobile", "web")} for gt in ALL_TYPES}
 
 
@@ -78,7 +78,7 @@ def test_validate_rejects_unknown_values(pm, jc):
     {"gameType": "EMPAREJA2", "joinChannel": "instagram", "playMode": "mobile"},
     {"gameType": "STACK"},
     {"gameType": "STACK", "playMode": "tablet", "joinChannel": "email"},
-    {"gameType": "L3TRAS"},
+    {"gameType": "LETRAS"},
 ])
 def test_legacy_resolution(item):
     resolved = resolve_game_access(item)
@@ -122,7 +122,7 @@ def _create(body):
     ({"gameType": "EMPAREJA2"}, ("mobile", "web")),
     ({"gameType": "STACK"}, ("mobile", "web")),
     ({"gameType": "BASKET"}, ("mobile", "web")),
-    ({"gameType": "L3TRAS"}, ("mobile", "web")),
+    ({"gameType": "LETRAS"}, ("mobile", "web")),
 ])
 def test_create_persists_both_fields(body, expected):
     response, table = _create(body)
@@ -189,7 +189,7 @@ def test_home_raffle_visibility_rejects_other_owner():
 @pytest.mark.parametrize("body", [
     {"gameType": "STACK", "playMode": "master"},
     {"gameType": "EMPAREJA2", "joinChannel": "instagram"},
-    {"gameType": "L3TRAS", "joinChannel": "instagram"},
+    {"gameType": "LETRAS", "joinChannel": "instagram"},
     {"gameType": "CUPIDO", "playMode": "mobile", "joinChannel": "instagram"},
     {"gameType": "EMPAREJA2", "playMode": "tablet"},
     {"gameType": "EMPAREJA2", "joinChannel": None},
@@ -241,7 +241,7 @@ def test_put_channel_only_on_legacy_game_persists_both():
 
 
 @pytest.mark.parametrize("meta,updates", [
-    ({"gameType": "L3TRAS"}, {"joinChannel": "instagram", "isActive": False}),
+    ({"gameType": "LETRAS"}, {"joinChannel": "instagram", "isActive": False}),
     ({"gameType": "STACK", "type": {"STACK": deepcopy(DEFAULT_CONFIG)}},
      {"playMode": "master", "settings": {"stack": {"initialSpeed": 3}}}),
     ({"gameType": "EMPAREJA2"}, {"playMode": "phone", "participantFields": {"email": {"required": True}}}),

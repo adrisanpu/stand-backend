@@ -182,36 +182,9 @@ def _selected_logo(dynamo, owner, *, required=True):
 
 
 def _stand_prize_image(dynamo, row, prize):
-    key = prize.get("imageKey")
-    if not key:
-        return None
-    meta = dynamo.Table(os.environ["GAMES_TABLE"]).get_item(
-        Key={"gameId": row["gameId"]}, ConsistentRead=True,
-        ProjectionExpression="gameId, ownerUserId",
-    ).get("Item")
-    if (not meta or meta.get("gameId") != row["gameId"]
-            or meta.get("ownerUserId") != row["ownerUserId"]):
-        raise RewardEmailAssetError("RewardEmailAssetsUnavailable")
-    if prizes.image_key(prize, meta) != key:
-        raise RewardEmailAssetError("RewardEmailAssetsUnavailable")
-    bucket = os.environ.get("USER_MEDIA_BUCKET")
-    if not bucket:
-        raise RewardEmailAssetError("RewardEmailAssetsUnavailable")
-    response = boto3.client("s3").get_object(Bucket=bucket, Key=key)
-    body = response.get("Body")
-    try:
-        size = response.get("ContentLength")
-        if (response.get("ContentType") != "image/png" or type(size) is not int
-                or not 0 < size <= 5 * 1024 * 1024 or body is None):
-            raise RewardEmailAssetError("RewardEmailAssetsUnavailable")
-        data = body.read(5 * 1024 * 1024 + 1)
-    finally:
-        if body is not None:
-            body.close()
-    if (not isinstance(data, bytes) or len(data) != size
-            or not data.startswith(b"\x89PNG\r\n\x1a\n")):
-        raise RewardEmailAssetError("RewardEmailAssetsUnavailable")
-    return data
+    from stand_common.prize_models import load_model_png
+
+    return load_model_png((prize or {}).get("modelId"))
 
 
 def _email_branding(dynamo, row, conn, context, customer):
@@ -558,6 +531,8 @@ def notify(row):
         expected_state = row.get("state")
         links = []
         qr_value = None
+        logo_png = None
+        prize_image_png = _stand_prize_image(dynamo, row, prize)
         if source == "kivly":
             if expected_state != "confirmed":
                 email_status(key, "failed", "KivlyRewardNotConfirmed")
@@ -586,15 +561,13 @@ def notify(row):
             )
             qr_value = token
             logo_png = _selected_logo(dynamo, row["ownerUserId"], required=False)
-            prize_image_png = _stand_prize_image(dynamo, row, prize)
         else:
             email_status(key, "failed", "RewardSourceUnsupported")
             return
         message = build_reward_message(
             from_header, email, player.get("username") or "", prize,
             qr_value=qr_value, wallet_links=links,
-            **({"logo_png": logo_png, "prize_image_png": prize_image_png}
-               if source == "stand" else {}),
+            logo_png=logo_png, prize_image_png=prize_image_png,
         )
     except (registration.RegistrationError, registration.KivlyError) as exc:
         retry = attempts < 3
