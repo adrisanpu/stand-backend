@@ -209,7 +209,9 @@ def test_public_game_hides_legacy_instagram_registration_field():
     assert json.loads(response["body"])["participantFields"] == {
         "email": {"required": True},
         "phone": {"required": True, "enabled": True},
-        "profilePhoto": {"enabled": False}, **{name: {"enabled": False} for name in OPTIONAL_PARTICIPANT_FIELDS},
+        "profilePhoto": {"enabled": False},
+        **{name: {"enabled": False, **({"required": False} if name != "jobTitle" else {})}
+           for name in OPTIONAL_PARTICIPANT_FIELDS},
     }
 
 
@@ -747,6 +749,8 @@ def test_web_assign_dedup_email(mock_meta, mock_find, mock_assignment, verified_
     }
     mock_find.return_value = {
         "playerId": 3,
+        "email": "player@example.com",
+        "username": "Player",
         "validationCode": 1234,
         "validated": False,
         "type": {"EMPAREJA2": {"characterName": "X", "partnerCharacterName": "Y", "characterId": 1, "pairGroupId": "3"}},
@@ -836,7 +840,7 @@ def test_public_score_happy():
     body = json.loads(resp["body"])
     assert body["ok"] is True
     assert body["rank"] == 1
-    mock_inv.assert_called_once_with("ABCDEF", 2, "10.100", 100)
+    mock_inv.assert_called_once_with("ABCDEF", 2, "10.100", 100, token)
 
 
 def test_redeem_validation_happy(monkeypatch):
@@ -894,3 +898,77 @@ def test_redeem_invalid_token():
     resp = public_mod._handle_redeem(_redeem_event("not-a-token"))
     assert resp["statusCode"] == 400
     assert json.loads(resp["body"])["error"] == "InvalidPrizeToken"
+
+
+def test_public_empareja2_catalog_returns_sanitized_paginated_pairs_with_num_pairs_limit(monkeypatch):
+    monkeypatch.setenv("CHAR_BUCKET", "empareja2-chars-bucket")
+    monkeypatch.setenv("CHAR_URL_TTL", "600")
+    monkeypatch.setattr(public_mod, "_get_game", lambda gid: {
+        "gameId": gid,
+        "gameType": "EMPAREJA2",
+        "isActive": True,
+        "type": {"EMPAREJA2": {"numPairs": 2}},
+    })
+    catalog_items = [
+        {"pk": "EMPAREJA2#CHARACTERS#v1", "sk": "CHAR#0001", "characterId": 1, "pairGroupId": 10, "characterName": "Sol", "imageKey": "chars/sol.png", "secret": "nope"},
+        {"pk": "EMPAREJA2#CHARACTERS#v1", "sk": "CHAR#0002", "characterId": 2, "pairGroupId": 10, "characterName": "Luna", "imageKey": "chars/luna.png"},
+        {"pk": "EMPAREJA2#CHARACTERS#v1", "sk": "CHAR#0003", "characterId": 3, "pairGroupId": 11, "characterName": "Mortadelo", "imageKey": "chars/mort.png"},
+        {"pk": "EMPAREJA2#CHARACTERS#v1", "sk": "CHAR#0004", "characterId": 4, "pairGroupId": 11, "characterName": "Filemón", "imageKey": "chars/file.png"},
+        {"pk": "EMPAREJA2#CHARACTERS#v1", "sk": "CHAR#0005", "characterId": 5, "pairGroupId": 12, "characterName": "ExtraA", "imageKey": "chars/a.png"},
+        {"pk": "EMPAREJA2#CHARACTERS#v1", "sk": "CHAR#0006", "characterId": 6, "pairGroupId": 12, "characterName": "ExtraB", "imageKey": "chars/b.png"},
+        # Incomplete pair should be ignored
+        {"pk": "EMPAREJA2#CHARACTERS#v1", "sk": "CHAR#0007", "characterId": 7, "pairGroupId": 13, "characterName": "Solo", "imageKey": "chars/solo.png"},
+    ]
+    monkeypatch.setattr(public_mod, "_empareja2_catalog_items", lambda: catalog_items)
+    mock_s3 = MagicMock()
+    mock_s3.generate_presigned_url.side_effect = (
+        lambda _op, Params, ExpiresIn: f"https://signed.test/{Params['Key']}?ttl={ExpiresIn}"
+    )
+    monkeypatch.setattr(public_mod.boto3, "client", lambda service: mock_s3 if service == "s3" else MagicMock())
+
+    resp = public_mod._handle_public_empareja2_catalog({
+        "queryStringParameters": {"gameId": "ABC123", "offset": "0", "limit": "1"},
+    })
+    assert resp["statusCode"] == 200
+    body = json.loads(resp["body"])
+    assert body["ok"] is True
+    assert body["total"] == 2
+    assert body["offset"] == 0
+    assert body["limit"] == 1
+    assert body["hasMore"] is True
+    assert body["expiresIn"] == 600
+    assert len(body["pairs"]) == 1
+    pair = body["pairs"][0]
+    assert set(pair.keys()) == {"characters"}
+    assert len(pair["characters"]) == 2
+    assert set(pair["characters"][0].keys()) == {"name", "imageUrl"}
+    assert set(pair["characters"][1].keys()) == {"name", "imageUrl"}
+    assert pair["characters"][0] == {"name": "Sol", "imageUrl": "https://signed.test/chars/sol.png?ttl=600"}
+    assert pair["characters"][1] == {"name": "Luna", "imageUrl": "https://signed.test/chars/luna.png?ttl=600"}
+
+    # Second page returns the second pair and hasMore=False (respecting numPairs=2)
+    resp2 = public_mod._handle_public_empareja2_catalog({
+        "queryStringParameters": {"gameId": "ABC123", "offset": "1", "limit": "50"},
+    })
+    body2 = json.loads(resp2["body"])
+    assert body2["limit"] == 12  # clamped to max 12
+    assert body2["hasMore"] is False
+    assert [c["name"] for c in body2["pairs"][0]["characters"]] == ["Mortadelo", "Filemón"]
+
+
+@pytest.mark.parametrize(
+    "query,game,expected_status,expected_error",
+    [
+        ({}, None, 400, "InvalidGameId"),
+        ({"gameId": "ABC123"}, None, 404, "GameNotFound"),
+        ({"gameId": "ABC123"}, {"gameId": "ABC123", "gameType": "T1MER", "isActive": True}, 400, "InvalidGameType"),
+        ({"gameId": "ABC123"}, {"gameId": "ABC123", "gameType": "EMPAREJA2", "isActive": False}, 403, "GameInactive"),
+        ({"gameId": "ABC123", "offset": "-1"}, {"gameId": "ABC123", "gameType": "EMPAREJA2", "isActive": True}, 400, "InvalidPagination"),
+        ({"gameId": "ABC123", "limit": "abc"}, {"gameId": "ABC123", "gameType": "EMPAREJA2", "isActive": True}, 400, "InvalidPagination"),
+    ],
+)
+def test_public_empareja2_catalog_validation_errors(query, game, expected_status, expected_error, monkeypatch):
+    monkeypatch.setattr(public_mod, "_get_game", lambda _gid: game)
+    resp = public_mod._handle_public_empareja2_catalog({"queryStringParameters": query})
+    assert resp["statusCode"] == expected_status
+    assert json.loads(resp["body"])["error"] == expected_error

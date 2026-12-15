@@ -10,7 +10,7 @@ import qrcode
 from stand_common import stack_prize_api, stack_prizes as prizes
 from stand_common.email_verification import RegistrationError, registration_values
 from stand_common.reward_email import build_message, build_reward_message
-from stand_common.utils import normalize_participant_fields, web_participant_fields
+from stand_common.utils import normalize_participant_fields, effective_participant_fields
 from tests.email_fake import FakeDynamoError
 from tests.test_stack_prize_rules import (
     rig, meta, player, delivery_module, PROGRAM, ATTEMPT,
@@ -25,22 +25,21 @@ TEST_LOGO_PNG = (
 @pytest.mark.parametrize("channel", ["wallet", "email"])
 @pytest.mark.parametrize("phone,error", [(None, "missing_phone"), ("", "missing_phone"),
                                        ("not-a-phone", "invalid_phone"), ("+34\n1234", "invalid_phone")])
-def test_stack_always_requires_phone(channel, phone, error):
+def test_prize_notification_email_requires_phone_independent_of_legacy_channel(channel, phone, error):
     game = {"gameType": "STACK", "participantFields": {"phone": {"enabled": False}},
-            "stackPrizeProgram": {**PROGRAM, "deliveryChannel": channel}}
+            "stackPrizeProgram": {**PROGRAM, "deliveryChannel": channel},
+            "prizeNotification": {"play": True, "email": True}}
     with pytest.raises(RegistrationError, match=error):
         registration_values(game, {"username": "Player", "email": "player@example.test", "phone": phone})
-    assert web_participant_fields("STACK", game["participantFields"])["phone"] == {
+    assert effective_participant_fields(game)["phone"] == {
         "enabled": True, "required": True,
     }
 
 
-def test_stack_rejects_disabling_phone_and_normalizes_legacy_settings():
+def test_stack_without_integrations_preserves_disabled_phone():
     fields = {"phone": {"enabled": False, "required": False}}
-    with pytest.raises(ValueError, match="All games require name, email and phone"):
-        normalize_participant_fields("STACK", fields, strict=True)
-    assert normalize_participant_fields("STACK", fields)["phone"]["required"] is True
-    assert web_participant_fields("T1MER", fields)["phone"]["enabled"] is True
+    assert normalize_participant_fields("STACK", fields, strict=True)["phone"] == fields["phone"]
+    assert effective_participant_fields({"gameType": "T1MER", "participantFields": fields})["phone"] == fields["phone"]
 
 
 def test_program_channel_is_legacy_only_and_normalizes_to_wallet():
@@ -235,7 +234,7 @@ def test_reward_email_rejects_invalid_sender_name(email_rig, monkeypatch):
 
 
 @pytest.mark.parametrize("game_type", [
-    "EMPAREJA2", "T1MER", "STACK", "RULET4", "L3TRAS",
+    "EMPAREJA2", "T1MER", "STACK", "RULETA", "L3TRAS",
     "CUPIDO", "SEMAFORO", "INFOCARDS", "IMPOSTOR",
 ])
 def test_native_stand_reward_email_uses_shared_format_for_every_game(email_rig, game_type):
@@ -268,6 +267,26 @@ def test_native_stand_reward_email_uses_shared_format_for_every_game(email_rig, 
     assert "Apple Wallet" not in html and "Google Wallet" not in html
     assert "/v1/public/wallet/pass" not in text
     assert "Muestra este QR" in text
+
+
+@pytest.mark.parametrize("phone", [None, "", "invalid"])
+def test_native_email_without_valid_phone_fails_explicitly_without_sending(email_rig, phone):
+    worker, rig, _, _, ses = email_rig
+    current = player(rig)
+    current["phone"] = phone
+    rig.Table("players").put_item(Item=current)
+    row = {
+        "gameId": current["gameId"], "id": "award_" + "0" * 64,
+        "playerId": current["playerId"], "ownerUserId": "owner",
+        "prize": {"source": "stand", "name": "Coffee"},
+        "state": "available", "emailState": "pending", "work": "pending", "dueAt": 0,
+    }
+    rig.Table("prizes").put_item(Item=row)
+    process(worker, row)
+    assert stored(rig, row)["emailState"] == "failed"
+    assert stored(rig, row)["emailError"] == "PrizeEmailPhoneRequired"
+    assert stored(rig, row)["state"] == "available"
+    ses.send_raw_email.assert_not_called()
 
 
 def test_mail_has_inline_png_text_and_escaped_content():

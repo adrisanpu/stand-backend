@@ -88,7 +88,10 @@ def apply_account_settings(dynamo, meta):
         # validation state must remain authoritative for STACK registrations.
         extra = {key: value for key, value in saved.items() if key == "bypassValidation"}
         settings = {**settings, **extra}
-    fields = dict(meta.get("participantFields") or {})
+    raw_fields = meta.get("participantFields")
+    if raw_fields is not None and not isinstance(raw_fields, dict):
+        raise RegistrationError("InvalidParticipantFields", 400)
+    fields = dict(raw_fields or {})
     if settings["enabled"]:
         fields["email"] = {"required": True}
     return {**meta, "kivly": settings, "participantFields": fields}

@@ -16,12 +16,28 @@ import pytest
 # ---------------------------------------------------------------------------
 boto3_stub = MagicMock()
 sys.modules.setdefault("boto3", boto3_stub)
+sys.modules.setdefault("stripe", MagicMock())
 sys.modules.setdefault("botocore", MagicMock())
-sys.modules.setdefault("botocore.exceptions", MagicMock())
+botocore_exceptions = types.ModuleType("botocore.exceptions")
+
+
+class BotoCoreError(Exception):
+    pass
+
+
+class ClientError(Exception):
+    def __init__(self, response, operation_name=""):
+        super().__init__(response.get("Error", {}).get("Message", "AWS client error"))
+        self.response = response
+        self.operation_name = operation_name
+
+
+botocore_exceptions.ClientError = ClientError
+botocore_exceptions.BotoCoreError = BotoCoreError
+sys.modules.setdefault("botocore.exceptions", botocore_exceptions)
 sys.modules.setdefault("botocore.config", MagicMock())
 sys.modules.setdefault("boto3.dynamodb", MagicMock())
 sys.modules.setdefault("boto3.dynamodb.conditions", MagicMock())
-
 dynamodb_types = types.ModuleType("boto3.dynamodb.types")
 
 

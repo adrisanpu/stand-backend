@@ -37,6 +37,54 @@ def draft(meta):
             "participantFields": meta["participantFields"], "expectedRevision": forms.revision(meta)}
 
 
+@pytest.mark.parametrize("game_type,connected,email,expected", [
+    ("T1MER", False, False, None),
+    ("T1MER", False, True, "prizeEmail"),
+    ("STACK", False, False, None),
+    ("STACK", False, True, "prizeEmail"),
+    ("STACK", True, False, "kivly"),
+    ("STACK", True, True, "kivly"),
+    ("T1MER", True, False, None),
+    ("T1MER", True, True, "prizeEmail"),
+])
+def test_form_phone_requirement_reason_matches_effective_integration(
+    db, meta, monkeypatch, game_type, connected, email, expected,
+):
+    from stand_common import kivly_registration
+    meta["gameType"] = game_type
+    meta["participantFields"]["phone"] = {"enabled": False, "required": False}
+    meta["prizeNotification"] = {"play": True, "email": email}
+    conn = {"locationId": "location", "clubSettings": {
+        "clubName": "Club", "privacyUrl": "https://club.test/privacy", "termsUrl": "https://club.test/terms",
+    }} if connected else None
+    monkeypatch.setattr(kivly_registration, "connection", lambda *_: conn)
+    result = forms.operator_shape(db, meta)
+    assert result["phoneRequiredBy"] == expected
+    assert result["participantFields"]["phone"] == {
+        "enabled": expected is not None, "required": expected is not None,
+    }
+
+
+def test_manually_required_phone_has_no_integration_reason_and_save_returns_null(db, meta):
+    request = draft(meta)
+    db.Table.return_value.update_item.return_value = {"Attributes": meta}
+    result = forms.save(db, meta, request)
+    assert result["phoneRequiredBy"] is None
+    assert result["participantFields"]["phone"] == {"enabled": True, "required": True}
+
+
+def test_form_save_returns_prize_email_phone_requirement_reason(db, meta):
+    meta["prizeNotification"] = {"play": True, "email": True}
+    request = draft(meta)
+    db.Table.return_value.update_item.return_value = {"Attributes": meta}
+    result = forms.save(db, meta, request)
+    assert result["phoneRequiredBy"] == "prizeEmail"
+    assert result["participantFields"]["phone"] == {"enabled": True, "required": True}
+    assert "phoneRequiredBy" not in db.Table.return_value.update_item.call_args.kwargs[
+        "ExpressionAttributeValues"
+    ][":fields"]
+
+
 @pytest.mark.parametrize("at", ["after_registration", "after_game", "prize", "raffle"])
 def test_only_selected_moment_is_required(meta, player, at):
     meta["formConfig"]["quizMoment"] = at
@@ -87,6 +135,51 @@ def test_question_limits(meta):
     q["options"] *= 2
     with pytest.raises(forms.FormError):
         forms.normalize_questions([q], "ABC123")
+
+def test_new_types_validate_and_survive_question_roundtrip(meta):
+    single = forms.questions(meta)[0]
+    multi = {"id": "q2", "text": "Multiple", "type": "multiple", "options": [
+        {"title": str(i), "payload": f"ABC123_q2_o{i}"} for i in range(50)]}
+    rating = {"id": "q3", "text": "Rating", "type": "rating", "options": [], "min": -100, "max": 100}
+    normalized = forms.normalize_questions([single, multi, rating], "ABC123")
+    assert forms.normalize_questions([{"id": "q4", "text": "Legacy client", "options": [
+        {"title": "Yes"}, {"title": "No"}]}], "ABC123")[0]["options"][0]["payload"] == "ABC123_q4_a"
+    meta["quizOrder"] = [q["id"] for q in normalized]
+    meta["quizQuestions"] = {q["id"]: {k: v for k, v in q.items() if k != "id"} for q in normalized}
+    assert forms.questions(meta) == normalized
+    with pytest.raises(forms.FormError):
+        forms.normalize_questions([{"id": f"q{i}", "text": "Q", "options": single["options"]} for i in range(51)], "ABC123")
+    with pytest.raises(forms.FormError):
+        forms.normalize_questions([{**multi, "options": multi["options"] + [{"title": "extra", "payload": "extra"}]}], "ABC123")
+    for bad in [{"min": -101, "max": 0}, {"min": 0, "max": 0}, {"min": 0, "max": 101}, {"min": True, "max": 10}]:
+        with pytest.raises(forms.FormError):
+            forms.normalize_questions([{**rating, **bad}], "ABC123")
+
+
+def test_semaforo_rejects_new_types_on_save(db, meta):
+    meta["gameType"] = "SEMAFORO"
+    request = draft(meta)
+    request["questions"][0]["type"] = "multiple"
+    with pytest.raises(forms.FormError, match="InvalidQuizQuestions"):
+        forms.save(db, meta, request)
+
+
+def test_submit_multiple_and_rating_and_reject_invalid_values(db, meta, player):
+    meta["quizOrder"] = ["q1", "q2"]
+    meta["quizQuestions"] = {
+        "q1": {"text": "Multiple", "type": "multiple", "options": [
+            {"title": "A", "payload": "a"}, {"title": "B", "payload": "b"}]},
+        "q2": {"text": "Rating", "type": "rating", "options": [], "min": -2, "max": 2},
+    }
+    for answers in ({"q1": [], "q2": 0}, {"q1": ["a", "a"], "q2": 0},
+                    {"q1": ["x"], "q2": 0}, {"q1": ["a"], "q2": 3},
+                    {"q1": ["a"], "q2": True}, {"q1": "a", "q2": 1}):
+        with pytest.raises(forms.FormError, match="InvalidQuizAnswers"):
+            forms.submit(db, meta, player, answers, forms.revision(meta))
+    answers = {"q1": ["a", "b"], "q2": 0}
+    forms.submit(db, meta, player, answers, forms.revision(meta))
+    ops = db.meta.client.transact_write_items.call_args.kwargs["TransactItems"]
+    assert ops[1]["Update"]["ExpressionAttributeValues"][":next"]["T1MER"]["quizAnswers"] == answers
 
 
 def test_locked_checks_all_query_pages(db, meta, player):
@@ -220,7 +313,7 @@ def test_after_game_cannot_be_submitted_before_real_completion(db, meta, player)
 @pytest.mark.parametrize("game_type,blob,expected", [
     ("STACK", {"attempt": {"status": "started"}}, False),
     ("STACK", {"attempt": {"status": "finished"}}, True),
-    ("RULET4", {"result": {"index": 1}}, True),
+    ("RULETA", {"result": {"index": 1}}, True),
     ("T1MER", {"score": 0}, True),
 ])
 def test_finished_uses_authoritative_result(game_type, blob, expected):

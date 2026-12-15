@@ -47,10 +47,10 @@ def _page_size(params):
     return min(size, 25)
 
 
-def _list(event, dynamo, owner_id):
+def _list(event, dynamo, owner_id, games_table):
     params = event.get("queryStringParameters") or {}
-    if "page" in params:
-        return _directory(params, dynamo, owner_id)
+    if "page" in params or "gameId" in params:
+        return _directory(params, dynamo, owner_id, games_table)
     try:
         limit = _page_size(params)
         cursor = _cursor_decode(params.get("cursor"))
@@ -91,12 +91,14 @@ def _search_text(value):
                    if not unicodedata.combining(char))
 
 
-def _directory(params, dynamo, owner_id):
+def _directory(params, dynamo, owner_id, games_table=None):
     raw_page = params.get("page", "1")
     search = params.get("search", "")
+    game_id = params.get("gameId", "")
     if (not isinstance(raw_page, str) or not raw_page.isascii() or not raw_page.isdigit()
             or len(raw_page) > 9 or int(raw_page) < 1
-            or not isinstance(search, str) or len(search) > 200):
+            or not isinstance(search, str) or len(search) > 200
+            or not isinstance(game_id, str) or len(game_id) > 200 or "#" in game_id):
         return _resp(400, {"ok": False, "error": "Invalid client search or page."})
     requested_page = int(raw_page)
     terms = _search_text(search).split()
@@ -108,6 +110,10 @@ def _directory(params, dynamo, owner_id):
     }
     clients = []
     try:
+        if game_id:
+            game = games_table.get_item(Key={"gameId": game_id}, ConsistentRead=True).get("Item")
+            if not game or game.get("ownerUserId") != owner_id:
+                return _resp(404, {"ok": False, "error": "GameNotFound"})
         table = dynamo.Table(os.environ["CLIENT_INDEX_TABLE"])
         while True:
             batch = table.query(**options)
@@ -119,6 +125,15 @@ def _directory(params, dynamo, owner_id):
                 if terms and not all(term in haystack for term in terms):
                     digits = "".join(char for char in search if char.isdigit())
                     if not digits or any(char.isalpha() for char in search) or digits not in phone:
+                        continue
+                if game_id:
+                    references = table.query(
+                        KeyConditionExpression=Key("clientId").eq(row["clientId"])
+                        & Key("recordKey").begins_with(f"GAME#{game_id}#PLAYER#"),
+                        ConsistentRead=True,
+                        Limit=1,
+                    )
+                    if not references.get("Items"):
                         continue
                 clients.append({
                     "id": row["clientId"], "name": row.get("name"), "email": row["email"],
@@ -162,16 +177,32 @@ def _award_view(row, game):
     }
 
 
-def _detail(dynamo, owner_id, requested_id, games_table, players_table):
+def _detail(dynamo, owner_id, requested_id, games_table, players_table, selected_game_id=""):
     if not client_index.valid_client_id(requested_id):
         return _resp(400, {"ok": False, "error": "Invalid client id."})
+    if not isinstance(selected_game_id, str) or len(selected_game_id) > 200 or "#" in selected_game_id:
+        return _resp(400, {"ok": False, "error": "Invalid game id."})
     table = dynamo.Table(os.environ["CLIENT_INDEX_TABLE"])
     try:
+        selected_game = None
+        if selected_game_id:
+            selected_game = games_table.get_item(Key={"gameId": selected_game_id}, ConsistentRead=True).get("Item")
+            if not selected_game or selected_game.get("ownerUserId") != owner_id:
+                return _resp(404, {"ok": False, "error": "GameNotFound"})
         rows, last = [], None
-        options = {
-            "KeyConditionExpression": Key("clientId").eq(requested_id),
-            "ConsistentRead": True,
-        }
+        if selected_game_id:
+            profile = table.get_item(
+                Key={"clientId": requested_id, "recordKey": client_index.PROFILE_KEY},
+                ConsistentRead=True,
+            ).get("Item")
+            if not profile or profile.get("ownerUserId") != owner_id:
+                return _resp(404, {"ok": False, "error": "ClientNotFound"})
+            rows.append(profile)
+            condition = (Key("clientId").eq(requested_id)
+                         & Key("recordKey").begins_with(f"GAME#{selected_game_id}#PLAYER#"))
+        else:
+            condition = Key("clientId").eq(requested_id)
+        options = {"KeyConditionExpression": condition, "ConsistentRead": True}
         while True:
             if last:
                 options["ExclusiveStartKey"] = last
@@ -184,11 +215,14 @@ def _detail(dynamo, owner_id, requested_id, games_table, players_table):
                         if row.get("recordKey") == client_index.PROFILE_KEY), None)
         if not profile or profile.get("ownerUserId") != owner_id:
             return _resp(404, {"ok": False, "error": "ClientNotFound"})
-        references = [row for row in rows if row.get("recordKey") != client_index.PROFILE_KEY]
+        references = [row for row in rows if row.get("recordKey") != client_index.PROFILE_KEY
+                      and (not selected_game_id or row.get("gameId") == selected_game_id)]
         game_ids = sorted({row.get("gameId") for row in references if isinstance(row.get("gameId"), str)})
         games, awards_by_game = {}, {}
         for game_id in game_ids:
-            game = games_table.get_item(Key={"gameId": game_id}, ConsistentRead=True).get("Item")
+            game = selected_game if selected_game_id else games_table.get_item(
+                Key={"gameId": game_id}, ConsistentRead=True,
+            ).get("Item")
             if not game or game.get("ownerUserId") != owner_id:
                 return _resp(409, {"ok": False, "error": "ClientHistoryChanged"})
             games[game_id] = game
@@ -258,5 +292,6 @@ def handle(event, method, dynamo, games_table, players_table):
     path_params = event.get("pathParameters") or {}
     requested_id = path_params.get("clientId")
     if requested_id:
-        return _detail(dynamo, owner_id, requested_id, games_table, players_table)
-    return _list(event, dynamo, owner_id)
+        params = event.get("queryStringParameters") or {}
+        return _detail(dynamo, owner_id, requested_id, games_table, players_table, params.get("gameId", ""))
+    return _list(event, dynamo, owner_id, games_table)

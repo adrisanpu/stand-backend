@@ -177,11 +177,19 @@ Keep production disabled until the controlled flow is accepted.
 
 Select Email in a STACK game's prize settings after enabling the environment.
 New attempts use that channel; existing attempts/awards retain their previous
-channel. Name, verified email and phone are required for new STACK registrations
-in either mode. The delivery worker checks the participant's confirmed active
+channel. Name and verified email are always required. Phone defaults off but
+becomes enabled and required while STACK Kivly or `prizeNotification.email` is
+active, including activation after setup. Explicit conflicting field saves return
+`KivlyPhoneRequired` or `PrizeEmailPhoneRequired` (HTTP 400). Public and form-editor
+metadata reflect this override; frontend clients must re-fetch after activation.
+Native STAND notices retain their signed award-token QR, not a phone QR. Native
+delivery without valid participant phone fails with `emailError:
+"PrizeEmailPhoneRequired"` and does not send; verified profile completion and an
+explicit retry are required. The delivery worker checks the participant's confirmed active
 Kivly customer by the persisted location/customer ID, not by email, before
 earning a reward or preparing its notice. It sends only to the participant's
-verified STAND email; the QR phone comes from that same active Kivly customer.
+verified STAND email. Current Kivly notices link to the customer's wallet; the
+legacy phone-QR renderer does not change this delivery contract.
 It requires the owner's currently selected PNG logo in
 `users/{ownerUserId}/logos/` and an approved Kivly storefront for the wallet
 link. Missing/invalid branding data fails the notification rather than silently

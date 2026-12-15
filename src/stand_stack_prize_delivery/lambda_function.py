@@ -14,7 +14,7 @@ from stand_common import game_lifecycle
 from stand_common import game_forms
 from stand_common.email_sender import format_sender
 from stand_common.reward_email import build_reward_message
-from stand_common.utils import _iso_now, is_valid_email, issue_prize_token, log
+from stand_common.utils import _iso_now, is_valid_email, is_valid_phone, issue_prize_token, log
 
 dynamo = boto3.resource("dynamodb")
 
@@ -282,13 +282,21 @@ def grant(row):
     game = dynamo.Table(os.environ["GAMES_TABLE"]).get_item(
         Key={"gameId": row["gameId"]}, ConsistentRead=True,
     ).get("Item") or {}
+    game_type = (game.get("gameType") or "").upper()
+    meta["gameType"] = game_type
     if "prizeNotification" in game:
         meta["prizeNotification"] = game["prizeNotification"]
+    if "instagram" in game:
+        meta["instagram"] = game["instagram"]
     program = prizes.upgrade_program(row["program"])
+    if game_type == "BASKET":
+        prizes._validate_basket_program(program)
     conditions = {"completed", "top_finish", "score"} if row["condition"] == "finish" else {row["condition"]}
     if row.get("closure"):
         conditions = {"top_final", "top_finish"}
     existing_records = prizes.records(dynamo, row["gameId"])
+    from stand_common import instagram
+    deferred_winners = []
     for winner in row["winners"][:5]:
         player = dynamo.Table(os.environ["GAMEPLAYER_TABLE"]).get_item(
             Key={"gameId": row["gameId"], "playerId": winner["playerId"]}, ConsistentRead=True,
@@ -297,28 +305,48 @@ def grant(row):
             # Removed players release their prizes; ranking slots are re-granted separately.
             log("stack_prize_grant_player_missing", {"gameId": row["gameId"], "playerId": winner["playerId"]})
             continue
-        if (player.get("type") or {}).get("STACK", {}).get("attempt", {}).get("status") == "excluded":
+        attempt = ((player.get("type") or {}).get(game_type, {}).get("attempt") or {})
+        if attempt.get("status") in ("excluded", "expired"):
             continue
         if ("top_final" in conditions and not row.get("closure")
-                and "prizeProgram" not in (player.get("type") or {}).get("STACK", {}).get("attempt", {})):
+                and "prizeProgram" not in attempt):
             continue
         player_conditions = conditions
-        if row.get("closure") and "prizeProgram" not in (player.get("type") or {}).get("STACK", {}).get("attempt", {}):
+        if (row.get("closure") and game_type != "BASKET"
+                and "prizeProgram" not in attempt):
             player_conditions = conditions | {"completed", "score"}
+        winner_deferred = False
         for rule in program["rules"]:
             if rule["condition"] in player_conditions and not (
                 rule["condition"].startswith("top_")
                 and (winner.get("rank") is None or winner["rank"] > rule["topX"])
             ) and (rule["condition"] != "score" or prizes.score_matches(rule, winner.get("score"))):
-                prizes.allocate_rule(
-                    dynamo, meta, player, program, rule, row["id"], winner.get("rank"), existing_records,
-                    score=winner.get("score"),
-                )
-    if len(row["winners"]) > 5:
+                try:
+                    prizes.allocate_rule(
+                        dynamo, meta, player, program, rule, row["id"], winner.get("rank"), existing_records,
+                        score=winner.get("score"),
+                    )
+                except instagram.InstagramTransientError as exc:
+                    # Keep the grant job pending only for affected winner/rules; non-IG rules still allocate.
+                    winner_deferred = True
+                    log("stack_prize_instagram_check_deferred", {
+                        "gameId": row["gameId"], "playerId": winner["playerId"],
+                        "ruleId": rule["id"], "code": exc.code,
+                    })
+        if winner_deferred:
+            deferred_winners.append(winner)
+    remaining = deferred_winners + row["winners"][5:]
+    if remaining:
+        attempts = int(row.get("instagramRetryAttempts", 0)) + (1 if deferred_winners else 0)
+        backoff = min(300, 60 * attempts) if deferred_winners else 0
         prizes.table(dynamo).update_item(
             Key={"gameId": row["gameId"], "id": row["id"]},
-            UpdateExpression="SET winners = :remaining, dueAt = :now",
-            ExpressionAttributeValues={":remaining": row["winners"][5:], ":now": 0},
+            UpdateExpression="SET winners = :remaining, dueAt = :due, instagramRetryAttempts = :attempts",
+            ExpressionAttributeValues={
+                ":remaining": remaining,
+                ":due": (int(time.time()) + backoff) if deferred_winners else 0,
+                ":attempts": attempts,
+            },
         )
         return
     prizes.table(dynamo).update_item(
@@ -350,6 +378,17 @@ def finish_close(row):
 
 def deliver(row):
     key = {"gameId": row["gameId"], "id": row["id"]}
+    meta = dynamo.Table(os.environ["GAMES_TABLE"]).get_item(
+        Key={"gameId": row["gameId"]}, ConsistentRead=True,
+    ).get("Item") or {}
+    if ((meta.get("gameType") or "").upper() == "BASKET"
+            and (row.get("prize") or {}).get("source") != "stand"):
+        prizes.table(dynamo).update_item(
+            Key=key, UpdateExpression="SET #s = :invalid REMOVE #w, dueAt",
+            ExpressionAttributeNames={"#s": "state", "#w": "work"},
+            ExpressionAttributeValues={":invalid": "invalid_source"},
+        )
+        return
     if row["state"] == "sending":
         # An interrupted earn may have succeeded; never issue it again.
         prizes.prize_inventory.update_delivery(dynamo, row, "reconciliation_required", {
@@ -535,6 +574,9 @@ def notify(row):
             wallet_url = _kivly_wallet_link(dynamo, row, conn, client.get_context(), customer)
             links.append(("Kivly Wallet", wallet_url))
         elif source == "stand":
+            if not is_valid_phone(player.get("phone")):
+                email_status(key, "failed", "PrizeEmailPhoneRequired")
+                return
             if expected_state not in ("available", "delivered"):
                 email_status(key, "failed", "RewardNotAvailable")
                 return

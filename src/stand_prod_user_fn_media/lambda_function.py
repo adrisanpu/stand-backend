@@ -60,7 +60,7 @@ def _ensure_media_shape(item: dict | None) -> dict:
 
 
 def _load_user_with_media(table, user_id: str) -> tuple[dict, dict]:
-    item = table.get_item(Key={"userId": user_id}).get("Item")
+    item = table.get_item(Key={"userId": user_id}, ConsistentRead=True).get("Item")
     if not item:
         now = _iso_now()
         item = {
@@ -70,7 +70,14 @@ def _load_user_with_media(table, user_id: str) -> tuple[dict, dict]:
             "updatedAt": now,
             "media": _empty_media(),
         }
-        table.put_item(Item=item)
+        try:
+            table.put_item(Item=item, ConditionExpression="attribute_not_exists(userId)")
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+            item = table.get_item(Key={"userId": user_id}).get("Item")
+            if not item:
+                raise RuntimeError("User record disappeared after concurrent creation")
     media = _ensure_media_shape(item)
     return item, media
 
@@ -125,11 +132,14 @@ def _handle_upload_url(event, user_id: str):
 
     upload_urls = []
     for file_info in files:
+        if not isinstance(file_info, dict):
+            return _resp(400, {"error": "Each file entry must be an object."})
         kind = (file_info.get("kind") or "").strip().lower()
         file_name = _sanitize_file_name(file_info.get("fileName") or "")
         content_type = (file_info.get("contentType") or "").strip().lower()
-        raw_size_bytes = file_info.get("sizeBytes")
-        size_bytes = int(raw_size_bytes or 0)
+        size_bytes = file_info.get("sizeBytes")
+        if type(size_bytes) is not int or size_bytes < 1:
+            return _resp(400, {"error": "sizeBytes must be a positive integer."})
         display_name = _sanitize_file_name(file_info.get("name") or file_name.rsplit(".", 1)[0])
 
         if kind == "profile-photo":
@@ -138,19 +148,16 @@ def _handle_upload_url(event, user_id: str):
             if not 0 < size_bytes <= MAX_LOGO_SIZE:
                 return _resp(400, {"error": "Profile photo must be between 1 byte and 5MB."})
             key = f"users/{user_id}/profile-photos/{uuid.uuid4()}.{_guess_extension(content_type)}"
-            put_url = s3.generate_presigned_url(
-                "put_object",
-                Params={
-                    "Bucket": USER_MEDIA_BUCKET, "Key": key,
-                    "ContentType": content_type, "ContentLength": size_bytes,
-                },
+            upload = s3.generate_presigned_post(
+                Bucket=USER_MEDIA_BUCKET, Key=key,
+                Fields={"Content-Type": content_type},
+                Conditions=[{"Content-Type": content_type}, ["content-length-range", 1, MAX_LOGO_SIZE]],
                 ExpiresIn=PRESIGNED_TTL,
             )
-            upload_urls.append({"kind": kind, "key": key, "url": put_url, "expiresIn": PRESIGNED_TTL})
+            upload_urls.append({"kind": kind, "key": key, "url": upload["url"],
+                                "fields": upload["fields"], "expiresIn": PRESIGNED_TTL})
             continue
         if kind == "home-background":
-            if type(raw_size_bytes) is not int:
-                return _resp(400, {"error": "Home background sizeBytes must be an integer."})
             allowed_types = HOME_BACKGROUND_IMAGE_TYPES | HOME_BACKGROUND_VIDEO_TYPES
             if content_type not in allowed_types:
                 return _resp(400, {
@@ -164,12 +171,10 @@ def _handle_upload_url(event, user_id: str):
             key = f"users/{user_id}/home-backgrounds/{uuid.uuid4()}-{display_name}.{_guess_extension(content_type)}"
             media_id = str(uuid.uuid4())
             try:
-                put_url = s3.generate_presigned_url(
-                    "put_object",
-                    Params={
-                        "Bucket": USER_MEDIA_BUCKET, "Key": key,
-                        "ContentType": content_type, "ContentLength": size_bytes,
-                    },
+                upload = s3.generate_presigned_post(
+                    Bucket=USER_MEDIA_BUCKET, Key=key,
+                    Fields={"Content-Type": content_type},
+                    Conditions=[{"Content-Type": content_type}, ["content-length-range", 1, max_size]],
                     ExpiresIn=PRESIGNED_TTL,
                 )
             except ClientError as e:
@@ -179,7 +184,8 @@ def _handle_upload_url(event, user_id: str):
                 "id": media_id,
                 "kind": kind,
                 "key": key,
-                "url": put_url,
+                "url": upload["url"],
+                "fields": upload["fields"],
                 "expiresIn": PRESIGNED_TTL,
                 "meta": {
                     "id": media_id,
@@ -201,14 +207,20 @@ def _handle_upload_url(event, user_id: str):
             return _resp(400, {"error": "Unsupported logo content type.", "allowedTypes": sorted(LOGO_ALLOWED_TYPES)})
         if size_bytes > MAX_LOGO_SIZE:
             return _resp(400, {"error": "Logo file too large (max 5MB)."})
+        max_size = MAX_LOGO_SIZE
         ext = _guess_extension(content_type)
         key = f"users/{user_id}/logos/{uuid.uuid4()}-{display_name}.{ext}"
 
         media_id = str(uuid.uuid4())
         try:
-            put_url = s3.generate_presigned_url(
-                "put_object",
-                Params={"Bucket": USER_MEDIA_BUCKET, "Key": key, "ContentType": content_type},
+            upload = s3.generate_presigned_post(
+                Bucket=USER_MEDIA_BUCKET,
+                Key=key,
+                Fields={"Content-Type": content_type},
+                Conditions=[
+                    {"Content-Type": content_type},
+                    ["content-length-range", 1, max_size],
+                ],
                 ExpiresIn=PRESIGNED_TTL,
             )
         except ClientError as e:
@@ -220,7 +232,8 @@ def _handle_upload_url(event, user_id: str):
                 "id": media_id,
                 "kind": kind,
                 "key": key,
-                "url": put_url,
+                "url": upload["url"],
+                "fields": upload["fields"],
                 "expiresIn": PRESIGNED_TTL,
                 "meta": {
                     "id": media_id,
@@ -294,6 +307,8 @@ def _handle_register(event, table, user_id: str):
         }
         if not media_item["id"] or not media_item["key"]:
             return _resp(400, {"error": "Each item must include id and key."})
+        if not media_item["key"].startswith(f"users/{user_id}/logos/") or ".." in media_item["key"]:
+            return _resp(400, {"error": "Media key does not belong to this user."})
         media["logo"]["items"] = _upsert_media_item(media["logo"]["items"], media_item)
 
     table.update_item(

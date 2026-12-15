@@ -240,6 +240,56 @@ def test_directory_counts_and_slices_unique_clients_in_stable_order():
     assert empty["total"] == 0 and empty["page"] == 1 and empty["clients"] == []
 
 
+def test_directory_filters_by_owned_game_before_counting_and_paging(monkeypatch):
+    class Condition:
+        def __init__(self, value):
+            self.value = value
+
+        def __and__(self, other):
+            return (self.value, other.value)
+
+    class TestKey:
+        def __init__(self, name):
+            self.name = name
+
+        def eq(self, value):
+            return Condition((self.name, value))
+
+        def begins_with(self, value):
+            return Condition((self.name, value))
+
+    monkeypatch.setattr(clients_api, "Key", TestKey)
+    rows = [{"clientId": f"{number:064x}", "recordKey": "PROFILE", "ownerUserId": "owner",
+             "name": f"Client {number:03d}", "email": f"{number}@example.com",
+             "participationCount": 2} for number in range(60)]
+    dynamo, games = MagicMock(), MagicMock()
+    games.get_item.return_value = {"Item": {"ownerUserId": "owner", "archivedAt": "2026-01-01"}}
+
+    def query(**kwargs):
+        if kwargs.get("IndexName"):
+            return {"Items": rows}
+        (key, cid), (sort_key, prefix) = kwargs["KeyConditionExpression"]
+        assert key == "clientId" and sort_key == "recordKey"
+        assert prefix == "GAME#GAME1#PLAYER#"
+        return {"Items": [{}] if int(cid, 16) % 2 == 0 else []}
+
+    dynamo.Table.return_value.query.side_effect = query
+    result = response_body(clients_api._directory(
+        {"page": "1", "search": "client", "gameId": "GAME1"}, dynamo, "owner", games,
+    ))
+    assert result["total"] == 30 and len(result["clients"]) == 25
+    assert all(int(row["id"], 16) % 2 == 0 for row in result["clients"])
+    second = response_body(clients_api._directory(
+        {"page": "2", "search": "client", "gameId": "GAME1"}, dynamo, "owner", games,
+    ))
+    assert second["total"] == 30 and len(second["clients"]) == 5
+    games.get_item.return_value = {"Item": {"ownerUserId": "other"}}
+    dynamo.Table.reset_mock()
+    response = clients_api._directory({"page": "1", "gameId": "GAME1"}, dynamo, "owner", games)
+    assert response["statusCode"] == 404
+    dynamo.Table.assert_not_called()
+
+
 @pytest.mark.parametrize("params", [{"page": "0"}, {"page": "-1"}, {"page": "abc"},
                                     {"page": "9999999999"}, {"page": "1", "search": "x" * 201}])
 def test_directory_rejects_invalid_input_without_reading(params):
@@ -290,6 +340,56 @@ def test_client_history_separates_kivly_assignment_from_stand_collection(monkeyp
     assert image_url.call_args.args[1]["ownerUserId"] == "owner"
     assert "token" not in json.dumps(payload)
     assert "customerId" not in json.dumps(payload)
+
+
+def test_filtered_history_reads_only_selected_event_and_rejects_other_owner(monkeypatch):
+    class Condition:
+        def __and__(self, _other):
+            return self
+
+    class TestKey:
+        def __init__(self, _name):
+            pass
+
+        def eq(self, _value):
+            return Condition()
+
+        def begins_with(self, _value):
+            return Condition()
+
+    monkeypatch.setattr(clients_api, "Key", TestKey)
+    monkeypatch.setenv("CLIENT_INDEX_TABLE", "clients")
+    participant_row = participant()
+    cid = client_index.client_id(SECRET, "owner", participant_row["email"])
+    table, games, players = MagicMock(), MagicMock(), MagicMock()
+    dynamo = MagicMock()
+    dynamo.Table.return_value = table
+    table.get_item.return_value = {"Item": {
+        "clientId": cid, "recordKey": "PROFILE", "ownerUserId": "owner",
+        "email": "ana@example.com", "participationCount": 2,
+    }}
+    table.query.return_value = {"Items": [{
+        "clientId": cid, "recordKey": client_index.reference_key("ABC123", 1),
+        "gameId": "ABC123", "playerId": 1,
+    }]}
+    games.get_item.return_value = {"Item": {
+        "gameId": "ABC123", "ownerUserId": "owner", "gameName": "Feria", "gameType": "STACK",
+    }}
+    players.get_item.return_value = {"Item": participant_row}
+    with patch.object(clients_api.stack_prizes, "records", return_value=[]) as records:
+        response = clients_api._detail(dynamo, "owner", cid, games, players, "ABC123")
+    assert response["statusCode"] == 200
+    assert [row["gameId"] for row in response_body(response)["participations"]] == ["ABC123"]
+    assert games.get_item.call_count == 1
+    assert records.call_count == 1
+    table.get_item.assert_called_once_with(
+        Key={"clientId": cid, "recordKey": "PROFILE"}, ConsistentRead=True,
+    )
+    games.get_item.return_value = {"Item": {"ownerUserId": "other"}}
+    table.reset_mock()
+    assert clients_api._detail(dynamo, "owner", cid, games, players, "ABC123")["statusCode"] == 404
+    table.get_item.assert_not_called()
+    table.query.assert_not_called()
 
 
 def test_client_history_does_not_read_another_operators_game():

@@ -1,4 +1,5 @@
 import json
+from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pytest
@@ -84,6 +85,25 @@ def test_analytics_returns_all_paginated_participants_and_legacy_answer_fields(m
     assert players.query.call_count == 2
     assert all(call.kwargs.get("KeyConditionExpression") is not None
                for call in players.query.call_args_list)
+
+def test_analytics_preserves_multiple_and_rating_answers(monkeypatch):
+    games, players = MagicMock(), MagicMock()
+    games.get_item.return_value = {"Item": {**GAME, "quizOrder": ["q1", "q2"], "quizQuestions": {
+        "q1": {"text": "Choices", "type": "multiple", "options": [
+            {"title": "First", "payload": "a"}, {"title": "Second", "payload": "b"}]},
+        "q2": {"text": "Score", "type": "rating", "options": [], "min": Decimal("-2"), "max": Decimal("10")},
+    }}}
+    players.query.return_value = {"Items": [{"playerId": 1, "type": {"T1MER": {
+        "quizCompleted": True, "quizAnswers": {"q1": ["a", "b"], "q2": Decimal("0")},
+    }}}]}
+    monkeypatch.setattr(quiz, "games_table", games)
+    monkeypatch.setattr(quiz, "gp_table", players)
+    result = quiz.lambda_handler(api_event(gameId="ABCDEF", analytics="1"), None)
+    assert result["statusCode"] == 200
+    data = response_body(result)
+    assert data["questions"][1]["min"] == -2
+    assert data["questions"][1]["max"] == 10
+    assert data["players"][0]["answers"] == {"q1": ["a", "b"], "q2": 0}
 
 
 def test_analytics_checks_owner_before_querying_participants(monkeypatch, prize_storage):
@@ -187,6 +207,24 @@ def test_legacy_get_remains_on_existing_export_contract(monkeypatch):
         "quizCurrentQuestion": None, "quizAnswers": {},
     }]
     assert "gameName" not in data
+
+def test_export_preserves_typed_questions_and_answers(monkeypatch):
+    games, players = MagicMock(), MagicMock()
+    games.get_item.return_value = {"Item": {**GAME, "quizOrder": ["q1", "q2"], "quizQuestions": {
+        "q1": {"text": "Choices", "type": "multiple", "options": [
+            {"title": "First", "payload": "ABCDEF_q1_a"}, {"title": "Second", "payload": "ABCDEF_q1_b"}]},
+        "q2": {"text": "Score", "type": "rating", "options": [], "min": Decimal("0"), "max": Decimal("10")},
+    }}}
+    players.query.return_value = {"Items": [{"playerId": 1, "type": {"T1MER": {
+        "quizCompleted": True, "quizAnswers": {"q1": ["ABCDEF_q1_a", "ABCDEF_q1_b"], "q2": Decimal("7")},
+    }}}]}
+    monkeypatch.setattr(quiz, "games_table", games)
+    monkeypatch.setattr(quiz, "gp_table", players)
+    result = quiz.lambda_handler(api_event(gameId="ABCDEF"), None)
+    assert result["statusCode"] == 200
+    data = response_body(result)
+    assert data["questions"][1] == {"id": "q2", "text": "Score", "type": "rating", "options": [], "min": 0, "max": 10}
+    assert data["players"][0]["quizAnswers"] == {"q1": ["ABCDEF_q1_a", "ABCDEF_q1_b"], "q2": 7}
 
 
 def test_legacy_post_requires_owner_before_loading_game(monkeypatch):

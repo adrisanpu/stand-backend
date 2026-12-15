@@ -1,6 +1,6 @@
 # Development workflow and CI/CD
 
-How to develop Stand across the three repos, what GitHub Actions does, and how AI agents (Cursor) should fit in.
+How to develop Stand across the three repos, what GitHub Actions does, and how GitHub Copilot should fit in.
 
 Related: [DEV_ENVIRONMENT.md](DEV_ENVIRONMENT.md) (AWS setup), [stand-frontend new-game-playbook](https://github.com/adrisanpu/stand-frontend/blob/dev/docs/new-game-playbook.md) (new games).
 
@@ -18,7 +18,7 @@ All three repos: **squash merge only** (GitHub Free — repo-level setting). Re-
 
 ```mermaid
 flowchart TB
-  subgraph local [Local / Cursor agent]
+  subgraph local [Local / Copilot agent]
     A[Branch from dev]
     B[Code + local tests]
     C[Push + open PR to dev]
@@ -58,7 +58,7 @@ Open a PR **into `dev`** (backend and frontend). CI runs automatically:
 | Repo | Workflow | PR job |
 |------|----------|--------|
 | stand-backend | `.github/workflows/ci.yml` | `test` — pytest |
-| stand-frontend | `.github/workflows/ci.yml` | `build` — `tsc` + Vite |
+| stand-frontend | `.github/workflows/ci.yml` | `build` — `tsc`, Vite, tests and lint |
 | stand-website | `.github/workflows/ci.yml` | `build` — Vite |
 
 Fix failures, then **squash merge** (only option enabled).
@@ -87,35 +87,23 @@ For a new game or API contract:
 
 1. Backend first (routes, Lambdas, `type.<GAME_TYPE>` blob).
 2. Frontend second (`src/games/<id>/`, `gameTypeMap`, register in `index.ts`).
-3. Use matching IDs: frontend lowercase `id`, backend uppercase `GAME_TYPE`.
+3. Use matching uppercase frontend game IDs and backend `GAME_TYPE`; frontend module folders are lowercase.
 
-## AI agents (Cursor)
+## GitHub Copilot in PyCharm
 
-### Agents should
+See [COPILOT.md](COPILOT.md) for the configuration layout, feature workflow and
+how to check discovery in PyCharm.
 
-- Follow workspace [software-rule.md](../../software-rule.md) (code) and [infrastructure-rule.md](../../infrastructure-rule.md) (AWS/SAM/infra) on every task — auto-loaded from `.cursor/rules/software-rule.mdc` and `.cursor/rules/infrastructure-rule.mdc`.
-- Read the sub-project `CLAUDE.md` before editing that repo.
-- Branch from `dev` (or `main` for stand-website until a `dev` branch exists).
-- Run local checks (`pytest`, `npm run build`) before suggesting a PR is ready.
-- Open PRs to `dev` and wait for green CI before merge.
-- Keep PRs focused; avoid unrelated drive-by changes.
-- For cross-repo work, state order: backend → frontend → manual verification on dev.
+For non-trivial changes, inspect first, clarify consequential ambiguity, present
+a plan and wait for user approval before implementation. Keep changes focused
+and report checks and limitations. Cross-repo work normally lands backend first,
+then frontend, followed by verification on dev.
 
-### Agents should not
+Do not create branches, commits or PRs, push, deploy, or perform destructive
+operations without an explicit request or approval. When a PR is requested,
+follow the branch flow above, run relevant checks and wait for CI. Do not commit
+secrets or confuse game ID and type casing.
 
-- Deploy to **prod** (`sam deploy --config-env prod`) unless the user explicitly asks.
-- Assume `sam deploy` to dev after merge — CI does that on push to `dev`.
-- Mix game `id` / `GAME_TYPE` casing.
-- Commit secrets (`.env`, keys).
-
-### Typical agent loop
-
-1. Implement on a feature branch.
-2. Run local tests/build.
-3. Commit and push; create or update PR to `dev`.
-4. If CI fails, read Actions logs, fix, push again.
-5. Tell the user when checks are green and squash merge is safe.
-6. Remind user to verify `dev.playstand.app` (or local `.env.development`) after backend/frontend land.
 
 ## One-time infrastructure (already done if CI is green)
 

@@ -1,6 +1,6 @@
 import os
-import random
 import re
+import secrets
 import time
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -15,6 +15,8 @@ from stand_common.utils import (
 from stand_common.email_verification import (
     VerificationError, RegistrationError, registration_values, verification_table,
     require_verified_registration, complete_registration, identity_id,
+    _profile_value,
+    resume_requirements,
     find_existing_player_by_email, find_verified_player,
 )
 from stand_common import game_access, kivly_registration, kivly_participation, client_index
@@ -30,8 +32,101 @@ dynamo_r = boto3.resource("dynamodb")
 games_table = dynamo_r.Table(GAMES_TABLE)
 gp_table = dynamo_r.Table(GAMEPLAYER_TABLE)
 
-def _code4() -> int:
-    return random.randint(1000, 9999)
+class ValidationCodeExhausted(Exception):
+    pass
+
+
+def _ensure_validation_code_registry(game_id: str) -> int:
+    game = games_table.get_item(Key={"gameId": game_id}, ConsistentRead=True).get("Item")
+    if not game:
+        raise ValueError("Game not found while allocating validation code")
+    if game.get("validationCodesInitialized"):
+        return int(game.get("validationCodeOffset", 0))
+
+    used_codes = {}
+    last = None
+    while True:
+        kwargs = {
+            "KeyConditionExpression": Key("gameId").eq(game_id),
+            "ProjectionExpression": "gameId, playerId, validationCode",
+            "ConsistentRead": True,
+        }
+        if last:
+            kwargs["ExclusiveStartKey"] = last
+        response = gp_table.query(**kwargs)
+        for player in response.get("Items") or []:
+            code = player.get("validationCode")
+            if code is not None:
+                used_codes[str(int(code))] = True
+        last = response.get("LastEvaluatedKey")
+        if not last:
+            break
+
+    try:
+        games_table.update_item(
+            Key={"gameId": game_id},
+            UpdateExpression=(
+                "SET validationCodes = :codes, validationCodesInitialized = :ready, "
+                "validationCodeCounter = if_not_exists(validationCodeCounter, :zero), "
+                "validationCodeOffset = if_not_exists(validationCodeOffset, :offset)"
+            ),
+            ExpressionAttributeValues={
+                ":codes": used_codes,
+                ":ready": True,
+                ":zero": 0,
+                ":offset": secrets.randbelow(9000),
+            },
+            ConditionExpression="attribute_not_exists(validationCodesInitialized)",
+        )
+    except ClientError as e:
+        if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+    initialized = games_table.get_item(Key={"gameId": game_id}, ConsistentRead=True).get("Item") or {}
+    if not initialized.get("validationCodesInitialized"):
+        raise RuntimeError("Validation code registry initialization failed")
+    return int(initialized.get("validationCodeOffset", 0))
+
+
+def _code4(game_id: str) -> int:
+    offset = _ensure_validation_code_registry(game_id)
+    for _ in range(9000):
+        try:
+            response = games_table.update_item(
+                Key={"gameId": game_id},
+                UpdateExpression="SET validationCodeCounter = validationCodeCounter + :one",
+                ExpressionAttributeValues={":one": 1},
+                ConditionExpression=GAME_MUTABLE_CONDITION,
+                ReturnValues="UPDATED_NEW",
+            )
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                raise RuntimeError("Game unavailable while allocating validation code") from e
+            raise
+
+        counter = int(response["Attributes"]["validationCodeCounter"])
+        candidate = 1000 + ((offset + counter - 1) % 9000)
+        try:
+            games_table.update_item(
+                Key={"gameId": game_id},
+                UpdateExpression="SET #codes.#code = :used",
+                ExpressionAttributeNames={"#codes": "validationCodes", "#code": str(candidate)},
+                ExpressionAttributeValues={":used": True},
+                ConditionExpression="attribute_exists(gameId) AND attribute_not_exists(#codes.#code)",
+            )
+            return candidate
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+    raise ValidationCodeExhausted
+
+
+def _release_validation_code(game_id: str, code: int) -> None:
+    games_table.update_item(
+        Key={"gameId": game_id},
+        UpdateExpression="REMOVE #codes.#code",
+        ExpressionAttributeNames={"#codes": "validationCodes", "#code": str(code)},
+        ConditionExpression="attribute_exists(#codes.#code)",
+    )
 
 def _get_game_meta(game_id: str) -> dict | None:
     resp = games_table.get_item(Key={"gameId": game_id}, ConsistentRead=True)
@@ -174,13 +269,19 @@ def _t1mer_web_assignment(player: dict) -> dict:
 
 
 def _web_assignment(game_type: str, player: dict) -> dict:
-    if game_type == "RULET4":
-        from stand_common.rulet4_gameplay import public_assignment
+    if game_type == "RULETA":
+        from stand_common.ruleta_gameplay import public_assignment
         return public_assignment(player, _t1mer_web_assignment(player)["displayName"])
     if game_type == "EMPAREJA2":
         return _empareja2_web_assignment(player)
     if game_type == "STACK":
         from stand_common.stack import public_assignment
+        return public_assignment(player, gp_table)
+    if game_type == "BASKET":
+        from stand_common.basket import public_assignment
+        return public_assignment(player, gp_table)
+    if game_type == "DRIVE":
+        from stand_common.drive import public_assignment
         return public_assignment(player, gp_table)
     return _t1mer_web_assignment(player)
 
@@ -226,7 +327,10 @@ def _apply_resume_fields(existing, values, resume):
         elif field == "phone":
             current_valid = kivly_registration.is_valid_phone(old)
         else:
-            current_valid = isinstance(old, str) and bool(old.strip())
+            try:
+                current_valid = bool(_profile_value(field, old))
+            except RegistrationError:
+                current_valid = False
         if current_valid:
             continue
         name = f"#{field}"
@@ -244,6 +348,23 @@ def _apply_resume_fields(existing, values, resume):
             ExpressionAttributeValues=values_by_name,
         )
         existing[field] = value
+
+
+def _complete_required_fields(meta, existing, values, verified_record):
+    needed, _, _ = resume_requirements(meta, existing)
+    resume = verified_record.get("resume")
+    if not resume:
+        resume = {
+            "playerId": existing["playerId"],
+            "fields": [name for name in ("username", "phone", *OPTIONAL_PARTICIPANT_FIELDS)
+                       if needed.get(name)],
+        }
+    existing.setdefault("gameId", meta["gameId"])
+    _apply_resume_fields(existing, values, resume)
+    _, trusted, _ = resume_requirements(meta, existing)
+    registration_values(meta, {"email": existing["email"], **trusted, **{
+        name: value for name, value in values.items() if name == "loyaltyConsentVersion"
+    }})
 
 
 def _complete_verified_player(table, record, player):
@@ -388,7 +509,10 @@ def _handle_web_assign(event: dict) -> dict:
     if not existing and int(meta.get("playersCount", 0)) >= max_players:
         return {"ok": False, "reason": "player_limit_reached", "maxPlayers": max_players}
     if existing:
-        _apply_resume_fields(existing, values, verified_record.get("resume"))
+        try:
+            _complete_required_fields(meta, existing, values, verified_record)
+        except RegistrationError as exc:
+            return {"ok": False, "reason": str(exc)}
         if membership:
             kivly_participation.bind_existing_player(dynamo_r, existing, membership)
             kivly_participation.require_unique_player(
@@ -409,12 +533,18 @@ def _handle_web_assign(event: dict) -> dict:
 
     for _ in range(6):
         new_pid = int(_get_last_player_id(game_id)) + 1
+        try:
+            code = _code4(game_id)
+        except ValidationCodeExhausted:
+            if not email:
+                _rollback_player_slot(game_id, now)
+            return {"ok": False, "reason": "validation_code_limit_reached"}
         base_item = {
             "gameId": game_id,
             "playerId": new_pid,
             "joinedAt": now,
             "validated": False,
-            "validationCode": _code4(),
+            "validationCode": code,
         }
         if email:
             base_item["email"] = email
@@ -445,6 +575,7 @@ def _handle_web_assign(event: dict) -> dict:
                 "validationCode": base_item["validationCode"],
             })
         except RuntimeError:
+            _release_validation_code(game_id, code)
             if not email:
                 try:
                     _rollback_player_slot(game_id, now)
@@ -462,10 +593,13 @@ def _handle_web_assign(event: dict) -> dict:
             if email:
                 outcome = _put_verified_player(verified_table, verified_record, base_item, max_players, now)
                 if outcome == "collision":
+                    _release_validation_code(game_id, code)
                     continue
                 if outcome == "full":
+                    _release_validation_code(game_id, code)
                     return {"ok": False, "reason": "player_limit_reached", "maxPlayers": max_players}
                 if outcome in ("exists", "identity_exists"):
+                    _release_validation_code(game_id, code)
                     # Another confirmation won the same identity; recover it without reserving another slot.
                     winner = (kivly_participation.existing_player(dynamo_r, game_id, membership)
                               if outcome == "identity_exists" else
@@ -483,6 +617,7 @@ def _handle_web_assign(event: dict) -> dict:
                         kivly_participation.require_unique_player(
                             dynamo_r, {**winner, "kivly": {**(winner.get("kivly") or {}), "membership": membership}},
                         )
+                    _complete_required_fields(meta, winner, values, verified_record)
                     return _existing_web_response(
                         verified_table, verified_record, game_id, game_type, winner, meta["ownerUserId"],
                     )
@@ -505,19 +640,20 @@ def _handle_web_assign(event: dict) -> dict:
             if email:
                 raise
             if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                _release_validation_code(game_id, code)
                 continue
             if not email:
-                if not email:
-                    try:
-                        _rollback_player_slot(game_id, now)
-                    except Exception as re:
-                        log("assign_playersCount_rollback_failed", {"error": repr(re), "gameId": game_id})
+                try:
+                    _rollback_player_slot(game_id, now)
+                except Exception as re:
+                    log("assign_playersCount_rollback_failed", {"error": repr(re), "gameId": game_id})
             return {"ok": False, "reason": "put_failed", "detail": str(e)}
 
-    try:
-        _rollback_player_slot(game_id, now)
-    except Exception as re:
-        log("assign_playersCount_rollback_failed", {"error": repr(re), "gameId": game_id})
+    if not email:
+        try:
+            _rollback_player_slot(game_id, now)
+        except Exception as re:
+            log("assign_playersCount_rollback_failed", {"error": repr(re), "gameId": game_id})
     return {"ok": False, "reason": "race_condition_retry_exhausted"}
 
 
@@ -529,6 +665,8 @@ def lambda_handler(event, context):
         return {"ok": False, "reason": "unsupported_source"}
     except VerificationError as e:
         return {"ok": False, "reason": e.code}
+    except RegistrationError as e:
+        return {"ok": False, "reason": str(e)}
     except (kivly_registration.RegistrationError, kivly_registration.KivlyError) as exc:
         status, payload = kivly_registration.error_response(exc)
         return {**payload, "reason": payload["error"], "status": status}

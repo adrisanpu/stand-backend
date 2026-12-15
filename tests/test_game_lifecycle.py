@@ -21,7 +21,7 @@ def awards(dynamo):
 
 
 @pytest.mark.parametrize("game_type", [
-    "EMPAREJA2", "T1MER", "RULET4", "L3TRAS", "CUPIDO",
+    "EMPAREJA2", "T1MER", "RULETA", "L3TRAS", "CUPIDO",
     "SEMAFORO", "INFOCARDS", "IMPOSTOR",
 ])
 def test_common_lifecycle_preserves_players_and_never_draws_raffles(rig, game_type):
@@ -178,7 +178,7 @@ def test_native_validation_and_manual_raffle_preserve_collected_prizes(rig):
 
 
 @pytest.mark.parametrize("game_type", [
-    "EMPAREJA2", "T1MER", "STACK", "RULET4", "L3TRAS",
+    "EMPAREJA2", "T1MER", "STACK", "RULETA", "L3TRAS",
     "CUPIDO", "SEMAFORO", "INFOCARDS", "IMPOSTOR",
 ])
 def test_native_confirmed_award_is_durable_and_obeys_configured_limit(rig, monkeypatch, game_type):

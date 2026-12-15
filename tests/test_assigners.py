@@ -32,7 +32,7 @@ def _ctx(game_type="T1MER", player_id=42):
 
 
 # ---------------------------------------------------------------------------
-# Generic assigner – T1MER, RULET4, SEMAFORO
+# Generic assigner – T1MER, RULETA, SEMAFORO
 # ---------------------------------------------------------------------------
 
 class TestAssignGenericT1mer:
@@ -45,11 +45,11 @@ class TestAssignGenericT1mer:
         assert len(t) == len(COMMON_FIELDS), "Patch should have only common fields, no extras"
 
 
-class TestAssignGenericRulet4:
+class TestAssignGenericRuleta:
     def test_patch_has_only_common_fields(self):
-        ctx = _ctx("RULET4")
+        ctx = _ctx("RULETA")
         patch = assign_generic(ctx)
-        t = patch["type"]["RULET4"]
+        t = patch["type"]["RULETA"]
         for field in COMMON_FIELDS:
             assert field in t, f"Missing field: {field}"
         assert len(t) == len(COMMON_FIELDS)

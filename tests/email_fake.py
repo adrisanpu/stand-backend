@@ -103,7 +103,7 @@ class FakeTable:
             if not self._condition(self.name, item, ConditionExpression, values, names):
                 raise FakeDynamoError("ConditionalCheckFailedException")
             self._apply_update(item, UpdateExpression, values, names)
-            result = {"Attributes": deepcopy(item)} if ReturnValues == "ALL_NEW" else {}
+            result = {"Attributes": deepcopy(item)} if ReturnValues in ("ALL_NEW", "UPDATED_NEW") else {}
             return result
 
     def _transact_write_items(self, TransactItems):
@@ -149,6 +149,14 @@ class FakeTable:
             return True
         exists = item is not None
         item = item or {}
+        if condition == "attribute_not_exists(validationCodesInitialized)":
+            return "validationCodesInitialized" not in item
+        if condition == "attribute_exists(gameId) AND attribute_not_exists(archivedAt) AND attribute_not_exists(deletedAt)":
+            return exists and "archivedAt" not in item and "deletedAt" not in item
+        if condition == "attribute_exists(gameId) AND attribute_not_exists(#codes.#code)":
+            return exists and names["#code"] not in item.get("validationCodes", {})
+        if condition == "attribute_exists(#codes.#code)":
+            return names["#code"] in item.get("validationCodes", {})
         if "lastSentAt" in condition:
             return "lastSentAt" not in item or item["lastSentAt"] <= values[":before"]
         if "#count" in condition:
@@ -210,6 +218,21 @@ class FakeTable:
 
     @staticmethod
     def _apply_update(item, expression, values, names):
+        if expression.startswith("SET validationCodes = :codes"):
+            item["validationCodes"] = deepcopy(values[":codes"])
+            item["validationCodesInitialized"] = values[":ready"]
+            item.setdefault("validationCodeCounter", values[":zero"])
+            item.setdefault("validationCodeOffset", values[":offset"])
+            return
+        if expression == "SET validationCodeCounter = validationCodeCounter + :one":
+            item["validationCodeCounter"] += values[":one"]
+            return
+        if expression == "SET #codes.#code = :used":
+            item["validationCodes"][names["#code"]] = values[":used"]
+            return
+        if expression == "REMOVE #codes.#code":
+            item["validationCodes"].pop(names["#code"], None)
+            return
         if "ADD participationCount :one" in expression:
             item["ownerUserId"] = values[":owner"]
             item.setdefault("email", values[":email"])

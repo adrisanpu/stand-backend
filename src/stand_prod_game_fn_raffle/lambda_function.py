@@ -254,6 +254,10 @@ def lambda_handler(event, context):
         game = _get_game(game_id)
         if not game:
             return _resp(404, {"ok": False, "error": "GameNotFound"})
+        if method != "INVOKE":
+            claims = _get_claims(event) if isinstance(event, dict) else {}
+            if not claims.get("sub") or claims["sub"] != game.get("ownerUserId"):
+                return _resp(403, {"ok": False, "error": "Forbidden"})
 
         if not game.get("isActive", True):
             return _resp(403, {"ok": False, "error": "GameInactive"})
@@ -261,8 +265,10 @@ def lambda_handler(event, context):
         game_type = (game.get("gameType") or "").upper()
         if not game_type:
             return _resp(500, {"ok": False, "error": "MissingGameType"})
+        if game_type == "BASKET":
+            return _resp(400, {"ok": False, "error": "UnsupportedGameType"})
 
-        if game_type == "STACK" and "stackPrizeProgram" in game:
+        if game_type in ("STACK", "DRIVE") and "stackPrizeProgram" in game:
             if _get_claims(event).get("sub") != game.get("ownerUserId"):
                 return _resp(403, {"ok": False, "error": "Forbidden"})
             if game.get("stackPrizeState", "open") != "open":
@@ -276,6 +282,19 @@ def lambda_handler(event, context):
                     and not game_forms.pending(game, p, "raffle")
                     and get_game_type_blob(p, "STACK").get("attempt", {}).get("status") != "excluded" and (
                         not only_validated or get_game_type_blob(p, "STACK").get("attempt", {}).get("status") == "finished")]
+            program_rules = (game.get("stackPrizeProgram") or {}).get("rules") or []
+            raffle_rules = [r for r in program_rules if isinstance(r, dict) and r.get("condition") == "raffle"]
+            if raffle_rules and all(r.get("requireInstagramFollow") is True for r in raffle_rules):
+                from stand_common import instagram
+                verified_pool = []
+                try:
+                    for candidate in pool:
+                        check = instagram.verify_player_follow(dynamo_r, game, candidate, force_live=True)
+                        if check.get("eligible"):
+                            verified_pool.append(candidate)
+                except instagram.InstagramTransientError:
+                    return _resp(503, {"ok": False, "error": "InstagramVerificationUnavailable"})
+                pool = verified_pool
             selected = random.sample(pool, min(len(pool), n_winners))
             winners = [{"playerId": int(p["playerId"]), "username": _player_display_name(p, p["playerId"]),
                         "wonAt": _iso_now()} for p in selected]

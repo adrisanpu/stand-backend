@@ -165,7 +165,7 @@ def test_game_settings_ignore_old_per_game_club_configuration():
     assert settings == {"enabled": False, "clubName": "", "privacyUrl": "", "termsUrl": ""}
 
 
-@pytest.mark.parametrize("game_type", ["STACK", "T1MER", "L3TRAS", "EMPAREJA2", "IMPOSTOR", "RULET4", "INFOCARDS", "SEMAFORO"])
+@pytest.mark.parametrize("game_type", ["STACK", "T1MER", "L3TRAS", "EMPAREJA2", "IMPOSTOR", "RULETA", "INFOCARDS", "SEMAFORO"])
 def test_account_connection_applies_only_to_stack_without_game_opt_in(monkeypatch, game_type):
     conn = {
         "locationId": "location",
@@ -680,7 +680,7 @@ def test_game_reward_selection_validates_catalog_and_saves_only_stack_reward(mon
 
 def test_game_reward_catalog_rejects_other_games_and_disconnected_account(monkeypatch):
     dynamo, games = MagicMock(), MagicMock()
-    games.get_item.return_value = {"Item": {"ownerUserId": "owner", "gameType": "RULET4"}}
+    games.get_item.return_value = {"Item": {"ownerUserId": "owner", "gameType": "RULETA"}}
     response = kivly_settings.handle_game(game_event("GAME1"), "GET", dynamo, games, catalog=True)
     assert response["statusCode"] == 400
     dynamo.Table.assert_not_called()

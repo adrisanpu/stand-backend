@@ -204,7 +204,7 @@ def test_public_join_forwards_stack_assignment():
          patch.object(public_mod, "_get_game", return_value=META), \
          patch.object(public_mod, "verification_table"), \
          patch.object(public_mod, "confirm_code", return_value=({
-             "registration": {"email": "ana@example.com", "username": "Ana", "phone": "+34 612345678"},
+             "registration": {"email": "ana@example.com", "username": "Ana"},
          }, "receipt")), \
          patch.object(public_mod, "_invoke_assign_web", return_value=result):
         response = public_mod._handle_join({"body": json.dumps({
@@ -246,6 +246,7 @@ def test_missing_persisted_config_is_rejected_without_silent_defaults(field):
 
 def test_public_score_dispatcher_and_recover_end_to_end_offline(monkeypatch, verified_web_assignment):
     table = AttemptTable()
+    table.player.update(email="ana@example.com", username="Ana", phone="+34 612345678")
     monkeypatch.setattr(dispatcher.stack, "ClientError", ConditionalFailure)
     token = issue_player_token("ABCDEF", 7, SECRET)
     mock_games = MagicMock()
@@ -259,6 +260,7 @@ def test_public_score_dispatcher_and_recover_end_to_end_offline(monkeypatch, ver
     client = MagicMock()
     client.invoke.side_effect = invoke
     with patch.object(public_mod, "SCORE_LAMBDA", "score"), \
+         patch.object(dispatcher, "PLAYER_TOKEN_SECRET", SECRET), \
          patch.object(public_mod, "games_table", mock_games), \
          patch.object(public_mod, "gp_table", table), \
          patch.object(public_mod, "lambda_client", client), \
@@ -344,7 +346,7 @@ def test_t1mer_score_invoke_preserves_payload_without_action():
     }
     with patch.object(public_mod, "lambda_client", client), \
          patch.object(public_mod, "SCORE_LAMBDA", "score"):
-        result = public_mod._invoke_score_store("ABCDEF", 7, "10.050", 50)
+        result = public_mod._invoke_score_store("ABCDEF", 7, "10.050", 50, "signed-token")
     assert result == {"ok": True, "rank": 1, "score": 50}
     event = json.loads(client.invoke.call_args.kwargs["Payload"])
     assert json.loads(event["body"]) == {
@@ -362,10 +364,10 @@ def test_t1mer_dispatcher_keeps_score_and_ranking_handlers():
          patch.object(dispatcher.t1mer, "store_score", return_value={"ok": True, "rank": 1}) as store, \
          patch.object(dispatcher.t1mer, "get_ranking", return_value={"ok": True, "results": []}) as ranking, \
          patch.object(dispatcher.stack, "store_score") as stack_store:
-        result = dispatcher._handle_post({"body": json.dumps(payload)})
+        result = dispatcher._handle_post(operator_event(payload))
         assert result["statusCode"] == 200
         assert store.call_args.kwargs["payload"] == payload
-        result = dispatcher._handle_get({"queryStringParameters": {"gameId": "ABCDEF"}})
+        result = dispatcher._handle_get(operator_event({}, gameId="ABCDEF"))
         assert result["statusCode"] == 200
         assert ranking.call_args.kwargs["game_type_upper"] == "T1MER"
         stack_store.assert_not_called()
@@ -379,10 +381,9 @@ def test_stack_empty_ranking_queries_without_inventing_scores():
     with patch.object(dispatcher, "games_table", table), \
          patch.object(dispatcher, "gp_table", gp), \
          patch.object(dispatcher.t1mer, "get_ranking") as timer_ranking:
-        response = dispatcher.lambda_handler({
-            "requestContext": {"http": {"method": "GET"}},
-            "queryStringParameters": {"gameId": "ABCDEF"},
-        }, None)
+        event = operator_event({}, gameId="ABCDEF")
+        event["requestContext"]["http"] = {"method": "GET"}
+        response = dispatcher.lambda_handler(event, None)
     assert response["statusCode"] == 200
     assert json.loads(response["body"]) == {"ok": True, "results": []}
     gp.query.assert_called_once()
@@ -403,9 +404,7 @@ def test_public_and_operator_ranking_share_order_and_schema(_branding):
         public = json.loads(public_mod._handle_get_game({
             "queryStringParameters": {"gameId": "ABCDEF"},
         })["body"])
-        operator = json.loads(dispatcher._handle_get({
-            "queryStringParameters": {"gameId": "ABCDEF"},
-        })["body"])
+        operator = json.loads(dispatcher._handle_get(operator_event({}, gameId="ABCDEF"))["body"])
     assert public["ranking"] == operator["results"]
     assert [entry["playerId"] for entry in operator["results"]] == [1, 2]
 

@@ -63,16 +63,16 @@ def test_upload_url_rejects_avatar_videos():
 def test_profile_photo_upload_is_separate_from_logos_and_legacy_avatars():
     table = _setup_tables()
     mod.s3 = MagicMock()
-    mod.s3.generate_presigned_url.return_value = "https://upload"
+    mod.s3.generate_presigned_post.return_value = {"url": "https://upload", "fields": {"key": "photo"}}
     response = mod.lambda_handler(_event("POST", {
         "files": [{"kind": "profile-photo", "fileName": "photo.png", "contentType": "image/png", "sizeBytes": 100}],
     }, {"action": "upload-url"}), None)
     assert response["statusCode"] == 200
     entry = json.loads(response["body"])["uploadUrls"][0]
     assert entry["key"].startswith("users/user-1/profile-photos/")
-    params = mod.s3.generate_presigned_url.call_args.kwargs["Params"]
-    assert params["ContentLength"] == 100
-    assert params["ContentType"] == "image/png"
+    params = mod.s3.generate_presigned_post.call_args.kwargs
+    assert ["content-length-range", 1, mod.MAX_LOGO_SIZE] in params["Conditions"]
+    assert params["Fields"]["Content-Type"] == "image/png"
     table.update_item.assert_not_called()
 
 
@@ -198,7 +198,7 @@ def test_get_returns_logo_defaults_when_no_user_logo_selected():
 def test_home_background_upload_urls_enforce_type_and_exact_size_limits(content_type, size, status):
     _setup_tables()
     mod.s3 = MagicMock()
-    mod.s3.generate_presigned_url.return_value = "https://upload"
+    mod.s3.generate_presigned_post.return_value = {"url": "https://upload", "fields": {"key": "background"}}
     response = mod.lambda_handler(_event("POST", {
         "files": [{
             "kind": "home-background", "fileName": "scene", "contentType": content_type,
@@ -211,9 +211,9 @@ def test_home_background_upload_urls_enforce_type_and_exact_size_limits(content_
         assert entry["kind"] == "home-background"
         assert entry["meta"]["kind"] == "home-background"
         assert entry["key"].startswith("users/user-1/home-backgrounds/")
-        params = mod.s3.generate_presigned_url.call_args.kwargs["Params"]
-        assert params["ContentLength"] == size
-        assert params["ContentType"] == content_type
+        params = mod.s3.generate_presigned_post.call_args.kwargs
+        assert ["content-length-range", 1, mod.MAX_HOME_VIDEO_SIZE if content_type.startswith("video/") else mod.MAX_LOGO_SIZE] in params["Conditions"]
+        assert params["Fields"]["Content-Type"] == content_type
     else:
         mod.s3.generate_presigned_url.assert_not_called()
 

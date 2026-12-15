@@ -56,7 +56,11 @@ their public registration, session or gameplay flows, even when old game data
 contains a Kivly flag.
 
 The general form policy is independent of Kivly: full name (`username`) and
-mandatory verified email and phone in every game (both STACK channels included).
+mandatory verified email in every game. Phone is configurable by default, but an
+active Kivly account connection forces enabled, required phone for STACK, including
+games configured before the connection was activated. Public/form-editor
+`participantFields.phone` is `{"enabled":true,"required":true}` while active;
+explicit field saves cannot weaken it (`KivlyPhoneRequired`, HTTP 400).
 Legacy disabled/optional contact settings resolve to mandatory contacts; writes
 cannot disable them. Registration starts with email, then missing identity/details
 and consent, before verification. Optional address, company, sex, birth date and
@@ -220,10 +224,13 @@ STACK integration adds:
 
 Missing connection, missing club details, demo-disabled settings and all
 non-STACK games omit `loyalty`; do not show club consent in those cases.
-Public field metadata always resolves email to `{"required":true}` and phone to
-`{"required":true,"enabled":true}` for every game, including legacy configuration.
-The optional `address`, `company`, `sex`, legacy `jobTitle` and `birthDate` entries each expose
-only `{"enabled":true|false}`. Profile values are never public metadata.
+Public field metadata always resolves email to `{"required":true}`. Phone is
+`{"required":true,"enabled":true}` for active STACK Kivly or enabled prize-email
+notifications; otherwise it respects explicit settings and defaults off/optional.
+Address, company, sex and birthDate expose boolean `enabled` and `required`
+(legacy enabled-only entries default `required:false`). Legacy `jobTitle` and
+optional `profilePhoto` expose only `enabled`; neither accepts `required`.
+Profile values are never public metadata.
 There is no public customer ID, location ID or credential in `loyalty`.
 
 ### Request email challenge

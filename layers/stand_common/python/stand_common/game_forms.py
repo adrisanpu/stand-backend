@@ -7,7 +7,10 @@ import uuid
 
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
-from stand_common.utils import _iso_now, _json_sanitize, get_game_type_blob, normalize_participant_fields
+from stand_common.utils import (
+    _iso_now, _json_sanitize, get_game_type_blob, normalize_participant_fields,
+    effective_participant_fields, validate_participant_phone_requirement, participant_phone_requirement,
+)
 
 MOMENTS = {"disabled", "after_registration", "after_game", "prize", "raffle"}
 DEFAULT = {
@@ -41,7 +44,7 @@ def finished(meta, player):
     gt = meta["gameType"]
     if gt == "STACK":
         return blob.get("attempt", {}).get("status") == "finished"
-    if gt == "RULET4":
+    if gt == "RULETA":
         return blob.get("result") is not None
     if gt == "T1MER":
         return blob.get("score") is not None
@@ -61,11 +64,12 @@ def require(meta, player, at):
 
 
 def questions(meta):
-    return [{"id": qid, "text": meta["quizQuestions"][qid]["text"],
+    return [{"id": qid, "text": q["text"],
              "options": [{"title": opt["title"], "payload": opt["payload"]}
-                         for opt in meta["quizQuestions"][qid].get("options", [])]}
+                         for opt in q.get("options", [])],
+             **{key: q[key] for key in ("type", "min", "max") if key in q}}
             for qid in meta.get("quizOrder", [])
-            if qid in (meta.get("quizQuestions") or {})]
+            if (q := (meta.get("quizQuestions") or {}).get(qid))]
 
 
 def revision(meta):
@@ -112,12 +116,16 @@ def public_config(meta):
 def operator_shape(dynamo, meta):
     value = config(meta)
     from stand_common import kivly_registration
-    loyalty = kivly_registration.game_settings(kivly_registration.apply_account_settings(dynamo, meta))
+    resolved = kivly_registration.apply_account_settings(dynamo, meta)
+    loyalty = kivly_registration.game_settings(resolved)
     return {
         "ok": True, "gameId": meta["gameId"], "gameType": meta["gameType"],
         "formConfig": value, "logoUrl": image_url(value["logoKey"]),
         "bannerUrl": image_url(value["bannerKey"]),
-        "participantFields": normalize_participant_fields(meta["gameType"], meta.get("participantFields")),
+        "participantFields": effective_participant_fields(resolved),
+        "phoneRequiredBy": {
+            "KivlyPhoneRequired": "kivly", "PrizeEmailPhoneRequired": "prizeEmail",
+        }.get(participant_phone_requirement(resolved)),
         "questions": questions(meta), "locked": locked(dynamo, meta), "revision": revision(meta),
         "quizPreviousMoment": meta.get("quizPreviousMoment") if meta.get("quizPreviousMoment") in MOMENTS - {"disabled"} else None,
         "joinUrl": "/play/" + meta["gameId"],
@@ -160,25 +168,47 @@ def validate_config(raw, owner):
 
 
 def normalize_questions(raw, game_id):
-    if not isinstance(raw, list) or len(raw) > 5:
+    if not isinstance(raw, list) or len(raw) > 50:
         raise FormError("InvalidQuizQuestions", 400)
     result, seen = [], set()
     for q in raw:
         if not isinstance(q, dict):
             raise FormError("InvalidQuizQuestions", 400)
         qid, text, options = q.get("id"), q.get("text"), q.get("options")
+        kind = q.get("type", "single")
         if (not isinstance(qid, str) or not re.fullmatch(r"[a-zA-Z0-9-]{1,64}", qid) or qid in seen
                 or not isinstance(text, str) or not text.strip() or len(text) > 500
-                or not isinstance(options, list) or not 1 <= len(options) <= 3):
+                or kind not in ("single", "multiple", "rating") or not isinstance(options, list)
+                or (kind != "rating" and not 1 <= len(options) <= 50)
+                or (kind == "rating" and options)):
             raise FormError("InvalidQuizQuestions", 400)
         seen.add(qid)
+        if kind == "rating":
+            minimum, maximum = q.get("min"), q.get("max")
+            if (type(minimum) is not int or type(maximum) is not int
+                    or not -100 <= minimum < maximum <= 100):
+                raise FormError("InvalidQuizQuestions", 400)
+            result.append({"id": qid, "text": text.strip(), "type": kind, "min": minimum, "max": maximum, "options": []})
+            continue
         opts = []
+        seen_payloads = set()
         for i, opt in enumerate(options):
             title = opt.get("title") if isinstance(opt, dict) else None
+            payload = opt.get("payload") if isinstance(opt, dict) else None
+            if payload is None:
+                suffix = "abc"[i] if i < 3 else f"o{i + 1}"
+                payload = f"{game_id}_{qid}_{suffix}"
             if not isinstance(title, str) or not title.strip() or len(title) > 200:
                 raise FormError("InvalidQuizOptions", 400)
-            opts.append({"title": title.strip(), "payload": f"{game_id}_{qid}_{'abc'[i]}"})
-        result.append({"id": qid, "text": text.strip(), "options": opts})
+            if (not isinstance(payload, str) or not payload.strip() or len(payload) > 200
+                    or payload in seen_payloads):
+                raise FormError("InvalidQuizOptions", 400)
+            seen_payloads.add(payload)
+            opts.append({"title": title.strip(), "payload": payload})
+        question = {"id": qid, "text": text.strip(), "options": opts}
+        if "type" in q:
+            question["type"] = kind
+        result.append(question)
     return result
 
 
@@ -192,19 +222,22 @@ def save(dynamo, meta, body):
         raw = {"defaultLanguage": config(meta)["defaultLanguage"], **raw}
     value = validate_config(raw, meta["ownerUserId"])
     qs = questions(meta) if body["questions"] == questions(meta) else normalize_questions(body["questions"], meta["gameId"])
+    if meta["gameType"] == "SEMAFORO" and any(q.get("type", "single") != "single" for q in qs):
+        raise FormError("InvalidQuizQuestions", 400)
     if value["quizMoment"] != "disabled" and not qs:
         raise FormError("QuizQuestionsRequired", 400)
     if value["quizMoment"] == "after_game" and meta["gameType"] in ("INFOCARDS", "IMPOSTOR"):
         raise FormError("QuizMomentUnavailable", 400)
     try:
+        if body["participantFields"] is None:
+            raise ValueError("participantFields must be an object.")
         fields = normalize_participant_fields(meta["gameType"], body["participantFields"], strict=True)
+        from stand_common import kivly_registration
+        resolved = kivly_registration.apply_account_settings(dynamo, meta)
+        validate_participant_phone_requirement(resolved, fields)
     except ValueError as exc:
         raise FormError(str(exc), 400) from None
     fields["email"] = {"required": True}
-    from stand_common import kivly_registration
-    resolved = kivly_registration.apply_account_settings(dynamo, meta)
-    if kivly_registration.game_settings(resolved)["enabled"] and not fields["phone"].get("enabled", fields["phone"]["required"]):
-        raise FormError("KivlyPhoneRequired", 400)
     previous_moment = moment(meta)
     next_moment = value["quizMoment"]
     questions_changed = qs != questions(meta)
@@ -217,7 +250,7 @@ def save(dynamo, meta, body):
         raise FormError("QuizLocked")
     names = {"#form": "formConfig"}
     values = {":form": value, ":fields": fields, ":order": [q["id"] for q in qs],
-              ":questions": {q["id"]: {"text": q["text"], "options": q["options"]} for q in qs},
+              ":questions": {q["id"]: {key: value for key, value in q.items() if key != "id"} for q in qs},
               ":owner": meta["ownerUserId"], ":active": True, ":revision": str(uuid.uuid4()), ":now": _iso_now()}
     condition = ("ownerUserId = :owner AND (attribute_not_exists(isActive) OR isActive = :active)"
                  " AND attribute_not_exists(archivedAt) AND attribute_not_exists(deletedAt)"
@@ -268,8 +301,20 @@ def submit(dynamo, meta, player, answers, expected_revision):
     if moment(meta) == "after_game" and not finished(meta, player):
         raise FormError("GameNotFinished")
     qs = questions(meta)
+    def valid_answer(q, answer):
+        kind = q.get("type", "single")
+        options = [o["payload"] for o in q["options"]]
+        if kind == "single":
+            return isinstance(answer, str) and answer in options
+        if kind == "multiple":
+            return (isinstance(answer, list) and bool(answer)
+                    and all(isinstance(item, str) and item in options for item in answer)
+                    and len(set(answer)) == len(answer))
+        if kind == "rating":
+            return type(answer) is int and q["min"] <= answer <= q["max"]
+        return False
     if (not isinstance(answers, dict) or set(answers) != {q["id"] for q in qs} or not qs
-            or any(answers[q["id"]] not in [o["payload"] for o in q["options"]] for q in qs)):
+            or any(not valid_answer(q, answers[q["id"]]) for q in qs)):
         raise FormError("InvalidQuizAnswers", 400)
     previous = get_game_type_blob(player, meta["gameType"])
     if completed(meta, player):

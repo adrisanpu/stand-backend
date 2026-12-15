@@ -6,6 +6,7 @@ import uuid
 
 
 GRACE_SECONDS = 120
+BASKET_ATTEMPT_EXPIRY_SECONDS = 152
 MAX_TIMESTAMP = 253402300799  # UTC, end of year 9999
 
 
@@ -23,10 +24,11 @@ def finish_deadline(meta):
     if "stackFinishDeadline" in meta:
         return int(meta["stackFinishDeadline"])
     deadline = scheduled_at(meta)
-    return deadline + GRACE_SECONDS if deadline is not None else None
+    grace = BASKET_ATTEMPT_EXPIRY_SECONDS if (meta.get("gameType") or "").upper() == "BASKET" else GRACE_SECONDS
+    return deadline + grace if deadline is not None else None
 
 
-def configure(previous, duration):
+def configure(previous, duration, *, game_type="STACK"):
     if duration is None:
         return None
     if not isinstance(duration, dict) or set(duration) != {"hours", "minutes"}:
@@ -36,7 +38,8 @@ def configure(previous, duration):
             or hours < 0 or not 0 <= minutes < 60 or not (hours or minutes)):
         raise ValueError("InvalidStackAutoClose")
     closes_at = math.ceil(time.time()) + hours * 3600 + minutes * 60
-    if closes_at + GRACE_SECONDS > MAX_TIMESTAMP:
+    grace = BASKET_ATTEMPT_EXPIRY_SECONDS if (game_type or "").upper() == "BASKET" else GRACE_SECONDS
+    if closes_at + grace > MAX_TIMESTAMP:
         raise ValueError("InvalidStackAutoClose")
     if previous and previous["hours"] == hours and previous["minutes"] == minutes:
         return previous
