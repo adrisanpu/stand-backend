@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 import boto3
 from stand_common import empareja2_contributions
-from stand_common import kivly_settings, stack_prize_api, stack_prizes, kivly_registration_api
+from stand_common import kivly_settings, stack_prize_api, stack_prizes, kivly_registration_api, instagram
 from stand_common import game_lifecycle, game_deletion, reward_conditions
 from stand_common import shared_prizes, prize_inventory
 from stand_common import client_index, clients_api
@@ -2316,6 +2316,12 @@ def lambda_handler(event, context):
             )
         if path.endswith("/v1/kivly"):
             return kivly_settings.handle_account(event, method, dynamodb)
+        if path.endswith("/v1/instagram") or path.endswith("/v1/instagram/connect"):
+            return instagram.handle_account(event, method, dynamodb)
+        if path.endswith("/v1/game/instagram/analytics"):
+            if method != "GET":
+                return _resp(405, {"error": f"Method {method} not allowed"})
+            return instagram.handle_game_analytics(event, dynamodb)
         if path.endswith("/v1/game/kivly/rewards"):
             return kivly_settings.handle_game(event, method, dynamodb, games_table, catalog=True)
         if path.endswith("/v1/game/kivly"):

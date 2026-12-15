@@ -178,6 +178,11 @@ def handle(event, method, dynamo, raffles_enabled, read_image):
         active_condition = "isActive = :active" if "isActive" in meta else "attribute_not_exists(isActive)"
         values = {":program": program, ":stock": stock, **({":active": True} if "isActive" in meta else {})}
         expression = ", stackPrizeProgram = :program, stackPrizeStock = :stock"
+        if any(rule.get("requireInstagramFollow") is True for rule in program["rules"]):
+            from stand_common import instagram
+            ig_activation = instagram.prepare_event_activation(dynamo, meta)
+            expression += ", instagram = :instagram"
+            values[":instagram"] = ig_activation
         work = []
         if schedule != previous_schedule:
             if previous_schedule:
@@ -203,6 +208,11 @@ def handle(event, method, dynamo, raffles_enabled, read_image):
         return _resp(status, payload)
     except ValueError:
         return _resp(400, {"ok": False, "error": "InvalidStackPrizeImage"})
+    except Exception as exc:
+        from stand_common import instagram
+        if isinstance(exc, instagram.InstagramError):
+            return _resp(exc.status, {"ok": False, "error": exc.code})
+        raise
 
 
 def response(dynamo, meta):

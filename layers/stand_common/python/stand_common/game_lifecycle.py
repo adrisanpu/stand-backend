@@ -202,6 +202,8 @@ def finish(dynamo, row):
         meta, set_expr, set_values,
         extra=" AND closeCycle = :cycle AND lifecycleState = :closing",
     )])
+    from stand_common import instagram
+    instagram.capture_close_followers(dynamo, meta)
     complete(dynamo, row)
 
 

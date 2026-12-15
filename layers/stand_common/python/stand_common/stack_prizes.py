@@ -333,7 +333,9 @@ def validate_program(raw, meta, conn, rewards, raffles_enabled, shared_catalog=N
                 or not ID.fullmatch(rule["id"]) or rule["id"] in rule_ids
                 or not isinstance(rule.get("condition"), str) or rule["condition"] not in allowed_conditions
                 or set(rule) - {"id", "condition", "topX", "groups", "scoreOperator",
-                                "scoreValue", "scoreMaxValue"}):
+                                "scoreValue", "scoreMaxValue", "requireInstagramFollow"}):
+            raise PrizeError("InvalidStackPrizeRule", 400)
+        if "requireInstagramFollow" in rule and type(rule["requireInstagramFollow"]) is not bool:
             raise PrizeError("InvalidStackPrizeRule", 400)
         rule_ids.add(rule["id"])
         groups = rule.get("groups")
@@ -351,6 +353,8 @@ def validate_program(raw, meta, conn, rewards, raffles_enabled, shared_catalog=N
                     or len({a["prizeId"] for a in allocations}) != len(allocations)):
                 raise PrizeError("InvalidStackRulePrizes", 400)
         value = {"id": rule["id"], "condition": rule["condition"], "groups": groups}
+        if rule.get("requireInstagramFollow") is True:
+            value["requireInstagramFollow"] = True
         if rule["condition"].startswith("top_"):
             top = rule.get("topX")
             if type(top) is not int or not 1 <= top <= 100:
@@ -447,6 +451,7 @@ def promotional_rules(meta):
                 **({"topX": rule["topX"]} if "topX" in rule else {}),
                 **({key: rule[key] for key in ("scoreOperator", "scoreValue", "scoreMaxValue")
                     if key in rule}),
+                **({"requireInstagramFollow": True} if rule.get("requireInstagramFollow") is True else {}),
                 "names": [p["name"] for p in configured],
                 "prizes": [{"id": p["id"], "name": p["name"], "imageUrl": image_url(p, meta)}
                            for p in configured],
@@ -644,6 +649,21 @@ def allocate_rule(dynamo, meta, player, program, rule, job_id, rank=None, existi
         raise PrizeError("GameNotFound", 404)
     if any(current_meta.get(key) for key in ("archivedAt", "deletionStartedAt", "deletedAt")):
         return
+    if rule.get("requireInstagramFollow") is True:
+        from stand_common import instagram
+        # Raises InstagramTransientError on retryable Meta failures so caller defers without
+        # falsely treating the participant as eligible or ineligible.
+        follow_check = instagram.verify_player_follow(dynamo, current_meta, player, force_live=True)
+        if not follow_check.get("eligible"):
+            ledger = {
+                "gameId": meta["gameId"], "id": key["id"], "kind": "allocation",
+                "playerId": int(player["playerId"]), "ruleId": rule["id"],
+                "requested": [], "awarded": [], "state": "not_eligible",
+                "ineligibleReason": f"instagram_{follow_check.get('status') or 'not_following'}",
+                "createdAt": _iso_now(),
+            }
+            transact(dynamo, [game_update(current_meta, ""), put(ledger)])
+            return
     existing_records = records(dynamo, meta["gameId"])
     stock = current_meta.get("stackPrizeStock") or initial_stock(program, existing_records)
     local_stock = stock
@@ -888,6 +908,8 @@ def close(dynamo, meta, excluded, *, expire_pending=False):
     transact(dynamo, [game_update(meta, ", stackPrizeState = :closed, stackClosedAt = :now, isActive = :inactive",
                                   {":closed": "closed", ":now": _iso_now(), ":inactive": False, ":closing": "closing"},
                                   extra=" AND stackPrizeState = :closing")])
+    from stand_common import instagram
+    instagram.capture_close_followers(dynamo, meta)
 
 
 def delivery_channel(player):

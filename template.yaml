@@ -53,6 +53,22 @@ Parameters:
       - parameter
     Description: Credential store used for new Kivly connections
 
+  MetaCredentialsStore:
+    Type: String
+    Default: secretsmanager
+    AllowedValues:
+      - secretsmanager
+      - parameter
+    Description: Credential store used for Meta Unified Login app credentials
+
+  InstagramCredentialsStore:
+    Type: String
+    Default: secretsmanager
+    AllowedValues:
+      - secretsmanager
+      - parameter
+    Description: Credential store used for connected Instagram account tokens
+
   KivlyExternalWritesEnabled:
     Type: String
     Default: "true"
@@ -105,6 +121,11 @@ Globals:
         STRIPE_PARAMETER_NAME: !Sub "/stand/${Environment}/stripe"
         STRIPE_CREDENTIALS_STORE: !Ref StripeCredentialsStore
         KIVLY_CREDENTIALS_STORE: !Ref KivlyCredentialsStore
+        META_SECRET_NAME: !Sub "stand/${Environment}/meta"
+        META_PARAMETER_NAME: !Sub "/stand/${Environment}/meta"
+        META_CREDENTIALS_STORE: !Ref MetaCredentialsStore
+        INSTAGRAM_CREDENTIALS_STORE: !Ref InstagramCredentialsStore
+        EMAIL_VERIFICATION_TABLE: !Ref StandEmailVerificationTable
         PLAYER_TOKEN_SECRET: !Ref PlayerTokenSecret
         STACK_PRIZES_TABLE: !Ref StandStackPrizesTable
         PRIZE_INVENTORY_TABLE: !Ref StandPrizeInventoryTable
@@ -282,12 +303,17 @@ Resources:
                 - !GetAtt StandProdGameplayerTable.Arn
                 - !GetAtt StandKivlyRegistrationTable.Arn
                 - !GetAtt StandPrizeInventoryTable.Arn
+                - !GetAtt StandEmailVerificationTable.Arn
             - Effect: Allow
               Action: secretsmanager:GetSecretValue
-              Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:stand/${Environment}/kivly/*"
+              Resource:
+                - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:stand/${Environment}/kivly/*"
+                - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:stand/${Environment}/instagram/*"
             - Effect: Allow
               Action: ssm:GetParameter
-              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/stand/${Environment}/kivly/*"
+              Resource:
+                - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/stand/${Environment}/kivly/*"
+                - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/stand/${Environment}/instagram/*"
             - Effect: Allow
               Action: ses:SendRawEmail
               Resource: !Sub "arn:${AWS::Partition}:ses:us-east-1:${AWS::AccountId}:identity/${EmailIdentityName}"
@@ -366,6 +392,28 @@ Resources:
                   - ssm:PutParameter
                   - ssm:DeleteParameter
                 Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/stand/${Environment}/kivly/*"
+        - PolicyName: InstagramOwnerCredentials
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:stand/${Environment}/meta*"
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/stand/${Environment}/meta"
+              - Effect: Allow
+                Action:
+                  - secretsmanager:CreateSecret
+                  - secretsmanager:DeleteSecret
+                  - secretsmanager:GetSecretValue
+                Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:stand/${Environment}/instagram/*"
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:PutParameter
+                  - ssm:DeleteParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/stand/${Environment}/instagram/*"
         - PolicyName: Empareja2ContributionImages
           PolicyDocument:
             Version: "2012-10-17"
@@ -552,6 +600,16 @@ Resources:
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
                 Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:stand/${Environment}/wallet-*"
+        - PolicyName: InstagramFollowChecks
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:stand/${Environment}/instagram/*"
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/stand/${Environment}/instagram/*"
 
   StandAssignRole:
     Type: AWS::IAM::Role
@@ -827,6 +885,12 @@ Resources:
     Type: AWS::S3::Bucket
     Properties:
       BucketName: !Sub "stand-${Environment}-empareja2-characters-${AWS::AccountId}"
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ["*"]
+            AllowedMethods: [GET, HEAD]
+            AllowedOrigins: ["*"]
+            MaxAge: 3600
 
   InfocardsUploadsBucket:
     Type: AWS::S3::Bucket
@@ -938,6 +1002,52 @@ Resources:
           Properties:
             ApiId: !Ref WebhooksApi
             Path: /webhook/stripe
+            Method: POST
+
+  StandProdWebhookFnInstagram:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "stand-${Environment}-webhook-fn-instagram"
+      Description: Handles Meta Instagram webhook verification and signed referral/messaging notifications.
+      CodeUri: src/stand_prod_webhook_fn_instagram/
+      Handler: lambda_function.lambda_handler
+      Layers:
+        - !Ref StandCommonLayer
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref StandProdGameTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref StandProdUserTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref StandEmailVerificationTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt StandProdGameplayerTable.Arn
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource:
+                - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:stand/${Environment}/meta*"
+                - !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:stand/${Environment}/instagram/*"
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource:
+                - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/stand/${Environment}/meta"
+                - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/stand/${Environment}/instagram/*"
+      Events:
+        InstagramGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WebhooksApi
+            Path: /webhook/instagram
+            Method: GET
+        InstagramPost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WebhooksApi
+            Path: /webhook/instagram
             Method: POST
 
 # =========================
@@ -1085,6 +1195,36 @@ Resources:
             ApiId: !Ref GameApi
             Path: /v1/kivly
             Method: DELETE
+        InstagramAccountGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GameApi
+            Path: /v1/instagram
+            Method: GET
+        InstagramAccountConnectPost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GameApi
+            Path: /v1/instagram/connect
+            Method: POST
+        InstagramAccountPut:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GameApi
+            Path: /v1/instagram
+            Method: PUT
+        InstagramAccountDelete:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GameApi
+            Path: /v1/instagram
+            Method: DELETE
+        GameInstagramAnalyticsGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GameApi
+            Path: /v1/game/instagram/analytics
+            Method: GET
         GameKivlyGet:
           Type: HttpApi
           Properties:
@@ -1263,6 +1403,14 @@ Resources:
             Method: GET
             Auth:
               Authorizer: NONE
+        PublicEmpareja2CatalogGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GameApi
+            Path: /v1/public/empareja2/catalog
+            Method: GET
+            Auth:
+              Authorizer: NONE
         PublicEmailRequestPost:
           Type: HttpApi
           Properties:
@@ -1356,6 +1504,22 @@ Resources:
           Properties:
             ApiId: !Ref GameApi
             Path: /v1/public/kivly/reward
+            Method: POST
+            Auth:
+              Authorizer: NONE
+        PublicInstagramLinkPost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GameApi
+            Path: /v1/public/instagram/link
+            Method: POST
+            Auth:
+              Authorizer: NONE
+        PublicInstagramCheckPost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GameApi
+            Path: /v1/public/instagram/check
             Method: POST
             Auth:
               Authorizer: NONE

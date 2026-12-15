@@ -286,6 +286,8 @@ def grant(row):
     meta["gameType"] = game_type
     if "prizeNotification" in game:
         meta["prizeNotification"] = game["prizeNotification"]
+    if "instagram" in game:
+        meta["instagram"] = game["instagram"]
     program = prizes.upgrade_program(row["program"])
     if game_type == "BASKET":
         prizes._validate_basket_program(program)
@@ -293,6 +295,8 @@ def grant(row):
     if row.get("closure"):
         conditions = {"top_final", "top_finish"}
     existing_records = prizes.records(dynamo, row["gameId"])
+    from stand_common import instagram
+    deferred_winners = []
     for winner in row["winners"][:5]:
         player = dynamo.Table(os.environ["GAMEPLAYER_TABLE"]).get_item(
             Key={"gameId": row["gameId"], "playerId": winner["playerId"]}, ConsistentRead=True,
@@ -311,20 +315,38 @@ def grant(row):
         if (row.get("closure") and game_type != "BASKET"
                 and "prizeProgram" not in attempt):
             player_conditions = conditions | {"completed", "score"}
+        winner_deferred = False
         for rule in program["rules"]:
             if rule["condition"] in player_conditions and not (
                 rule["condition"].startswith("top_")
                 and (winner.get("rank") is None or winner["rank"] > rule["topX"])
             ) and (rule["condition"] != "score" or prizes.score_matches(rule, winner.get("score"))):
-                prizes.allocate_rule(
-                    dynamo, meta, player, program, rule, row["id"], winner.get("rank"), existing_records,
-                    score=winner.get("score"),
-                )
-    if len(row["winners"]) > 5:
+                try:
+                    prizes.allocate_rule(
+                        dynamo, meta, player, program, rule, row["id"], winner.get("rank"), existing_records,
+                        score=winner.get("score"),
+                    )
+                except instagram.InstagramTransientError as exc:
+                    # Keep the grant job pending only for affected winner/rules; non-IG rules still allocate.
+                    winner_deferred = True
+                    log("stack_prize_instagram_check_deferred", {
+                        "gameId": row["gameId"], "playerId": winner["playerId"],
+                        "ruleId": rule["id"], "code": exc.code,
+                    })
+        if winner_deferred:
+            deferred_winners.append(winner)
+    remaining = deferred_winners + row["winners"][5:]
+    if remaining:
+        attempts = int(row.get("instagramRetryAttempts", 0)) + (1 if deferred_winners else 0)
+        backoff = min(300, 60 * attempts) if deferred_winners else 0
         prizes.table(dynamo).update_item(
             Key={"gameId": row["gameId"], "id": row["id"]},
-            UpdateExpression="SET winners = :remaining, dueAt = :now",
-            ExpressionAttributeValues={":remaining": row["winners"][5:], ":now": 0},
+            UpdateExpression="SET winners = :remaining, dueAt = :due, instagramRetryAttempts = :attempts",
+            ExpressionAttributeValues={
+                ":remaining": remaining,
+                ":due": (int(time.time()) + backoff) if deferred_winners else 0,
+                ":attempts": attempts,
+            },
         )
         return
     prizes.table(dynamo).update_item(

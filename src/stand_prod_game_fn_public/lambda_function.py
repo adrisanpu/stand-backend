@@ -52,10 +52,14 @@ from stand_common.ruleta_gameplay import (
     spin as ruleta_spin,
 )
 from stand_common import kivly_registration, kivly_rewards, stack_auto_close, stack_prizes, wallet_passes
-from stand_common import client_index, game_forms, game_lifecycle, mobile_gameplay
+from stand_common import client_index, empareja2_catalog, game_forms, game_lifecycle, mobile_gameplay
 
 GAMES_TABLE = os.environ.get("GAMES_TABLE", "stand-prod-game-table")
 GAMEPLAYER_TABLE = os.environ.get("GAMEPLAYER_TABLE", "stand-prod-gameplayer-table")
+CATALOG_TABLE = os.environ.get("CATALOG_TABLE", "stand-prod-catalog-table")
+EMPAREJA2_CATALOG_ID = os.environ.get("EMPAREJA2_CATALOG_ID", "EMPAREJA2#CHARACTERS#v1")
+EMPAREJA2_PUBLIC_CATALOG_MAX_LIMIT = 12
+EMPAREJA2_PUBLIC_CATALOG_DEFAULT_LIMIT = 6
 ASSIGN_LAMBDA = os.environ.get("ASSIGN_LAMBDA", "")
 VALIDATE_LAMBDA = os.environ.get("VALIDATE_LAMBDA", "")
 SCORE_LAMBDA = os.environ.get("SCORE_LAMBDA", "")
@@ -71,6 +75,7 @@ dynamo_r = boto3.resource("dynamodb")
 lambda_client = boto3.client("lambda")
 games_table = dynamo_r.Table(GAMES_TABLE)
 gp_table = dynamo_r.Table(GAMEPLAYER_TABLE)
+catalog_table = dynamo_r.Table(CATALOG_TABLE)
 
 
 def _get_path(event):
@@ -318,6 +323,10 @@ def _handle_get_game(event):
             closes_at = stack_auto_close.scheduled_at(item)
             if closes_at is not None:
                 payload["stackAutoCloseAt"] = closes_at
+            from stand_common import instagram
+            ig_promo = instagram.public_game_instagram(item)
+            if ig_promo:
+                payload["instagram"] = ig_promo
         reward = item.get("kivlyReward")
         if reward and item.get("ownerUserId"):
             reward = kivly_rewards.configured_reward(
@@ -689,6 +698,119 @@ def _handle_validate(event):
     if result.get("valid"):
         _append_recent_pair(game_id, result.get("players") or [], _iso_now())
     return _resp(200, _json_sanitize(result))
+
+
+def _empareja2_catalog_items():
+    items = []
+    kwargs = {
+        "KeyConditionExpression": Key("catalogId").eq(EMPAREJA2_CATALOG_ID),
+        "ProjectionExpression": "pairId, pairGroupId, pairNumericId, characterId, characterName, imageKey",
+        "ConsistentRead": True,
+    }
+    while True:
+        resp = catalog_table.query(**kwargs)
+        items.extend(resp.get("Items") or [])
+        lek = resp.get("LastEvaluatedKey")
+        if not lek:
+            break
+        kwargs["ExclusiveStartKey"] = lek
+    return items
+
+
+def _parse_bounded_int_param(raw, default: int, minimum: int, maximum: int | None = None) -> int | None:
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if value < minimum:
+        return None
+    if maximum is not None and value > maximum:
+        return maximum
+    return value
+
+
+def _handle_public_empareja2_catalog(event):
+    params = event.get("queryStringParameters") or {}
+    game_id = (params.get("gameId") or "").strip()
+    if not game_id or not is_valid_join_code(game_id):
+        return _resp(400, {"ok": False, "error": "InvalidGameId"})
+
+    offset = _parse_bounded_int_param(params.get("offset"), 0, 0)
+    limit = _parse_bounded_int_param(
+        params.get("limit"),
+        EMPAREJA2_PUBLIC_CATALOG_DEFAULT_LIMIT,
+        1,
+        EMPAREJA2_PUBLIC_CATALOG_MAX_LIMIT,
+    )
+    if offset is None or limit is None:
+        return _resp(400, {"ok": False, "error": "InvalidPagination"})
+
+    item = _get_game(game_id)
+    if not item:
+        return _resp(404, {"ok": False, "error": "GameNotFound"})
+    if not item.get("isActive", True) and not item.get("lifecycleState"):
+        return _resp(403, {"ok": False, "error": "GameInactive"})
+    if (item.get("gameType") or "").upper() != "EMPAREJA2":
+        return _resp(400, {"ok": False, "error": "InvalidGameType"})
+
+    grouped = [
+        items
+        for _group, items in empareja2_catalog.group_items(_empareja2_catalog_items())
+        if len(items) >= 2
+    ]
+
+    empareja2_blob = (item.get("type") or {}).get("EMPAREJA2") or {}
+    num_pairs = empareja2_blob.get("numPairs")
+    if (
+        num_pairs is not None
+        and not isinstance(num_pairs, bool)
+        and isinstance(num_pairs, (int, Decimal))
+        and (not isinstance(num_pairs, Decimal) or num_pairs.is_finite())
+        and num_pairs >= 1
+        and num_pairs == int(num_pairs)
+    ):
+        grouped = grouped[:min(int(num_pairs), len(grouped))]
+
+    total = len(grouped)
+    window = grouped[offset:offset + limit]
+    bucket = os.environ.get("CHAR_BUCKET", "")
+    ttl = max(60, min(900, int(os.environ.get("CHAR_URL_TTL", "120"))))
+    s3 = boto3.client("s3") if bucket else None
+
+    pairs = []
+    for pair_items in window:
+        ordered = sorted(
+            pair_items,
+            key=lambda entry: (empareja2_catalog.character_id(entry) or 0, str(entry.get("characterName") or "")),
+        )[:2]
+        characters = []
+        for entry in ordered:
+            name = (entry.get("characterName") or "").strip() or "Personaje"
+            key = entry.get("imageKey") or f"{name}.png"
+            image_url = None
+            if s3 and bucket:
+                try:
+                    image_url = s3.generate_presigned_url(
+                        "get_object",
+                        Params={"Bucket": bucket, "Key": key},
+                        ExpiresIn=ttl,
+                    )
+                except (ClientError, BotoCoreError, ValueError) as exc:
+                    log("public_catalog_image_url_error", {"error": str(exc)})
+            characters.append({"name": name, "imageUrl": image_url})
+        pairs.append({"characters": characters})
+
+    return _resp(200, {
+        "ok": True,
+        "pairs": pairs,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "hasMore": offset + len(pairs) < total,
+        "expiresIn": ttl,
+    })
 
 
 def _empareja2_assignment_from_player(player: dict) -> dict | None:
@@ -1347,6 +1469,10 @@ def _player_response(meta: dict, player: dict, game_id: str, player_id: int, tok
         )
         if meta.get("lifecycleState") or "prizeProgram" in get_game_type_blob(player, game_type).get("attempt", {}):
             payload["prizes"] = []
+        from stand_common import instagram
+        ig_state = instagram.public_player_instagram(meta, player)
+        if ig_state:
+            payload["instagram"] = ig_state
     elif (meta.get("lifecycleState") or prize_inventory.enabled()
           or (game_type in mobile_gameplay.TYPES and meta.get("prizeCatalog"))
           or (game_type == "RULETA" and _has_ruleta_panel_prizes(meta))):
@@ -1746,6 +1872,55 @@ def _handle_redeem(event):
     }))
 
 
+def _handle_instagram_link(event):
+    body = _read_json_body(event)
+    if not isinstance(body, dict):
+        return _resp(400, {"ok": False, "error": "InvalidJson"})
+    token = (body.get("playerToken") or "").strip() if isinstance(body.get("playerToken"), str) else ""
+    game_id = (body.get("gameId") or "").strip() if isinstance(body.get("gameId"), str) else ""
+    claims = verify_player_token(token, PLAYER_TOKEN_SECRET)
+    if not claims:
+        return _resp(403, {"ok": False, "error": "InvalidPlayerToken"})
+    if game_id and claims.get("gameId") != game_id:
+        return _resp(403, {"ok": False, "error": "TokenGameMismatch"})
+    meta = _get_game(claims["gameId"])
+    player = _get_player(claims["gameId"], claims["playerId"])
+    if not meta:
+        return _resp(404, {"ok": False, "error": "GameNotFound"})
+    if not player:
+        return _resp(404, {"ok": False, "error": "PlayerNotFound"})
+    from stand_common import instagram
+    return _resp(200, _json_sanitize(instagram.create_participant_link(dynamo_r, meta, player)))
+
+
+def _handle_instagram_check(event):
+    body = _read_json_body(event)
+    if not isinstance(body, dict):
+        return _resp(400, {"ok": False, "error": "InvalidJson"})
+    token = (body.get("playerToken") or "").strip() if isinstance(body.get("playerToken"), str) else ""
+    game_id = (body.get("gameId") or "").strip() if isinstance(body.get("gameId"), str) else ""
+    claims = verify_player_token(token, PLAYER_TOKEN_SECRET)
+    if not claims:
+        return _resp(403, {"ok": False, "error": "InvalidPlayerToken"})
+    if game_id and claims.get("gameId") != game_id:
+        return _resp(403, {"ok": False, "error": "TokenGameMismatch"})
+    meta = _get_game(claims["gameId"])
+    player = _get_player(claims["gameId"], claims["playerId"])
+    if not meta:
+        return _resp(404, {"ok": False, "error": "GameNotFound"})
+    if not player:
+        return _resp(404, {"ok": False, "error": "PlayerNotFound"})
+    from stand_common import instagram
+    if not instagram.public_game_instagram(meta):
+        return _resp(400, {"ok": False, "error": "InstagramNotEnabledForGame"})
+    instagram.verify_player_follow(dynamo_r, meta, player, force_live=False)
+    refreshed = _get_player(claims["gameId"], claims["playerId"]) or player
+    return _resp(200, _json_sanitize({
+        "ok": True,
+        "instagram": instagram.public_player_instagram(meta, refreshed),
+    }))
+
+
 def lambda_handler(event, context):
     try:
         method = _get_http_method(event)
@@ -1755,6 +1930,8 @@ def lambda_handler(event, context):
         path = _get_path(event)
         if path.endswith("/game") and method == "GET":
             return _handle_get_game(event)
+        if path.endswith("/empareja2/catalog") and method == "GET":
+            return _handle_public_empareja2_catalog(event)
         if path.endswith("/join") and method == "POST":
             return _handle_join(event)
         if path.endswith("/email/request") and method == "POST":
@@ -1777,6 +1954,10 @@ def lambda_handler(event, context):
             return _handle_ruleta_spin(event)
         if path.endswith("/kivly/reward") and method == "POST":
             return _handle_kivly_reward(event)
+        if path.endswith("/instagram/link") and method == "POST":
+            return _handle_instagram_link(event)
+        if path.endswith("/instagram/check") and method == "POST":
+            return _handle_instagram_check(event)
 
         return _resp(404, {"ok": False, "error": "NotFound"})
     except game_forms.FormError as exc:
@@ -1787,5 +1968,8 @@ def lambda_handler(event, context):
         status, payload = kivly_registration.error_response(exc)
         return _resp(status, payload)
     except Exception as e:
+        from stand_common import instagram
+        if isinstance(e, instagram.InstagramError):
+            return _resp(e.status, {"ok": False, "error": e.code})
         log("public_internal_error", {"errorType": type(e).__name__})
         return _resp(500, {"ok": False, "error": "InternalError"})

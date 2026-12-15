@@ -282,6 +282,19 @@ def lambda_handler(event, context):
                     and not game_forms.pending(game, p, "raffle")
                     and get_game_type_blob(p, "STACK").get("attempt", {}).get("status") != "excluded" and (
                         not only_validated or get_game_type_blob(p, "STACK").get("attempt", {}).get("status") == "finished")]
+            program_rules = (game.get("stackPrizeProgram") or {}).get("rules") or []
+            raffle_rules = [r for r in program_rules if isinstance(r, dict) and r.get("condition") == "raffle"]
+            if raffle_rules and all(r.get("requireInstagramFollow") is True for r in raffle_rules):
+                from stand_common import instagram
+                verified_pool = []
+                try:
+                    for candidate in pool:
+                        check = instagram.verify_player_follow(dynamo_r, game, candidate, force_live=True)
+                        if check.get("eligible"):
+                            verified_pool.append(candidate)
+                except instagram.InstagramTransientError:
+                    return _resp(503, {"ok": False, "error": "InstagramVerificationUnavailable"})
+                pool = verified_pool
             selected = random.sample(pool, min(len(pool), n_winners))
             winners = [{"playerId": int(p["playerId"]), "username": _player_display_name(p, p["playerId"]),
                         "wonAt": _iso_now()} for p in selected]
