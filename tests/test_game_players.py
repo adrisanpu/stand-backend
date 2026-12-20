@@ -8,10 +8,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from operator_api import resources, roster
+from stand_common import event_runtime
+
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT / "layers" / "stand_common" / "python"))
-sys.path.insert(0, str(ROOT / "src" / "stand_prod_game_fn_assign"))
-from tests.email_fake import FakeDynamoError
+from tests.email_fake import FakeDynamo, FakeDynamoError
 
 
 def load(name, path):
@@ -22,9 +24,7 @@ def load(name, path):
 
 
 with patch("boto3.resource"), patch("boto3.client"):
-    game = load("game_players_lambda", ROOT / "src" / "stand_prod_game_fn_game" / "lambda_function.py")
-    assign = load("game_players_assign_lambda", ROOT / "src" / "stand_prod_game_fn_assign" / "lambda_function.py")
-game.ClientError = FakeDynamoError
+    game = load("game_players_lambda", ROOT / "src" / "operator_api" / "lambda_function.py")
 
 
 def event(method, path, body=None, query=None, owner="owner"):
@@ -43,6 +43,15 @@ def response_body(response):
     return json.loads(response["body"])
 
 
+def test_stage_prefixed_roster_route_does_not_fall_through_to_game_list():
+    request = event("GET", "/prod/v2/events/ABC123/participants/")
+    with patch.object(resources, "games_table") as table:
+        table.get_item.return_value = {}
+        response = game.lambda_handler(request, None)
+    assert response["statusCode"] == 404
+    assert response_body(response)["error"] == "GameNotFound"
+
+
 def test_get_players_returns_minimal_identity_fields_and_all_pages():
     game_table = MagicMock()
     game_table.get_item.return_value = {"Item": {"gameId": "ABC123", "ownerUserId": "owner"}}
@@ -55,19 +64,19 @@ def test_get_players_returns_minimal_identity_fields_and_all_pages():
         {"Items": [{"playerId": 2, "instagramUsername": "@luis", "phone": "123"}]},
     ]
 
-    with patch.object(game, "games_table", game_table), patch.object(game, "gp_table", player_table):
+    with patch.object(resources, "games_table", game_table), patch.object(resources, "gp_table", player_table):
         result = game.lambda_handler(
-            event("GET", "/v1/game/players", query={"gameId": "ABC123"}), None
+            event("GET", "/v2/events/ABC123/participants", query={"gameId": "ABC123"}), None
         )
 
-    assert result["statusCode"] == 200
-    assert response_body(result) == {
-        "ok": True,
-        "players": [
-            {"playerId": 1, "username": "Ana"},
-            {"playerId": 2, "username": "@luis"},
-        ],
-    }
+        assert result["statusCode"] == 200
+        first = response_body(result)
+        assert first["items"] == [{"playerId": 1, "username": "Ana"}]
+        assert first["nextCursor"] and player_table.query.call_count == 1
+        second = game.lambda_handler(event("GET", "/v2/events/ABC123/participants",
+                                           query={"cursor": first["nextCursor"]}), None)
+        assert response_body(second) == {"ok": True, "items": [{"playerId": 2, "username": "@luis"}],
+                                         "nextCursor": None}
     assert "ProjectionExpression" in player_table.query.call_args_list[0].kwargs
 
 
@@ -83,9 +92,9 @@ def test_get_players_requires_an_existing_owned_game(owner, game_item, expected_
     game_table.get_item.return_value = {"Item": game_item}
     player_table = MagicMock()
 
-    with patch.object(game, "games_table", game_table), patch.object(game, "gp_table", player_table):
+    with patch.object(resources, "games_table", game_table), patch.object(resources, "gp_table", player_table):
         result = game.lambda_handler(
-            event("GET", "/v1/game/players", query={"gameId": "ABC123"}, owner=owner), None
+            event("GET", "/v2/events/ABC123/participants", query={"gameId": "ABC123"}, owner=owner), None
         )
 
     assert result["statusCode"] == expected_status
@@ -96,41 +105,47 @@ def test_delete_player_transaction_removes_raffle_result_and_updates_counts():
     game_item = {
         "gameId": "ABC123",
         "ownerUserId": "owner",
-        "playersCount": 2,
-        "validatedCount": 1,
         "raffleWinners": [{"playerId": 7, "username": "Ana"}, {"playerId": 8, "username": "Luis"}],
     }
     game_table = MagicMock()
     game_table.get_item.return_value = {"Item": game_item}
     player_table = MagicMock()
     player_table.get_item.return_value = {
-        "Item": {"gameId": "ABC123", "playerId": 7, "validated": True, "type": {"T1MER": {"score": 5}}},
+        "Item": {"gameId": "ABC123", "playerId": 7, "validated": True, "validationCode": 1234,
+                 "type": {"T1MER": {"score": 5}}},
     }
     transaction_client = MagicMock()
     dynamodb = MagicMock()
     dynamodb.meta.client = transaction_client
+    dynamodb.Table.return_value.get_item.return_value = {"Item": {"playersCount": 2, "validatedCount": 1}}
 
     with (
-        patch.object(game, "games_table", game_table),
-        patch.object(game, "gp_table", player_table),
-        patch.object(game, "dynamodb", dynamodb),
+        patch.object(resources, "games_table", game_table),
+        patch.object(resources, "gp_table", player_table),
+        patch.object(resources, "dynamodb", dynamodb),
     ):
         result = game.lambda_handler(
-            event("DELETE", "/v1/game/players", {"gameId": "ABC123", "playerId": 7}), None
+            event("DELETE", "/v2/events/ABC123/participants", {"playerId": 7}), None
         )
 
     assert result["statusCode"] == 200
     transaction_client.transact_write_items.assert_called_once()
     actions = transaction_client.transact_write_items.call_args.kwargs["TransactItems"]
     update = actions[0]["Update"]
-    assert update["ExpressionAttributeValues"][":playersCount"] == 1
-    assert update["ExpressionAttributeValues"][":validatedCount"] == 0
-    assert update["ExpressionAttributeValues"][":lastPlayerId"] == 7
+    assert "playersCount" not in update["UpdateExpression"]
+    runtime = actions[2]["Update"]
+    assert runtime["Key"] == {"gameId": "ABC123", "key": "RUNTIME"}
+    assert runtime["ExpressionAttributeValues"][":playersCount"] == 1
+    assert runtime["ExpressionAttributeValues"][":validatedCount"] == 0
+    assert "lastPlayerId" not in runtime["UpdateExpression"]
+    assert actions[3]["Delete"]["Key"] == {"gameId": "ABC123", "key": "CODE#1234"}
+    assert actions[3]["Delete"]["ExpressionAttributeValues"][":removedPlayerId"] == 7
+    assert "validated = :validated" in actions[1]["Delete"]["ConditionExpression"]
     assert update["ExpressionAttributeValues"][":winners"] == [{"playerId": 8, "username": "Luis"}]
     assert actions[1]["Delete"]["Key"] == {"gameId": "ABC123", "playerId": 7}
     wire = _sdk_transaction_payload(actions)
     assert wire[0]["Update"]["Key"] == {"gameId": {"S": "ABC123"}}
-    assert wire[0]["Update"]["ExpressionAttributeValues"][":playersCount"] == {"N": "1"}
+    assert wire[2]["Update"]["ExpressionAttributeValues"][":playersCount"] == {"N": "1"}
     assert wire[0]["Update"]["ExpressionAttributeValues"][":winners"] == {
         "L": [{"M": {"playerId": {"N": "8"}, "username": {"S": "Luis"}}}],
     }
@@ -171,7 +186,7 @@ except Captured:
 def test_delete_player_also_removes_its_verified_email_mapping():
     game_table = MagicMock()
     game_table.get_item.return_value = {
-        "Item": {"gameId": "ABC123", "ownerUserId": "owner", "playersCount": 1, "raffleWinners": []}
+        "Item": {"gameId": "ABC123", "ownerUserId": "owner", "raffleWinners": []}
     }
     player_table = MagicMock()
     player_table.get_item.return_value = {
@@ -180,19 +195,21 @@ def test_delete_player_also_removes_its_verified_email_mapping():
     identity_table = MagicMock()
     identity_table.get_item.return_value = {"Item": {"id": "identity-key", "playerId": 7}}
     dynamodb = MagicMock()
-    dynamodb.Table.return_value = identity_table
+    runtime = MagicMock()
+    runtime.get_item.return_value = {"Item": {"playersCount": 1, "validatedCount": 0}}
+    dynamodb.Table.side_effect = {"verification": identity_table, "runtime": runtime}.__getitem__
     dynamodb.meta.client = MagicMock()
 
     with (
-        patch.object(game, "games_table", game_table),
-        patch.object(game, "gp_table", player_table),
-        patch.object(game, "dynamodb", dynamodb),
-        patch.object(game, "EMAIL_VERIFICATION_TABLE", "verification"),
-        patch.object(game.client_index, "delete_actions", return_value=[]),
-        patch.object(game, "identity_id", return_value="identity-key"),
+        patch.object(resources, "games_table", game_table),
+        patch.object(resources, "gp_table", player_table),
+        patch.object(resources, "dynamodb", dynamodb),
+        patch.object(resources, "EMAIL_VERIFICATION_TABLE", "verification"),
+        patch.object(roster.client_index, "delete_actions", return_value=[]),
+        patch.object(roster, "identity_id", return_value="identity-key"),
     ):
         result = game.lambda_handler(
-            event("DELETE", "/v1/game/players", {"gameId": "ABC123", "playerId": 7}), None
+            event("DELETE", "/v2/events/ABC123/participants", {"playerId": 7}), None
         )
 
     assert result["statusCode"] == 200
@@ -208,7 +225,7 @@ def test_delete_player_also_removes_its_verified_email_mapping():
 @pytest.mark.parametrize("player_id", [None, True, 0, -1, "1.5", "01"])
 def test_delete_player_rejects_invalid_ids_without_writes(player_id):
     result = game.lambda_handler(
-        event("DELETE", "/v1/game/players", {"gameId": "ABC123", "playerId": player_id}), None
+        event("DELETE", "/v2/events/ABC123/participants", {"playerId": player_id}), None
     )
     assert result["statusCode"] == 400
 
@@ -221,12 +238,12 @@ def test_delete_player_returns_not_found_without_transaction():
     dynamodb = MagicMock()
 
     with (
-        patch.object(game, "games_table", game_table),
-        patch.object(game, "gp_table", player_table),
-        patch.object(game, "dynamodb", dynamodb),
+        patch.object(resources, "games_table", game_table),
+        patch.object(resources, "gp_table", player_table),
+        patch.object(resources, "dynamodb", dynamodb),
     ):
         result = game.lambda_handler(
-            event("DELETE", "/v1/game/players", {"gameId": "ABC123", "playerId": 7}), None
+            event("DELETE", "/v2/events/ABC123/participants", {"playerId": 7}), None
         )
 
     assert result["statusCode"] == 404
@@ -236,32 +253,60 @@ def test_delete_player_returns_not_found_without_transaction():
 def test_delete_player_returns_conflict_when_transaction_conditions_change():
     game_table = MagicMock()
     game_table.get_item.return_value = {
-        "Item": {"gameId": "ABC123", "ownerUserId": "owner", "playersCount": 1, "raffleWinners": []}
+        "Item": {"gameId": "ABC123", "ownerUserId": "owner", "raffleWinners": []}
     }
     player_table = MagicMock()
     player_table.get_item.return_value = {"Item": {"gameId": "ABC123", "playerId": 7}}
     dynamodb = MagicMock()
+    dynamodb.Table.return_value.get_item.return_value = {"Item": {"playersCount": 1, "validatedCount": 0}}
     dynamodb.meta.client.transact_write_items.side_effect = FakeDynamoError(
         "TransactionCanceledException",
         reasons=[{"Code": "ConditionalCheckFailed"}, {"Code": "None"}],
     )
 
     with (
-        patch.object(game, "games_table", game_table),
-        patch.object(game, "gp_table", player_table),
-        patch.object(game, "dynamodb", dynamodb),
+        patch.object(resources, "games_table", game_table),
+        patch.object(resources, "gp_table", player_table),
+        patch.object(resources, "dynamodb", dynamodb),
     ):
         result = game.lambda_handler(
-            event("DELETE", "/v1/game/players", {"gameId": "ABC123", "playerId": 7}), None
+            event("DELETE", "/v2/events/ABC123/participants", {"playerId": 7}), None
         )
 
     assert result["statusCode"] == 409
 
 
 def test_last_player_id_does_not_reuse_deleted_high_water_mark():
-    game_table = MagicMock()
-    game_table.get_item.return_value = {"Item": {"lastPlayerId": 11}}
-    player_table = MagicMock()
-    player_table.query.return_value = {"Items": [{"playerId": 4}]}
-    with patch.object(assign, "games_table", game_table), patch.object(assign, "gp_table", player_table):
-        assert assign._get_last_player_id("ABC123") == 11
+    runtime, = event_runtime.migration_rows(
+        {"gameId": "ABC123", "lastPlayerId": 11}, [{"gameId": "ABC123", "playerId": 4}],
+    )
+    assert runtime["lastPlayerId"] == 11
+
+
+def test_migrated_counts_and_codes_use_the_current_roster_not_stale_reservations(monkeypatch):
+    db = FakeDynamo()
+    original = {"gameId": "ABC123", "playersCount": 7, "validatedCount": 3, "lastPlayerId": 2,
+                "validationCodes": {"1111": True}, "lastValidatedAt": "then"}
+    player = {"gameId": "ABC123", "playerId": 9, "validationCode": "0042", "validated": True}
+    db.seed("players", player)
+    for row in event_runtime.migration_rows(original, iter([player, {"gameId": "ABC123", "playerId": 3}])):
+        db.seed("runtime", row)
+    assert event_runtime.counts(db, "ABC123") == {"playerCount": 2, "validatedCount": 1}
+    assert event_runtime.read(db, "ABC123")["lastPlayerId"] == 9
+    assert event_runtime.read(db, "ABC123")["lastValidatedAt"] == "then"
+    assert original["playersCount"] == 7
+    players = db.Table("players")
+    monkeypatch.setattr(players, "query", MagicMock(side_effect=AssertionError("partition query")))
+    assert event_runtime.players_by_code(db, players, "ABC123", 42) == [player]
+    assert event_runtime.players_by_code(db, players, "ABC123", 1111) == []
+    assert event_runtime.players_by_code(db, players, "DEF456", 42) == []
+    db.seed("players", {**player, "validationCode": 8888})
+    assert event_runtime.players_by_code(db, players, "ABC123", 42) == []
+
+
+def test_migration_rejects_duplicate_code_ownership():
+    with pytest.raises(ValueError, match="duplicate validation code"):
+        event_runtime.migration_rows({"gameId": "ABC123"}, [
+            {"gameId": "ABC123", "playerId": 1, "validationCode": 1000},
+            {"gameId": "ABC123", "playerId": 2, "validationCode": "1000"},
+        ])

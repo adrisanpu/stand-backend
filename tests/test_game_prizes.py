@@ -11,24 +11,25 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from botocore.exceptions import ClientError
+
+from operator_api import catalog_api, event_prizes, resources
 
 
-class FakeClientError(Exception):
+class FakeClientError(ClientError):
     def __init__(self, error_code="TestError"):
-        self.response = {"Error": {"Code": error_code}}
+        super().__init__({"Error": {"Code": error_code, "Message": error_code}}, "Test")
 
 
 ROOT = Path(__file__).parent.parent
-sys.path.insert(0, str(ROOT / "src" / "stand_prod_game_fn_assign"))
-from assigners import empareja2
+from stand_common.games.empareja2 import assignment as empareja2
 
-MODULE_PATH = ROOT / "src" / "stand_prod_game_fn_game" / "lambda_function.py"
+MODULE_PATH = ROOT / "src" / "operator_api" / "lambda_function.py"
 spec = importlib.util.spec_from_file_location("game_prize_lambda", MODULE_PATH)
 mod = importlib.util.module_from_spec(spec)
 assert spec and spec.loader
 with patch("boto3.resource"), patch("boto3.client"):
     spec.loader.exec_module(mod)
-mod.ClientError = FakeClientError
 
 
 def _png():
@@ -49,9 +50,12 @@ def _png():
     )
 
 
-def _event(method, body=None, path="/v1/game", action=None, sub="owner"):
+def _event(method, body=None, path="/v2/events/ABC123/prize-catalog", action=None, sub="owner"):
     query = {"action": action} if action else {}
+    if method == "PUT" and body and "settings" in body and "prizeCatalog" not in body:
+        method, path = "PATCH", "/v2/events/ABC123/configuration"
     return {
+        "headers": {"if-match": "0"},
         "httpMethod": method,
         "rawPath": path,
         "queryStringParameters": query,
@@ -72,17 +76,19 @@ def _setup(monkeypatch, game_type="EMPAREJA2", owner="owner", game_id="ABC123", 
     if catalog is not None:
         item["prizeCatalog"] = catalog
     table.get_item.return_value = {"Item": item}
-    mod.games_table = table
+    monkeypatch.setattr(resources, "games_table", table)
+    monkeypatch.setattr(resources, "catalog_table", MagicMock())
+    resources.catalog_table.query.return_value = {"Items": []}
     table.query.return_value = {"Items": []}
-    mod.users_table = MagicMock()
-    mod.users_table.get_item.return_value = {"Item": {
+    monkeypatch.setattr(resources, "users_table", MagicMock())
+    resources.users_table.get_item.return_value = {"Item": {
         "userId": owner, "sharedPrizeCatalog": [],
         "sharedPrizeCatalogRevision": 1, "sharedPrizeCatalogState": "ready",
     }}
-    mod.USER_MEDIA_BUCKET = "media"
-    mod.prize_s3 = MagicMock()
-    mod.prize_s3.generate_presigned_url.return_value = "https://signed"
-    mod._get_user = lambda _user_id: {"plan": "FREE"}
+    monkeypatch.setattr(resources, "USER_MEDIA_BUCKET", "media")
+    monkeypatch.setattr(resources, "prize_s3", MagicMock())
+    resources.prize_s3.generate_presigned_url.return_value = "https://signed"
+    monkeypatch.setattr(resources, "get_user", lambda _user_id: {"plan": "FREE"})
     return table, item
 
 
@@ -95,11 +101,11 @@ def test_put_empareja2_saves_pair_count_without_losing_other_settings(monkeypatc
     assert response["statusCode"] == 200
     update = next(
         call.kwargs for call in table.update_item.call_args_list
-        if call.kwargs.get("ExpressionAttributeNames", {}).get("#g") == "EMPAREJA2"
+        if call.kwargs.get("ExpressionAttributeNames", {}).get("#game") == "EMPAREJA2"
     )
-    assert update["ExpressionAttributeValues"][":payload"] == {"numPairs": 2, "maxValidations": 4}
+    assert update["ExpressionAttributeValues"][":config"] == {"numPairs": 2, "maxValidations": 4}
 
-    persisted = update["ExpressionAttributeValues"][":payload"]
+    persisted = update["ExpressionAttributeValues"][":config"]
     game_meta = {"type": {"EMPAREJA2": {**persisted, "numPairs": Decimal(persisted["numPairs"])}}}
     catalog = [
         {"characterId": index, "characterName": str(index), "pairGroupId": str((index + 1) // 2)}
@@ -122,9 +128,9 @@ def test_empareja2_catalog_count_reads_current_data(monkeypatch):
         {"Items": [{"pairGroupId": "1", "characterId": 1}]},
         {"Items": [{"pairGroupId": "1", "characterId": 1}, {"pairGroupId": "2", "characterId": 2}]},
     ]
-    monkeypatch.setattr(mod, "catalog_table", table)
-    assert mod._empareja2_catalog_pair_count() == 1
-    assert mod._empareja2_catalog_pair_count() == 2
+    monkeypatch.setattr(resources, "catalog_table", table)
+    assert catalog_api.empareja2_catalog_pair_count() == 1
+    assert catalog_api.empareja2_catalog_pair_count() == 2
     assert all(call.kwargs["ConsistentRead"] is True for call in table.query.call_args_list)
 
 
@@ -140,8 +146,8 @@ def test_empareja2_catalog_listing_requires_owner_and_matches_assignment_order(m
             {"characterId": 3, "characterName": "Partner", "pairGroupId": "2", "imageKey": "custom/p.png"},
         ]},
     ]
-    monkeypatch.setattr(mod, "catalog_table", catalog)
-    event = _event("GET", path="/v1/game/empareja2/catalog")
+    monkeypatch.setattr(resources, "catalog_table", catalog)
+    event = _event("GET", path="/v2/events/ABC123/catalog")
     event["queryStringParameters"] = {"gameId": "ABC123"}
     response = mod.lambda_handler(event, None)
     pairs = json.loads(response["body"])["pairs"]
@@ -149,7 +155,7 @@ def test_empareja2_catalog_listing_requires_owner_and_matches_assignment_order(m
     assert [pair["id"] for pair in pairs] == ["2", "10"]
     assert [character["name"] for character in pairs[0]["characters"]] == ["Two", "Partner"]
     assert any(call.kwargs["Params"]["Key"] == "custom/p.png"
-               for call in mod.prize_s3.generate_presigned_url.call_args_list)
+               for call in resources.prize_s3.generate_presigned_url.call_args_list)
     assert catalog.query.call_count == 2
     table.get_item.return_value["Item"]["ownerUserId"] = "someone-else"
     assert mod.lambda_handler(event, None)["statusCode"] == 404
@@ -157,24 +163,24 @@ def test_empareja2_catalog_listing_requires_owner_and_matches_assignment_order(m
 
 def test_empareja2_contribution_upload_checks_game_owner(monkeypatch):
     table, _ = _setup(monkeypatch)
-    monkeypatch.setattr(mod, "USER_MEDIA_BUCKET", "staging")
+    monkeypatch.setattr(resources, "USER_MEDIA_BUCKET", "staging")
     monkeypatch.setenv("CHAR_BUCKET", "characters")
-    mod.prize_s3.generate_presigned_post.return_value = {"url": "https://s3", "fields": {"key": "value"}}
+    resources.prize_s3.generate_presigned_post.return_value = {"url": "https://s3", "fields": {"key": "value"}}
     event = _event("POST", {"gameId": "ABC123", "uploadId": "a" * 32, "sizeBytes": 10},
-                   path="/v1/game/empareja2/catalog")
+                   path="/v2/events/ABC123/catalog")
     response = mod.lambda_handler(event, None)
     assert response["statusCode"] == 200
     table.get_item.return_value["Item"]["ownerUserId"] = "other"
     assert mod.lambda_handler(event, None)["statusCode"] == 404
-    assert mod.prize_s3.generate_presigned_post.call_count == 1
+    assert resources.prize_s3.generate_presigned_post.call_count == 1
 
 
 def test_put_catalog_persists_and_synchronizes_empareja2_limit_atomically(monkeypatch):
     table, _ = _setup(monkeypatch)
     key = "games/staged/owner/ABC123/validation/01234567-89ab-cdef-0123-456789abcdef.png"
     data = _png()
-    mod.prize_s3.head_object.return_value = {"ContentLength": len(data)}
-    mod.prize_s3.get_object.return_value = {"Body": io.BytesIO(data)}
+    resources.prize_s3.head_object.return_value = {"ContentLength": len(data)}
+    resources.prize_s3.get_object.return_value = {"Body": io.BytesIO(data)}
 
     response = mod.lambda_handler(_event("PUT", {
         "gameId": "ABC123",
@@ -194,10 +200,10 @@ def test_put_catalog_persists_and_synchronizes_empareja2_limit_atomically(monkey
     assert "#type.#gameType.#maxValidations = :maxValidations" in update["UpdateExpression"]
     assert ":type" not in values
     assert "updatedAt = :updated" in update["UpdateExpression"]
-    mod.prize_s3.put_object.assert_called_once_with(
+    resources.prize_s3.put_object.assert_called_once_with(
         Bucket="media", Key=committed_key, Body=data, ContentLength=len(data), ContentType="image/png",
     )
-    mod.prize_s3.delete_object_tagging.assert_called_once_with(Bucket="media", Key=key)
+    resources.prize_s3.delete_object_tagging.assert_called_once_with(Bucket="media", Key=key)
 
 
 @pytest.mark.parametrize("bad_bytes", [b"not png", _png()[:-12]])
@@ -205,8 +211,8 @@ def test_put_invalid_png_preserves_existing_catalog(monkeypatch, bad_bytes):
     previous = {"validation": {"name": "Old", "limit": 4, "imageKey": None}}
     table, _ = _setup(monkeypatch, catalog=previous)
     key = "games/staged/owner/ABC123/validation/01234567-89ab-cdef-0123-456789abcdef.png"
-    mod.prize_s3.head_object.return_value = {"ContentLength": len(bad_bytes)}
-    mod.prize_s3.get_object.return_value = {"Body": io.BytesIO(bad_bytes)}
+    resources.prize_s3.head_object.return_value = {"ContentLength": len(bad_bytes)}
+    resources.prize_s3.get_object.return_value = {"Body": io.BytesIO(bad_bytes)}
     response = mod.lambda_handler(_event("PUT", {
         "gameId": "ABC123",
         "prizeCatalog": {"validation": {"name": "New", "limit": 1, "imageKey": key}},
@@ -219,7 +225,7 @@ def test_put_invalid_png_preserves_existing_catalog(monkeypatch, bad_bytes):
 def test_put_missing_uploaded_object_returns_explicit_error(monkeypatch):
     table, _ = _setup(monkeypatch)
     key = "games/staged/owner/ABC123/validation/01234567-89ab-cdef-0123-456789abcdef.png"
-    mod.prize_s3.head_object.side_effect = FakeClientError("NoSuchKey")
+    resources.prize_s3.head_object.side_effect = FakeClientError("NoSuchKey")
     response = mod.lambda_handler(_event("PUT", {
         "gameId": "ABC123",
         "prizeCatalog": {"validation": {"name": "Gift", "limit": 1, "imageKey": key}},
@@ -237,11 +243,11 @@ def test_put_rejects_wrong_size_and_foreign_key_before_persistence(monkeypatch):
         "prizeCatalog": {"validation": {"name": "Prize", "limit": 0, "imageKey": foreign_key}},
     }), None)
     assert response["statusCode"] == 400
-    mod.prize_s3.head_object.assert_not_called()
+    resources.prize_s3.head_object.assert_not_called()
     table.update_item.assert_not_called()
 
     own_key = "games/staged/owner/ABC123/validation/01234567-89ab-cdef-0123-456789abcdef.png"
-    mod.prize_s3.head_object.return_value = {"ContentLength": 5 * 1024 * 1024 + 1}
+    resources.prize_s3.head_object.return_value = {"ContentLength": 5 * 1024 * 1024 + 1}
     response = mod.lambda_handler(_event("PUT", {
         "gameId": "ABC123",
         "prizeCatalog": {"validation": {"name": "Prize", "limit": 0, "imageKey": own_key}},
@@ -260,7 +266,7 @@ def test_catalog_write_failure_keeps_existing_catalog_and_staging_tag(monkeypatc
         "prizeCatalog": {"validation": {"name": "Replacement", "limit": 1}},
     }), None)
     assert response["statusCode"] == 409
-    mod.prize_s3.delete_object_tagging.assert_not_called()
+    resources.prize_s3.delete_object_tagging.assert_not_called()
 
 
 def test_committed_copy_failure_does_not_write_catalog(monkeypatch):
@@ -269,9 +275,9 @@ def test_committed_copy_failure_does_not_write_catalog(monkeypatch):
     })
     key = "games/staged/owner/ABC123/validation/01234567-89ab-cdef-0123-456789abcdef.png"
     data = _png()
-    mod.prize_s3.head_object.return_value = {"ContentLength": len(data)}
-    mod.prize_s3.get_object.return_value = {"Body": io.BytesIO(data)}
-    mod.prize_s3.put_object.side_effect = RuntimeError("S3 unavailable")
+    resources.prize_s3.head_object.return_value = {"ContentLength": len(data)}
+    resources.prize_s3.get_object.return_value = {"Body": io.BytesIO(data)}
+    resources.prize_s3.put_object.side_effect = RuntimeError("S3 unavailable")
     response = mod.lambda_handler(_event("PUT", {
         "gameId": "ABC123",
         "prizeCatalog": {"validation": {"name": "Replacement", "limit": 1, "imageKey": key}},
@@ -284,9 +290,9 @@ def test_failed_staging_tag_cleanup_is_reported_after_catalog_commit(monkeypatch
     table, _ = _setup(monkeypatch)
     key = "games/staged/owner/ABC123/validation/01234567-89ab-cdef-0123-456789abcdef.png"
     data = _png()
-    mod.prize_s3.head_object.return_value = {"ContentLength": len(data)}
-    mod.prize_s3.get_object.return_value = {"Body": io.BytesIO(data)}
-    mod.prize_s3.delete_object_tagging.side_effect = RuntimeError("S3 unavailable")
+    resources.prize_s3.head_object.return_value = {"ContentLength": len(data)}
+    resources.prize_s3.get_object.return_value = {"Body": io.BytesIO(data)}
+    resources.prize_s3.delete_object_tagging.side_effect = RuntimeError("S3 unavailable")
     response = mod.lambda_handler(_event("PUT", {
         "gameId": "ABC123",
         "prizeCatalog": {"validation": {"name": "Gift", "limit": 1, "imageKey": key}},
@@ -295,7 +301,7 @@ def test_failed_staging_tag_cleanup_is_reported_after_catalog_commit(monkeypatch
     assert response["statusCode"] == 200
     assert payload["warnings"] == ["PrizeImageCleanupPending"]
     assert table.update_item.call_count == 1
-    assert mod.prize_s3.delete_object_tagging.call_count == 2
+    assert resources.prize_s3.delete_object_tagging.call_count == 2
 
 
 def test_put_rejects_non_owner_and_keeps_existing_catalog(monkeypatch):
@@ -327,7 +333,6 @@ def test_put_can_remove_image_and_explicitly_save_empty_catalog(monkeypatch):
 
 def test_null_validation_limit_atomically_removes_only_empareja2_cap(monkeypatch):
     table, item = _setup(monkeypatch)
-    item["type"]["CUPIDO"] = {"unrelated": "preserve"}
     response = mod.lambda_handler(_event("PUT", {
         "gameId": "ABC123",
         "prizeCatalog": {"validation": {"name": "Gift", "limit": None}},
@@ -341,7 +346,6 @@ def test_null_validation_limit_atomically_removes_only_empareja2_cap(monkeypatch
     assert ":type" not in values
     assert ":maxValidations" not in values
     assert "maxValidations" not in payload["game"]["type"]["EMPAREJA2"]
-    assert item["type"]["CUPIDO"] == {"unrelated": "preserve"}
 
 
 def test_omitted_image_key_preserves_existing_image_and_null_removes_it(monkeypatch):
@@ -349,8 +353,8 @@ def test_omitted_image_key_preserves_existing_image_and_null_removes_it(monkeypa
     previous = {"validation": {"name": "Gift", "limit": 1, "imageKey": key}}
     table, _ = _setup(monkeypatch, catalog=previous)
     data = _png()
-    mod.prize_s3.head_object.return_value = {"ContentLength": len(data)}
-    mod.prize_s3.get_object.return_value = {"Body": io.BytesIO(data)}
+    resources.prize_s3.head_object.return_value = {"ContentLength": len(data)}
+    resources.prize_s3.get_object.return_value = {"Body": io.BytesIO(data)}
 
     response = mod.lambda_handler(_event("PUT", {
         "gameId": "ABC123",
@@ -359,7 +363,7 @@ def test_omitted_image_key_preserves_existing_image_and_null_removes_it(monkeypa
     assert response["statusCode"] == 200
     persisted = table.update_item.call_args.kwargs["ExpressionAttributeValues"][":catalog"]
     assert persisted["validation"]["imageKey"] == key
-    mod.prize_s3.head_object.assert_called_once_with(Bucket="media", Key=key)
+    resources.prize_s3.head_object.assert_called_once_with(Bucket="media", Key=key)
 
     table.reset_mock()
     response = mod.lambda_handler(_event("PUT", {
@@ -385,7 +389,7 @@ def test_raffle_catalog_obeys_existing_paid_plan_gate(monkeypatch):
     table.update_item.assert_not_called()
 
     active_until = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
-    mod._get_user = lambda _user_id: {"plan": "EVENT_24H", "activeUntil": active_until}
+    monkeypatch.setattr(resources, "get_user", lambda _user_id: {"plan": "EVENT_24H", "activeUntil": active_until})
     response = mod.lambda_handler(_event("PUT", body), None)
     assert response["statusCode"] == 200
     assert table.update_item.call_args.kwargs["ExpressionAttributeValues"][":catalog"] == {
@@ -430,15 +434,14 @@ def test_downgraded_plan_cannot_edit_or_drop_existing_raffle(monkeypatch, raffle
     }), None)
     assert response["statusCode"] == 400
     table.update_item.assert_not_called()
-    mod.prize_s3.put_object.assert_not_called()
+    resources.prize_s3.put_object.assert_not_called()
 
 
 def test_authenticated_get_returns_catalog_only_when_explicitly_saved(monkeypatch):
     table, item = _setup(monkeypatch, catalog={
         "validation": {"name": "Gift", "limit": None, "imageKey": None},
     })
-    mod._empareja2_catalog_pair_count = lambda: 0
-    event = _event("GET", path="/v1/game", sub="owner")
+    event = _event("GET", path="/v2/events/ABC123", sub="owner")
     event["queryStringParameters"] = {"gameId": "ABC123"}
     response = mod.lambda_handler(event, None)
     payload = json.loads(response["body"])
@@ -458,8 +461,7 @@ def test_game_name_get_includes_catalog_at_top_level(monkeypatch):
     })
     item.update({"gameName": "Campaign", "playersCount": 2, "validatedCount": 1})
     table.query.return_value = {"Items": [item]}
-    mod._empareja2_catalog_pair_count = lambda: 0
-    event = _event("GET", path="/v1/game", sub="owner")
+    event = _event("GET", path="/v2/events/by-name", sub="owner")
     event["queryStringParameters"] = {"gameName": "Campaign"}
 
     response = mod.lambda_handler(event, None)
@@ -497,7 +499,7 @@ def test_catalog_is_persisted_and_available_to_a_later_get(monkeypatch):
         "prizeCatalog": {"validation": {"name": "Persisted", "limit": 9}},
     }), None)
     assert put_response["statusCode"] == 200
-    event = _event("GET", path="/v1/game", sub="owner")
+    event = _event("GET", path="/v2/events/ABC123", sub="owner")
     event["queryStringParameters"] = {"gameId": "ABC123"}
     get_response = mod.lambda_handler(event, None)
     assert json.loads(get_response["body"])["prizeCatalog"]["validation"]["name"] == "Persisted"
@@ -506,34 +508,34 @@ def test_catalog_is_persisted_and_available_to_a_later_get(monkeypatch):
 
 def test_upload_url_is_owner_and_slot_bound_and_requires_png_metadata(monkeypatch):
     _setup(monkeypatch)
-    mod._get_game = lambda game_id: {
+    monkeypatch.setattr(resources, "get_game", lambda game_id: {
         "gameId": game_id, "ownerUserId": "owner", "gameType": "EMPAREJA2",
-    }
+    })
     response = mod.lambda_handler(_event("POST", {
         "gameId": "ABC123",
         "slot": "validation",
         "fileName": "award.png",
         "contentType": "image/png",
         "sizeBytes": 100,
-    }, path="/v1/game/prizes", action="upload-url"), None)
+    }, path="/v2/events/ABC123/prizes", action="upload-url"), None)
     payload = json.loads(response["body"])
     assert response["statusCode"] == 200
     assert set(payload) == {"ok", "key", "uploadUrl"}
     assert payload["key"].startswith("games/staged/owner/ABC123/validation/")
     assert payload["key"].endswith(".png")
-    params = mod.prize_s3.generate_presigned_url.call_args.kwargs["Params"]
+    params = resources.prize_s3.generate_presigned_url.call_args.kwargs["Params"]
     assert params["Tagging"] == "staged=true"
 
-    mod.prize_s3.generate_presigned_url.reset_mock()
+    resources.prize_s3.generate_presigned_url.reset_mock()
     response = mod.lambda_handler(_event("POST", {
         "gameId": "ABC123",
         "slot": "validation",
         "fileName": "boundary.png",
         "contentType": "image/png",
         "sizeBytes": 5 * 1024 * 1024,
-    }, path="/v1/game/prizes", action="upload-url"), None)
+    }, path="/v2/events/ABC123/prizes", action="upload-url"), None)
     assert response["statusCode"] == 200
-    mod.prize_s3.generate_presigned_url.reset_mock()
+    resources.prize_s3.generate_presigned_url.reset_mock()
 
     response = mod.lambda_handler(_event("POST", {
         "gameId": "ABC123",
@@ -541,9 +543,9 @@ def test_upload_url_is_owner_and_slot_bound_and_requires_png_metadata(monkeypatc
         "fileName": "award.png",
         "contentType": "image/png",
         "sizeBytes": 100,
-    }, path="/v1/game/prizes", action="upload-url"), None)
+    }, path="/v2/events/ABC123/prizes", action="upload-url"), None)
     assert response["statusCode"] == 400
-    mod.prize_s3.generate_presigned_url.assert_not_called()
+    resources.prize_s3.generate_presigned_url.assert_not_called()
 
     response = mod.lambda_handler(_event("POST", {
         "gameId": "ABC123",
@@ -551,7 +553,7 @@ def test_upload_url_is_owner_and_slot_bound_and_requires_png_metadata(monkeypatc
         "fileName": "award.jpg",
         "contentType": "image/jpeg",
         "sizeBytes": 100,
-    }, path="/v1/game/prizes", action="upload-url"), None)
+    }, path="/v2/events/ABC123/prizes", action="upload-url"), None)
     assert response["statusCode"] == 400
 
     response = mod.lambda_handler(_event("POST", {
@@ -560,31 +562,31 @@ def test_upload_url_is_owner_and_slot_bound_and_requires_png_metadata(monkeypatc
         "fileName": "large.png",
         "contentType": "image/png",
         "sizeBytes": 5 * 1024 * 1024 + 1,
-    }, path="/v1/game/prizes", action="upload-url"), None)
+    }, path="/v2/events/ABC123/prizes", action="upload-url"), None)
     assert response["statusCode"] == 400
-    mod.prize_s3.generate_presigned_url.assert_not_called()
+    resources.prize_s3.generate_presigned_url.assert_not_called()
 
 
 def test_upload_url_rejects_unauthenticated_and_foreign_games(monkeypatch):
     _setup(monkeypatch)
-    mod._get_game = lambda _game_id: {
+    monkeypatch.setattr(resources, "get_game", lambda _game_id: {
         "gameId": "ABC123", "ownerUserId": "another-user", "gameType": "EMPAREJA2",
-    }
+    })
     body = {
         "gameId": "ABC123", "slot": "validation", "fileName": "a.png",
         "contentType": "image/png", "sizeBytes": 10,
     }
-    event = _event("POST", body, path="/v1/game/prizes", action="upload-url", sub="")
+    event = _event("POST", body, path="/v2/events/ABC123/prizes", action="upload-url", sub="")
     response = mod.lambda_handler(event, None)
     assert response["statusCode"] == 401
     response = mod.lambda_handler(
-        _event("POST", body, path="/v1/game/prizes", action="upload-url"), None,
+        _event("POST", body, path="/v2/events/ABC123/prizes", action="upload-url"), None,
     )
     assert response["statusCode"] == 403
 
 
 def _shared_catalog_setup(monkeypatch, catalog=None, revision=1, games=None):
-    monkeypatch.setattr(mod, "USER_MEDIA_BUCKET", "media")
+    monkeypatch.setattr(resources, "USER_MEDIA_BUCKET", "media")
     users = MagicMock()
     users.get_item.return_value = {"Item": {
         "userId": "owner",
@@ -592,11 +594,11 @@ def _shared_catalog_setup(monkeypatch, catalog=None, revision=1, games=None):
         "sharedPrizeCatalogRevision": revision,
         "sharedPrizeCatalogState": "ready",
     }}
-    mod.users_table = users
-    mod.games_table = MagicMock()
-    monkeypatch.setattr(mod.shared_prizes, "migrate", lambda *_: catalog or [])
-    monkeypatch.setattr(mod.shared_prizes, "_read_games", lambda *_: games or [])
-    monkeypatch.setattr(mod.shared_prizes, "synchronize", MagicMock())
+    monkeypatch.setattr(resources, "users_table", users)
+    monkeypatch.setattr(resources, "games_table", MagicMock())
+    monkeypatch.setattr(event_prizes.shared_prizes, "migrate", lambda *_: catalog or [])
+    monkeypatch.setattr(event_prizes.shared_prizes, "_read_games", lambda *_: games or [])
+    monkeypatch.setattr(event_prizes.shared_prizes, "synchronize", MagicMock())
     return users
 
 
@@ -606,15 +608,15 @@ def test_shared_catalog_put_checks_revision_and_propagates_master_edits(monkeypa
     response = mod.lambda_handler(_event("PUT", {
         "catalog": [{"id": "gift", "name": "New gift", "imageKey": None}],
         "expectedRevision": 1,
-    }, path="/v1/prizes/catalog"), None)
+    }, path="/v2/prizes/catalog"), None)
 
     assert response["statusCode"] == 200
     assert json.loads(response["body"]) == {"ok": True, "revision": 2}
     assert users.update_item.call_args.kwargs["ExpressionAttributeValues"][":catalog"] == [
         {"id": "gift", "name": "New gift", "imageKey": None},
     ]
-    mod.shared_prizes.synchronize.assert_called_once_with(
-        mod.games_table, "owner", [{"id": "gift", "name": "New gift", "imageKey": None}],
+    event_prizes.shared_prizes.synchronize.assert_called_once_with(
+        resources.games_table, "owner", [{"id": "gift", "name": "New gift", "imageKey": None}],
     )
 
 
@@ -626,9 +628,9 @@ def test_shared_catalog_put_does_not_download_unchanged_images(monkeypatch, oper
         for index in range(15)
     ]
     users = _shared_catalog_setup(monkeypatch, current)
-    monkeypatch.setattr(mod.prize_inventory, "enabled", lambda: False)
+    monkeypatch.setattr(event_prizes.prize_inventory, "enabled", lambda: False)
     s3 = MagicMock()
-    monkeypatch.setattr(mod, "prize_s3", s3)
+    monkeypatch.setattr(resources, "prize_s3", s3)
     updated = [dict(prize) for prize in current[1:]]
     if operation == "rename":
         updated = [dict(prize) for prize in current]
@@ -636,13 +638,13 @@ def test_shared_catalog_put_does_not_download_unchanged_images(monkeypatch, oper
 
     response = mod.lambda_handler(_event("PUT", {
         "catalog": updated, "expectedRevision": 1,
-    }, path="/v1/prizes/catalog"), None)
+    }, path="/v2/prizes/catalog"), None)
 
     assert response["statusCode"] == 200
     s3.head_object.assert_not_called()
     s3.get_object.assert_not_called()
     assert users.update_item.call_args.kwargs["ExpressionAttributeValues"][":catalog"] == updated
-    mod.shared_prizes.synchronize.assert_called_once_with(mod.games_table, "owner", updated)
+    event_prizes.shared_prizes.synchronize.assert_called_once_with(resources.games_table, "owner", updated)
 
 
 @pytest.mark.parametrize("new_entry", [False, True])
@@ -658,11 +660,11 @@ def test_shared_catalog_put_validates_new_or_changed_images(monkeypatch, new_ent
     data = _png() if valid_image else b"not png"
     s3.head_object.return_value = {"ContentLength": len(data)}
     s3.get_object.return_value = {"Body": io.BytesIO(data)}
-    monkeypatch.setattr(mod, "prize_s3", s3)
+    monkeypatch.setattr(resources, "prize_s3", s3)
 
     response = mod.lambda_handler(_event("PUT", {
         "catalog": updated, "expectedRevision": 1,
-    }, path="/v1/prizes/catalog"), None)
+    }, path="/v2/prizes/catalog"), None)
 
     assert response["statusCode"] == (200 if valid_image else 400)
     s3.head_object.assert_called_once_with(Bucket="media", Key=key)
@@ -671,18 +673,18 @@ def test_shared_catalog_put_validates_new_or_changed_images(monkeypatch, new_ent
         users.update_item.assert_called_once()
     else:
         users.update_item.assert_not_called()
-        mod.shared_prizes.synchronize.assert_not_called()
+        event_prizes.shared_prizes.synchronize.assert_not_called()
 
 
 def test_shared_catalog_put_checks_ownership_even_for_unchanged_images(monkeypatch):
     current = [{"id": "gift", "name": "Gift", "imageKey": "prizes/another-owner/gift.png"}]
     users = _shared_catalog_setup(monkeypatch, current)
     read_image = MagicMock()
-    monkeypatch.setattr(mod, "_read_verified_prize_image", read_image)
+    monkeypatch.setattr(event_prizes, "read_verified_prize_image", read_image)
 
     response = mod.lambda_handler(_event("PUT", {
         "catalog": current, "expectedRevision": 1,
-    }, path="/v1/prizes/catalog"), None)
+    }, path="/v2/prizes/catalog"), None)
 
     assert response["statusCode"] == 400
     read_image.assert_not_called()
@@ -692,14 +694,14 @@ def test_shared_catalog_put_checks_ownership_even_for_unchanged_images(monkeypat
 @pytest.mark.parametrize("in_use", ["initialized", "assigned", "historicalAssigned"])
 def test_shared_catalog_put_rejects_deleting_inventory_in_use(monkeypatch, in_use):
     users = _shared_catalog_setup(monkeypatch, [{"id": "gift", "name": "Gift", "imageKey": None}])
-    monkeypatch.setattr(mod.prize_inventory, "enabled", lambda: True)
+    monkeypatch.setattr(event_prizes.prize_inventory, "enabled", lambda: True)
     stock = {"initialized": False, "assigned": 0, "historicalAssigned": 0}
     stock[in_use] = 1
-    monkeypatch.setattr(mod.prize_inventory, "balance", lambda *_: stock)
+    monkeypatch.setattr(event_prizes.prize_inventory, "balance", lambda *_: stock)
 
     response = mod.lambda_handler(_event("PUT", {
         "catalog": [], "expectedRevision": 1,
-    }, path="/v1/prizes/catalog"), None)
+    }, path="/v2/prizes/catalog"), None)
 
     assert response["statusCode"] == 409
     assert json.loads(response["body"])["error"] == "SharedPrizeInUse"
@@ -711,34 +713,33 @@ def test_shared_catalog_put_rejects_stale_revision_and_referenced_deletion(monke
     users = _shared_catalog_setup(monkeypatch, catalog, revision=2)
     stale = mod.lambda_handler(_event("PUT", {
         "catalog": [], "expectedRevision": 1,
-    }, path="/v1/prizes/catalog"), None)
+    }, path="/v2/prizes/catalog"), None)
     assert stale["statusCode"] == 409
     users.update_item.assert_not_called()
 
     _shared_catalog_setup(monkeypatch, catalog, revision=2, games=[{
         "prizeCatalog": {"ranking": {"sharedPrizeId": "gift"}},
-        "stackPrizeProgram": {"catalog": []},
+        "rewardProgram": {"catalog": []},
     }])
     referenced = mod.lambda_handler(_event("PUT", {
         "catalog": [], "expectedRevision": 2,
-    }, path="/v1/prizes/catalog"), None)
+    }, path="/v2/prizes/catalog"), None)
     assert referenced["statusCode"] == 409
     assert json.loads(referenced["body"])["error"] == "SharedPrizeInUse"
-    mod.users_table.update_item.assert_not_called()
+    resources.users_table.update_item.assert_not_called()
 
 
 def test_shared_catalog_reports_partial_propagation_failure(monkeypatch):
     users = _shared_catalog_setup(monkeypatch)
-    mod.shared_prizes.synchronize.side_effect = RuntimeError("game update failed")
+    event_prizes.shared_prizes.synchronize.side_effect = RuntimeError("game update failed")
     response = mod.lambda_handler(_event("PUT", {
         "catalog": [{"id": "gift", "name": "Gift", "imageKey": None}],
         "expectedRevision": 1,
-    }, path="/v1/prizes/catalog"), None)
+    }, path="/v2/prizes/catalog"), None)
 
     assert response["statusCode"] == 500
-    assert json.loads(response["body"]) == {
-        "error": "SharedPrizeCatalogSyncFailed", "catalogUpdated": True,
-    }
+    result = json.loads(response["body"])
+    assert result["code"] == "SharedPrizeCatalogSyncFailed" and result["catalogUpdated"] is True
     users.update_item.assert_called_once()
 
 
@@ -746,7 +747,7 @@ def test_shared_catalog_upload_url_rejects_invalid_png_metadata(monkeypatch):
     _shared_catalog_setup(monkeypatch)
     response = mod.lambda_handler(_event("POST", {
         "action": "upload-url", "contentType": "image/png", "sizeBytes": 5 * 1024 * 1024 + 1,
-    }, path="/v1/prizes/catalog"), None)
+    }, path="/v2/prizes/catalog"), None)
 
     assert response["statusCode"] == 400
-    mod.prize_s3.generate_presigned_url.assert_not_called()
+    resources.prize_s3.generate_presigned_url.assert_not_called()

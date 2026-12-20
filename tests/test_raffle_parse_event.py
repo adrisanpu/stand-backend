@@ -1,4 +1,4 @@
-"""Tests for _parse_event in stand_prod_game_fn_raffle/lambda_function.py."""
+"""Tests for _parse_event in draws_api/lambda_function.py."""
 import sys
 import json
 import base64
@@ -8,7 +8,7 @@ from pathlib import Path
 _LAMBDA_PATH = (
     Path(__file__).parent.parent
     / "src"
-    / "stand_prod_game_fn_raffle"
+    / "draws_api"
     / "lambda_function.py"
 )
 

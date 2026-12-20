@@ -8,6 +8,8 @@ from stand_common import home_canvas
 from tests.email_fake import FakeDynamoError
 from tests.test_game_players import event, game, response_body
 
+from operator_api import events, resources
+
 
 def test_new_and_legacy_canvas_shapes_are_distinct_and_deterministic():
     assert home_canvas.empty() == {
@@ -24,7 +26,7 @@ def test_new_and_legacy_canvas_shapes_are_distinct_and_deterministic():
     assert {item["type"] for item in first["portrait"]["items"]} == {
         "logo", "players", "qr", "prizes", "ranking",
     }
-    assert home_canvas.resolved({"gameType": "INFOCARDS"}) != home_canvas.empty()
+    assert home_canvas.resolved({"gameType": "LETRAS"}) != home_canvas.empty()
 
 
 def _text(x=0, y=0, **extra):
@@ -32,7 +34,7 @@ def _text(x=0, y=0, **extra):
 
 
 def test_saved_canvas_resolves_dynamodb_numbers_without_changing_revision():
-    canvas = home_canvas.initial({"gameType": "INFOCARDS", "showRaffleOnHome": False})
+    canvas = home_canvas.initial({"gameType": "LETRAS", "showRaffleOnHome": False})
     canvas["landscape"]["items"].append(_text(0, 9, text="Welcome", fontSize=32))
     stored = json.loads(json.dumps(canvas), parse_int=Decimal)
     assert type(stored["version"]) is Decimal
@@ -188,7 +190,7 @@ def test_canvas_validation_rejects_duplicate_singletons_and_more_than_forty_item
 
 
 @pytest.mark.parametrize(("game_type", "item_type", "raffle_enabled"), [
-    ("INFOCARDS", "ranking", True),
+    ("LETRAS", "ranking", True),
     ("T1MER", "raffle", False),
 ])
 def test_save_availability_respects_game_ranking_and_raffle_flags(game_type, item_type, raffle_enabled):
@@ -203,7 +205,7 @@ def test_save_availability_respects_game_ranking_and_raffle_flags(game_type, ite
 
 
 def _canvas_event(method, body=None, query=None, owner="owner"):
-    return event(method, "/v1/game", body=body, query=query, owner=owner)
+    return event(method, "/v2/events" if method == "POST" else "/v2/events/ABC123/home", body=body, query=query, owner=owner)
 
 
 def test_home_read_returns_minimal_seeded_canvas_even_when_read_only():
@@ -212,7 +214,7 @@ def test_home_read_returns_minimal_seeded_canvas_even_when_read_only():
         "gameId": "ABC123", "gameType": "T1MER", "ownerUserId": "owner",
         "isActive": False, "showRaffleOnHome": False,
     }}
-    with patch.object(game, "games_table", table):
+    with patch.object(resources, "games_table", table):
         response = game.lambda_handler(
             _canvas_event("GET", query={"gameId": "ABC123", "home": "true"}), None,
         )
@@ -236,12 +238,12 @@ def test_existing_game_get_adds_fresh_signed_home_background_urls():
     }
     table, s3 = MagicMock(), MagicMock()
     table.get_item.return_value = {"Item": {
-        "gameId": "ABC123", "gameType": "INFOCARDS", "ownerUserId": "owner",
+        "gameId": "ABC123", "gameType": "LETRAS", "ownerUserId": "owner",
         "isActive": True, "homeCanvas": canvas, "homeRevision": "revision",
     }}
     s3.generate_presigned_url.return_value = "https://fresh-signed-url"
-    with patch.object(game, "games_table", table), patch.object(game, "prize_s3", s3), \
-            patch.object(game, "USER_MEDIA_BUCKET", "media"):
+    with patch.object(resources, "games_table", table), patch.object(resources, "prize_s3", s3), \
+            patch.object(resources, "USER_MEDIA_BUCKET", "media"):
         response = game.lambda_handler(
             _canvas_event("GET", query={"gameId": "ABC123"}), None,
         )
@@ -256,12 +258,12 @@ def test_existing_game_get_adds_fresh_signed_home_background_urls():
 
 def test_home_read_and_background_save_enforce_owner_and_key_prefix():
     item = {
-        "gameId": "ABC123", "gameType": "INFOCARDS", "ownerUserId": "owner",
+        "gameId": "ABC123", "gameType": "LETRAS", "ownerUserId": "owner",
         "isActive": True, "homeCanvas": home_canvas.empty(), "homeRevision": "r1",
     }
     table = MagicMock()
     table.get_item.return_value = {"Item": item}
-    with patch.object(game, "games_table", table):
+    with patch.object(resources, "games_table", table):
         forbidden = game.lambda_handler(
             _canvas_event("GET", query={"gameId": "ABC123", "home": "true"}, owner="other"), None,
         )
@@ -270,7 +272,7 @@ def test_home_read_and_background_save_enforce_owner_and_key_prefix():
     canvas["landscape"]["background"] = {
         "key": "users/other/home-backgrounds/not-owned.png", "type": "image",
     }
-    with patch.object(game, "games_table", table), patch.object(game, "_is_user_pro", return_value=True):
+    with patch.object(resources, "games_table", table), patch.object(resources, "is_user_pro", return_value=True):
         rejected = game.lambda_handler(
             _canvas_event("PUT", body={
                 "gameId": "ABC123", "homeCanvas": canvas, "expectedHomeRevision": "r1",
@@ -283,13 +285,13 @@ def test_home_read_and_background_save_enforce_owner_and_key_prefix():
 
 def test_game_creation_persists_explicit_empty_home_canvas():
     table = MagicMock()
-    with patch.object(game, "games_table", table), \
-            patch.object(game, "_get_user", return_value={"plan": "PRO"}), \
-            patch.object(game, "_is_user_pro", return_value=True), \
-            patch.object(game, "_new_join_code", return_value="ABC123"), \
-            patch.object(game, "_load_default_quiz_from_catalog", return_value=(None, None)):
+    with patch.object(resources, "games_table", table), \
+            patch.object(resources, "get_user", return_value={"plan": "PRO"}), \
+            patch.object(resources, "is_user_pro", return_value=True), \
+            patch.object(events, "_new_join_code", return_value="ABC123"), \
+            patch.object(events, "_load_default_quiz_from_catalog", return_value=(None, None)):
         response = game.lambda_handler(
-            _canvas_event("POST", body={"gameType": "INFOCARDS"}), None,
+            _canvas_event("POST", body={"gameType": "LETRAS"}), None,
         )
     assert response["statusCode"] == 201
     created = table.put_item.call_args.kwargs["Item"]
@@ -298,7 +300,7 @@ def test_game_creation_persists_explicit_empty_home_canvas():
 
 def test_free_home_save_allows_layout_and_text_but_uses_independent_revision():
     item = {
-        "gameId": "ABC123", "gameType": "INFOCARDS", "ownerUserId": "owner",
+        "gameId": "ABC123", "gameType": "LETRAS", "ownerUserId": "owner",
         "isActive": True, "showRaffleOnHome": False,
     }
     canvas = home_canvas.initial(item)
@@ -313,8 +315,8 @@ def test_free_home_save_allows_layout_and_text_but_uses_independent_revision():
     expected = home_canvas.revision(home_canvas.initial(item))
     table = MagicMock()
     table.get_item.return_value = {"Item": item}
-    with patch.object(game, "games_table", table), \
-            patch.object(game, "_get_user", return_value={"plan": "FREE"}):
+    with patch.object(resources, "games_table", table), \
+            patch.object(resources, "get_user", return_value={"plan": "FREE"}):
         response = game.lambda_handler(
             _canvas_event("PUT", body={
                 "gameId": "ABC123", "homeCanvas": canvas, "expectedHomeRevision": expected,
@@ -337,7 +339,7 @@ def test_free_home_save_allows_layout_and_text_but_uses_independent_revision():
 @pytest.mark.parametrize("change", ["background", "text-color"])
 def test_free_home_save_rejects_premium_background_or_custom_text_color(change):
     item = {
-        "gameId": "ABC123", "gameType": "INFOCARDS", "ownerUserId": "owner",
+        "gameId": "ABC123", "gameType": "LETRAS", "ownerUserId": "owner",
         "isActive": True, "showRaffleOnHome": False,
     }
     canvas = home_canvas.initial(item)
@@ -349,8 +351,8 @@ def test_free_home_save_rejects_premium_background_or_custom_text_color(change):
         canvas["landscape"]["items"].append(_text(0, 9, text="Welcome", color="#123456"))
     table = MagicMock()
     table.get_item.return_value = {"Item": item}
-    with patch.object(game, "games_table", table), \
-            patch.object(game, "_get_user", return_value={"plan": "FREE"}):
+    with patch.object(resources, "games_table", table), \
+            patch.object(resources, "get_user", return_value={"plan": "FREE"}):
         response = game.lambda_handler(
             _canvas_event("PUT", body={
                 "gameId": "ABC123", "homeCanvas": canvas,
@@ -374,13 +376,13 @@ def test_free_home_style_color_changes_are_gated(orientation, field, component):
     else:
         canvas[orientation][field] = "#123456"
     item = {
-        "gameId": "ABC123", "gameType": "INFOCARDS", "ownerUserId": "owner",
+        "gameId": "ABC123", "gameType": "LETRAS", "ownerUserId": "owner",
         "isActive": True, "homeCanvas": home_canvas.empty(), "homeRevision": "r1",
     }
     table = MagicMock()
     table.get_item.return_value = {"Item": item}
-    with patch.object(game, "games_table", table), \
-            patch.object(game, "_get_user", return_value={"plan": "FREE"}):
+    with patch.object(resources, "games_table", table), \
+            patch.object(resources, "get_user", return_value={"plan": "FREE"}):
         response = game.lambda_handler(_canvas_event("PUT", body={
             "gameId": "ABC123", "homeCanvas": canvas, "expectedHomeRevision": "r1",
         }), None)
@@ -401,13 +403,13 @@ def test_style_save_preserves_premium_colors_and_independent_orientations(pro):
     if pro:
         canvas["portrait"].update(backgroundColor="#222222", accentColor="#aaaaaa", color="#eeeeee")
     item = {
-        "gameId": "ABC123", "gameType": "INFOCARDS", "ownerUserId": "owner",
+        "gameId": "ABC123", "gameType": "LETRAS", "ownerUserId": "owner",
         "isActive": True, "homeCanvas": stored, "homeRevision": "r1",
     }
     table = MagicMock()
     table.get_item.return_value = {"Item": item}
-    with patch.object(game, "games_table", table), \
-            patch.object(game, "_is_user_pro", return_value=pro):
+    with patch.object(resources, "games_table", table), \
+            patch.object(resources, "is_user_pro", return_value=pro):
         response = game.lambda_handler(_canvas_event("PUT", body={
             "gameId": "ABC123", "homeCanvas": canvas, "expectedHomeRevision": "r1",
         }), None)
@@ -418,13 +420,13 @@ def test_style_save_preserves_premium_colors_and_independent_orientations(pro):
 
 def test_home_save_rejects_stale_revision_and_inactive_game_without_writes():
     item = {
-        "gameId": "ABC123", "gameType": "INFOCARDS", "ownerUserId": "owner",
+        "gameId": "ABC123", "gameType": "LETRAS", "ownerUserId": "owner",
         "isActive": True, "showRaffleOnHome": False, "homeCanvas": home_canvas.empty(),
         "homeRevision": "current",
     }
     table = MagicMock()
     table.get_item.return_value = {"Item": item}
-    with patch.object(game, "games_table", table), patch.object(game, "_get_user", return_value={"plan": "PRO"}):
+    with patch.object(resources, "games_table", table), patch.object(resources, "get_user", return_value={"plan": "PRO"}):
         stale = game.lambda_handler(
             _canvas_event("PUT", body={
                 "gameId": "ABC123", "homeCanvas": home_canvas.empty(),
@@ -434,7 +436,7 @@ def test_home_save_rejects_stale_revision_and_inactive_game_without_writes():
     assert stale["statusCode"] == 409
     table.update_item.assert_not_called()
     table.get_item.return_value = {"Item": {**item, "isActive": False}}
-    with patch.object(game, "games_table", table):
+    with patch.object(resources, "games_table", table):
         inactive = game.lambda_handler(
             _canvas_event("PUT", body={
                 "gameId": "ABC123", "homeCanvas": home_canvas.empty(),
@@ -447,13 +449,13 @@ def test_home_save_rejects_stale_revision_and_inactive_game_without_writes():
 
 def test_home_save_reports_concurrent_revision_change():
     item = {
-        "gameId": "ABC123", "gameType": "INFOCARDS", "ownerUserId": "owner",
+        "gameId": "ABC123", "gameType": "LETRAS", "ownerUserId": "owner",
         "isActive": True, "homeCanvas": home_canvas.empty(), "homeRevision": "current",
     }
     table = MagicMock()
     table.get_item.return_value = {"Item": item}
     table.update_item.side_effect = FakeDynamoError("ConditionalCheckFailedException")
-    with patch.object(game, "games_table", table), patch.object(game, "_is_user_pro", return_value=True):
+    with patch.object(resources, "games_table", table), patch.object(resources, "is_user_pro", return_value=True):
         response = game.lambda_handler(
             _canvas_event("PUT", body={
                 "gameId": "ABC123", "homeCanvas": home_canvas.empty(),
@@ -466,7 +468,7 @@ def test_home_save_reports_concurrent_revision_change():
 
 def test_pro_home_save_validates_owned_media_and_signs_background_on_response():
     item = {
-        "gameId": "ABC123", "gameType": "INFOCARDS", "ownerUserId": "owner",
+        "gameId": "ABC123", "gameType": "LETRAS", "ownerUserId": "owner",
         "isActive": True, "homeCanvas": home_canvas.empty(), "homeRevision": "r1",
     }
     canvas = home_canvas.empty()
@@ -477,9 +479,9 @@ def test_pro_home_save_validates_owned_media_and_signs_background_on_response():
     table.get_item.return_value = {"Item": item}
     s3.head_object.return_value = {"ContentType": "image/png", "ContentLength": 10}
     s3.generate_presigned_url.return_value = "https://signed"
-    with patch.object(game, "games_table", table), patch.object(game, "_is_user_pro", return_value=True), \
-            patch.object(game, "_get_user", return_value={"plan": "PRO"}), \
-            patch.object(game, "USER_MEDIA_BUCKET", "media"), patch.object(game, "prize_s3", s3):
+    with patch.object(resources, "games_table", table), patch.object(resources, "is_user_pro", return_value=True), \
+            patch.object(resources, "get_user", return_value={"plan": "PRO"}), \
+            patch.object(resources, "USER_MEDIA_BUCKET", "media"), patch.object(resources, "prize_s3", s3):
         response = game.lambda_handler(
             _canvas_event("PUT", body={
                 "gameId": "ABC123", "homeCanvas": canvas, "expectedHomeRevision": "r1",

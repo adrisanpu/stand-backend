@@ -8,6 +8,7 @@ from stand_common.utils import _json_sanitize
 
 
 VERSION = 1
+RANKING_GAMES = {"T1MER", "STACK", "CROSS"}
 LANDSCAPE = (32, 18)
 PORTRAIT = (18, 32)
 MAX_ITEMS = 40
@@ -63,7 +64,7 @@ def _seed_item(item_type, x, y, w, h):
 def initial(meta):
     """Return the deterministic editable layout used for games created before canvases."""
     game_type = (meta.get("gameType") or "").upper()
-    include_ranking = game_type in {"T1MER", "STACK"}
+    include_ranking = game_type in RANKING_GAMES
     include_raffle = meta.get("showRaffleOnHome", True) is not False
     landscape = [
         _seed_item("logo", 0, 0, 8, 5),
@@ -172,7 +173,7 @@ def resolved(meta, owner_user_id=None):
 
 
 def validate_availability(canvas, meta):
-    allowed_ranking = (meta.get("gameType") or "").upper() in {"T1MER", "STACK"}
+    allowed_ranking = (meta.get("gameType") or "").upper() in RANKING_GAMES
     raffle_enabled = meta.get("showRaffleOnHome", True) is not False
     for orientation in ("landscape", "portrait"):
         for item in canvas[orientation]["items"]:

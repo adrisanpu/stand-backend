@@ -71,7 +71,7 @@ def has_verified_email_mapping(dynamo, game_id, player, secret):
         Key={"id": identity_id(secret, game_id, email)}, ConsistentRead=True,
     ).get("Item")
     try:
-        return record is not None and int(record.get("playerId")) == int(player["playerId"])
+        return bool(record and not record.get("lookupOnly") and int(record.get("playerId")) == int(player["playerId"]))
     except (KeyError, TypeError, ValueError, OverflowError):
         return False
 

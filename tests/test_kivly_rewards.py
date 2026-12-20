@@ -15,6 +15,8 @@ from tests.test_kivly_account import account_event, membership_game
 from tests.test_public_web import public_mod, SECRET
 from stand_common.utils import issue_player_token
 
+from participant_api import participants, reward_api
+
 
 @pytest.fixture
 def reward_rig(monkeypatch):
@@ -406,14 +408,15 @@ def test_reward_selection_can_be_removed(reward_rig):
 
 def test_public_reward_endpoint_uses_token_player_not_client_claims(reward_rig, monkeypatch):
     game, player, client, _, _ = reward_rig
-    monkeypatch.setattr(public_mod, "_get_game", lambda *_: game)
-    monkeypatch.setattr(public_mod, "dynamo_r", reward_dynamo(player))
+    monkeypatch.setattr(participants, "get_game", lambda *_: game)
+    monkeypatch.setattr(participants, "dynamo_r", reward_dynamo(player))
     get_player = MagicMock(return_value=player)
-    monkeypatch.setattr(public_mod, "_get_player", get_player)
+    monkeypatch.setattr(participants, "get_player", get_player)
     response = public_mod.lambda_handler({
-        "rawPath": "/v1/public/kivly/reward", "requestContext": {"http": {"method": "POST"}},
+        "rawPath": "/v2/public/events/ABC123/me/kivly/reward", "requestContext": {"http": {"method": "POST"}},
+        "headers": {"authorization": "Bearer " + issue_player_token("ABC123", 7, SECRET)},
         "body": json.dumps({
-            "gameId": "ABC123", "playerToken": issue_player_token("ABC123", 7, SECRET),
+            "gameId": "ABC123",
             "playerId": 999, "rewardId": "untrusted-reward",
         }),
     }, None)
@@ -426,8 +429,8 @@ def test_public_reward_endpoint_uses_token_player_not_client_claims(reward_rig, 
 @pytest.mark.parametrize("token", ["invalid-token", issue_player_token("ZZZ999", 7, SECRET)])
 def test_public_reward_endpoint_rejects_invalid_or_other_game_token(monkeypatch, token):
     get_game = MagicMock()
-    monkeypatch.setattr(public_mod, "_get_game", get_game)
-    response = public_mod._handle_kivly_reward({"body": json.dumps({
+    monkeypatch.setattr(participants, "get_game", get_game)
+    response = reward_api.kivly_reward({"body": json.dumps({
         "gameId": "ABC123", "playerToken": token,
     })})
     assert response["statusCode"] == 403

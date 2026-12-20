@@ -1,0 +1,878 @@
+"""Unit tests for the lean Instagram integration (Meta Unified Login, webhooks, prizes, analytics)."""
+
+import hashlib
+import hmac
+import importlib.util
+import json
+from pathlib import Path
+import time
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+
+from stand_common import instagram, rewards as stack_prizes
+from tests.email_fake import FakeDynamoError
+from tests.stack_prize_fake import PrizeDynamo, PrizeTable
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+
+
+class InstagramTable(PrizeTable):
+    """Extends PrizeTable with DynamoDB delete_item ConditionExpression/ReturnValues and OR/>= checks."""
+
+    def _eval_clause(self, item, clause, names, values):
+        clause = clause.strip()
+        if not clause:
+            return True
+        if " OR " in clause:
+            return any(self._eval_clause(item, part, names, values) for part in clause.split(" OR "))
+        if clause.startswith("attribute_not_exists("):
+            return self.read(item, clause[21:-1], names) is None
+        if clause.startswith("attribute_exists("):
+            return self.read(item, clause[17:-1], names) is not None
+        if " >= " in clause:
+            left, right = clause.split(" >= ")
+            actual = self.read(item, left, names)
+            return actual is not None and actual >= values[right]
+        if " <= " in clause:
+            left, right = clause.split(" <= ")
+            actual = self.read(item, left, names)
+            return actual is not None and actual <= values[right]
+        left, right = clause.split(" = ")
+        return self.read(item, left, names) == values[right]
+
+    def check(self, item, ConditionExpression, names, values):
+        for test in ConditionExpression.split(" AND "):
+            if not self._eval_clause(item, test, names, values):
+                from botocore.exceptions import ClientError
+                raise ClientError({"Error": {"Code": "ConditionalCheckFailedException"}}, "Check")
+
+    def delete_item(self, Key, ConditionExpression="", ExpressionAttributeNames=None,
+                    ExpressionAttributeValues=None, ReturnValues=None, **_):
+        key = self.key(Key)
+        existing = self.rows.get(key)
+        if ConditionExpression:
+            self.check(existing, ConditionExpression, ExpressionAttributeNames or {},
+                       ExpressionAttributeValues or {})
+        removed = self.rows.pop(key, None)
+        if ReturnValues == "ALL_OLD" and removed is not None:
+            return {"Attributes": removed}
+        return {}
+
+
+class InstagramDynamo(PrizeDynamo):
+    def Table(self, name):
+        if name not in self.tables:
+            self.tables[name] = InstagramTable(self, name)
+        return self.tables[name]
+
+
+def _load_module(name: str, rel_path: str):
+    spec = importlib.util.spec_from_file_location(name, BACKEND_ROOT / rel_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class FakeSecretsManager:
+    def __init__(self):
+        self.secrets = {}
+        self.deleted = []
+
+    def create_secret(self, Name, SecretString):
+        arn = f"arn:aws:secretsmanager:us-east-1:123456789012:secret:{Name}"
+        self.secrets[arn] = SecretString
+        self.secrets[Name] = SecretString
+        return {"ARN": arn}
+
+    def get_secret_value(self, SecretId):
+        if SecretId not in self.secrets:
+            from botocore.exceptions import ClientError
+            raise ClientError({"Error": {"Code": "ResourceNotFoundException"}}, "GetSecretValue")
+        return {"SecretString": self.secrets[SecretId]}
+
+    def delete_secret(self, SecretId, ForceDeleteWithoutRecovery=True):
+        self.deleted.append(SecretId)
+        self.secrets.pop(SecretId, None)
+        return {}
+
+
+@pytest.fixture
+def env(monkeypatch):
+    monkeypatch.setenv("STAGE", "test")
+    monkeypatch.setenv("USERS_TABLE", "users")
+    monkeypatch.setenv("GAMES_TABLE", "games")
+    monkeypatch.setenv("GAMEPLAYER_TABLE", "players")
+    monkeypatch.setenv("AWARDS_TABLE", "stack-prizes")
+    monkeypatch.setenv("EMAIL_VERIFICATION_TABLE", "verifications")
+    monkeypatch.setenv("META_CREDENTIALS_STORE", "secretsmanager")
+    monkeypatch.setenv("INSTAGRAM_CREDENTIALS_STORE", "secretsmanager")
+
+    dynamo = InstagramDynamo()
+    sm = FakeSecretsManager()
+    sm.secrets["stand/test/meta"] = json.dumps({
+        "appId": "meta-app-123",
+        "appSecret": "super-secret-app-key",
+        "configId": "cfg-999",
+        "webhookVerifyToken": "verify-tok-xyz",
+        "redirectUri": "https://playstand.app/admin/integrations",
+    })
+    monkeypatch.setattr(instagram.boto3, "client", lambda service, **_: sm)
+    return dynamo, sm
+
+
+def _auth_event(owner="owner-1", path="/v2/instagram", body=None, qs=None):
+    ev = {
+        "rawPath": path,
+        "requestContext": {"authorizer": {"jwt": {"claims": {"sub": owner}}}},
+    }
+    if body is not None:
+        ev["body"] = json.dumps(body)
+    if qs is not None:
+        ev["queryStringParameters"] = qs
+    return ev
+
+
+def test_oauth_exchange_uses_same_redirect_uri(monkeypatch):
+    config = {
+        "appId": "app-id",
+        "appSecret": "app-secret",
+        "configId": "config-id",
+    }
+    redirect_uri = "https://dev.playstand.app/admin/integrations"
+    authorize_url = instagram.build_oauth_url(config, "state", redirect_uri)
+    calls = []
+
+    def graph_request(path, **kwargs):
+        calls.append((path, kwargs))
+        return {"access_token": "test-token"}
+
+    monkeypatch.setattr(instagram, "_graph_request", graph_request)
+    assert instagram.exchange_oauth_code(config, "auth-code", redirect_uri) == "test-token"
+    assert calls == [("/oauth/access_token", {
+        "method": "GET",
+        "params": {
+            "client_id": "app-id",
+            "client_secret": "app-secret",
+            "redirect_uri": parse_qs(urlparse(authorize_url).query)["redirect_uri"][0],
+            "code": "auth-code",
+        },
+    })]
+
+
+def test_oauth_start_callback_select_and_disconnect(env, monkeypatch):
+    dynamo, sm = env
+    dynamo.Table("users").put_item(Item={"userId": "owner-1"})
+
+    # 1. Start OAuth issues single-use state and Unified Login URL.
+    start_resp = instagram.handle_account(_auth_event(path="/v2/instagram/connect", body={}), "POST", dynamo)
+    assert start_resp["statusCode"] == 200
+    start_body = json.loads(start_resp["body"])
+    assert "config_id=cfg-999" in start_body["authorizeUrl"]
+    assert "prompt=login" in start_body["authorizeUrl"]
+    state = start_body["authorizeUrl"].split("state=")[1].split("&")[0]
+
+    # Wrong owner cannot consume the state.
+    wrong_owner = instagram.handle_account(
+        _auth_event(owner="other-owner", path="/v2/instagram/connect", body={"code": "abc", "state": state}),
+        "POST", dynamo,
+    )
+    assert wrong_owner["statusCode"] == 400
+    assert json.loads(wrong_owner["body"])["error"] == "InvalidOrExpiredOAuthState"
+
+    # 2. Complete OAuth with 2 assigned accounts -> pending_selection; token never exposed.
+    exchange_calls = []
+    def exchange_code(cfg, code, redirect_uri):
+        exchange_calls.append((code, redirect_uri))
+        return "SUAT_SECRET_TOKEN"
+    monkeypatch.setattr(instagram, "exchange_oauth_code", exchange_code)
+    monkeypatch.setattr(instagram, "fetch_client_business_id", lambda tok: "biz-1")
+    monkeypatch.setattr(instagram, "fetch_assigned_accounts", lambda tok: [
+        {"id": "17840001", "username": "brand_one"},
+        {"id": "17840002", "username": "brand_two"},
+    ])
+    cb_resp = instagram.handle_account(
+        _auth_event(path="/v2/instagram/connect", body={"code": "code-1", "state": state}),
+        "POST", dynamo,
+    )
+    assert cb_resp["statusCode"] == 200
+    assert exchange_calls == [("code-1", "https://playstand.app/admin/integrations")]
+    assert "SUAT_SECRET_TOKEN" not in cb_resp["body"]
+    cb_data = json.loads(cb_resp["body"])["connection"]
+    assert cb_data["status"] == "pending_selection"
+    assert cb_data["connected"] is False
+    assert len(cb_data["accounts"]) == 2
+
+    # Replay of same state fails (single-use).
+    replay = instagram.handle_account(
+        _auth_event(path="/v2/instagram/connect", body={"code": "code-1", "state": state}),
+        "POST", dynamo,
+    )
+    assert replay["statusCode"] == 400
+
+    # 3. Select one account -> subscribes webhooks & marks connected.
+    subscribed = []
+    monkeypatch.setattr(instagram, "fetch_account_profile", lambda ig_id, tok: {
+        "id": ig_id, "username": "brand_two", "followersCount": 500,
+    })
+    monkeypatch.setattr(instagram, "subscribe_account_webhooks", lambda ig_id, tok: subscribed.append(ig_id) or True)
+    sel_resp = instagram.handle_account(_auth_event(path="/v2/instagram", body={"igAccountId": "17840002"}), "PUT", dynamo)
+    assert sel_resp["statusCode"] == 200
+    sel_conn = json.loads(sel_resp["body"])["connection"]
+    assert sel_conn["connected"] is True
+    assert sel_conn["username"] == "brand_two"
+    assert sel_conn["webhookSubscribed"] is True
+    assert subscribed == ["17840002"]
+
+    # 4. Disconnect removes connection and deletes stored secret.
+    del_resp = instagram.handle_account(_auth_event(path="/v2/instagram"), "DELETE", dynamo)
+    assert del_resp["statusCode"] == 200
+    assert json.loads(del_resp["body"])["connection"]["connected"] is False
+    assert len(sm.deleted) == 1
+
+
+def _seed_connected_game(dynamo, sm, *, game_id="GAME01", owner="owner-1", ig_id="17840001", username="mi_marca", initial_followers=1000):
+    secret = sm.create_secret("stand/test/instagram/owner-1/tok", json.dumps({"accessToken": "SUAT_TOKEN"}))
+    dynamo.Table("users").put_item(Item={
+        "userId": owner,
+        "instagramConnection": {
+            "status": "connected",
+            "igAccountId": ig_id,
+            "username": username,
+            "secretType": "secretsmanager",
+            "secretArn": secret["ARN"],
+            "webhookSubscribed": True,
+        },
+    })
+    game = {
+        "gameId": game_id,
+        "ownerUserId": owner,
+        "gameType": "STACK",
+        "isActive": True,
+        "rewardState": "open",
+        "rewardProgram": {
+            "version": 3,
+            "catalog": [{"id": "p1", "source": "stand", "name": "Camiseta", "stockTotal": 10}],
+            "rules": [{
+                "id": "r-ig",
+                "condition": "completed",
+                "requireInstagramFollow": True,
+                "groups": [{"allocations": [{"prizeId": "p1", "quantity": 1}]}],
+            }],
+            "storefrontUrl": "",
+        },
+        "instagram": {
+            "enabled": True,
+            "igAccountId": ig_id,
+            "username": username,
+            "activatedAt": "2026-04-01T10:00:00Z",
+            "initialFollowersCount": initial_followers,
+            "initialFollowersStatus": "ok",
+            "initialFollowersAt": "2026-04-01T10:00:00Z",
+        },
+    }
+    dynamo.Table("games").put_item(Item=game)
+    return game
+
+
+def test_webhook_verification_signature_referral_and_uniqueness(env, monkeypatch):
+    dynamo, sm = env
+    webhook_mod = _load_module("ig_webhook", "src/instagram_webhook/lambda_function.py")
+    monkeypatch.setattr(webhook_mod, "dynamo", dynamo)
+
+    game = _seed_connected_game(dynamo, sm)
+    p1 = {"gameId": "GAME01", "playerId": 1, "username": "Ana"}
+    p2 = {"gameId": "GAME01", "playerId": 2, "username": "Luis"}
+    dynamo.Table("players").put_item(Item=p1)
+    dynamo.Table("players").put_item(Item=p2)
+
+    # GET verification challenge.
+    bad_get = webhook_mod.lambda_handler({
+        "requestContext": {"http": {"method": "GET"}},
+        "queryStringParameters": {"hub.mode": "subscribe", "hub.verify_token": "wrong", "hub.challenge": "999"},
+    }, None)
+    assert bad_get["statusCode"] == 403
+
+    ok_get = webhook_mod.lambda_handler({
+        "requestContext": {"http": {"method": "GET"}},
+        "queryStringParameters": {"hub.mode": "subscribe", "hub.verify_token": "verify-tok-xyz", "hub.challenge": "999"},
+    }, None)
+    assert ok_get["statusCode"] == 200
+    assert ok_get["body"] == "999"
+
+    # Generate participant links.
+    link1 = instagram.create_participant_link(dynamo, game, p1)["instagram"]
+    link2 = instagram.create_participant_link(dynamo, game, p2)["instagram"]
+    ref1 = link1["chatUrl"].split("ref=")[1]
+    ref2 = link2["chatUrl"].split("ref=")[1]
+    assert link1["chatUrl"] == f"https://ig.me/m/mi_marca?ref={ref1}"
+    saved = dynamo.Table("players").get_item(Key={"gameId": game["gameId"], "playerId": 1})["Item"]
+    assert instagram.create_participant_link(dynamo, game, saved)["instagram"]["chatUrl"] == link1["chatUrl"]
+
+    # POST invalid signature -> 403.
+    raw_payload = json.dumps({
+        "object": "instagram",
+        "entry": [{
+            "id": "17840001",
+            "messaging": [{
+                "sender": {"id": "90001"},
+                "message": {"text": "hola", "referral": {"ref": ref1}},
+            }],
+        }],
+    })
+    bad_sig = webhook_mod.lambda_handler({
+        "requestContext": {"http": {"method": "POST"}},
+        "headers": {"X-Hub-Signature-256": "sha256=deadbeef"},
+        "body": raw_payload,
+    }, None)
+    assert bad_sig["statusCode"] == 403
+
+    # Interaction alone with is_user_follow_business=False MUST NOT mark following.
+    monkeypatch.setattr(instagram, "fetch_user_follow_status", lambda igsid, tok: {
+        "username": "ana_ig", "isFollowing": False,
+    })
+    sig1 = "sha256=" + hmac.new(b"super-secret-app-key", raw_payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    ok_post = webhook_mod.lambda_handler({
+        "requestContext": {"http": {"method": "POST"}},
+        "headers": {"x-hub-signature-256": sig1},
+        "body": raw_payload,
+    }, None)
+    assert ok_post["statusCode"] == 200
+    saved_p1 = dynamo.Table("players").get_item(Key={"gameId": "GAME01", "playerId": 1})["Item"]
+    assert saved_p1["instagram"]["followStatus"] == "not_following"
+    assert saved_p1["instagram"]["isFollowing"] is False
+
+    # Same IGSID trying to link to player 2 in the SAME event -> conflict!
+    raw_payload2 = json.dumps({
+        "object": "instagram",
+        "entry": [{
+            "id": "17840001",
+            "messaging": [{
+                "sender": {"id": "90001"},
+                "postback": {"referral": {"ref": ref2}},
+            }],
+        }],
+    })
+    sig2 = "sha256=" + hmac.new(b"super-secret-app-key", raw_payload2.encode("utf-8"), hashlib.sha256).hexdigest()
+    conflict_post = webhook_mod.lambda_handler({
+        "requestContext": {"http": {"method": "POST"}},
+        "headers": {"X-Hub-Signature-256": sig2},
+        "body": raw_payload2,
+    }, None)
+    assert conflict_post["statusCode"] == 200
+    saved_p2 = dynamo.Table("players").get_item(Key={"gameId": "GAME01", "playerId": 2})["Item"]
+    assert saved_p2["instagram"]["followStatus"] == "conflict"
+    assert saved_p2["instagram"]["isFollowing"] is False
+
+
+def test_referral_rejects_wrong_recipient_and_stale_reference(env, monkeypatch):
+    dynamo, sm = env
+    game = _seed_connected_game(dynamo, sm)
+    player = {"gameId": "GAME01", "playerId": 1, "username": "Ana"}
+    dynamo.Table("players").put_item(Item=player)
+    ref = instagram.create_participant_link(dynamo, game, player)["instagram"]["chatUrl"].split("ref=")[1]
+    monkeypatch.setattr(instagram, "fetch_user_follow_status", lambda *_: {
+        "username": "ana_ig", "isFollowing": True,
+    })
+
+    def payload(entry_id, recipient_id):
+        return {"object": "instagram", "entry": [{
+            "id": entry_id,
+            "messaging": [{
+                "sender": {"id": "90001"}, "recipient": {"id": recipient_id},
+                "postback": {"referral": {"ref": ref}},
+            }],
+        }]}
+
+    assert instagram.process_webhook_payload(dynamo, payload("17840001", "17840002"))["matched"] == 0
+    assert instagram.process_webhook_payload(dynamo, payload(None, "17840001"))["matched"] == 0
+    saved = dynamo.Table("players").get_item(Key={"gameId": "GAME01", "playerId": 1})["Item"]
+    assert "igsid" not in saved["instagram"]
+
+    dynamo.Table("players").update_item(
+        Key={"gameId": "GAME01", "playerId": 1},
+        UpdateExpression="SET instagram = :ig",
+        ExpressionAttributeValues={":ig": {**saved["instagram"], "ref": "new-reference"}},
+    )
+    assert instagram.process_webhook_payload(dynamo, payload("17840001", "17840001"))["matched"] == 0
+    saved = dynamo.Table("players").get_item(Key={"gameId": "GAME01", "playerId": 1})["Item"]
+    assert "igsid" not in saved["instagram"]
+
+
+def test_prizes_are_reserved_until_follow_is_verified_at_claim(env, monkeypatch):
+    dynamo, sm = env
+    game = _seed_connected_game(dynamo, sm)
+    program = game["rewardProgram"]
+    # Add a second rule WITHOUT Instagram requirement to verify it is never blocked.
+    program["rules"].append({
+        "id": "r-plain",
+        "condition": "completed",
+        "groups": [{"allocations": [{"prizeId": "p1", "quantity": 1}]}],
+    })
+    dynamo.Table("games").put_item(Item=game)
+    monkeypatch.setattr(stack_prizes, "enqueue", lambda row: True)
+    monkeypatch.setattr(stack_prizes.prize_inventory, "capacity", lambda *a, **k: None)
+
+    # Playing reserves stock, but cannot expose a QR or start delivery.
+    p1 = {"gameId": "GAME01", "playerId": 1, "type": {"STACK": {"attempt": {"status": "finished"}}}}
+    dynamo.Table("players").put_item(Item=p1)
+    stack_prizes.allocate_rule(dynamo, game, p1, program, program["rules"][0], "job_1")
+    stack_prizes.allocate_rule(dynamo, game, p1, program, program["rules"][1], "job_1")
+    rows = stack_prizes.records(dynamo, "GAME01")
+    ig_ledger = next(r for r in rows if r.get("kind") == "allocation" and r.get("ruleId") == "r-ig")
+    plain_ledger = next(r for r in rows if r.get("kind") == "allocation" and r.get("ruleId") == "r-plain")
+    assert ig_ledger["state"] == "allocated"
+    assert plain_ledger["state"] == "allocated"
+    pending = next(r for r in rows if r.get("ruleId") == "r-ig" and r["id"].startswith("award_"))
+    assert pending["state"] == "instagram_required"
+    assert "work" not in pending and "dueAt" not in pending
+    view = stack_prizes.public_awards(dynamo, game, p1, lambda aid: "signed-token")
+    assert next(a for a in view["awards"] if a["id"] == pending["id"])["token"] is None
+    stack_prizes.release_instagram_awards(dynamo, game, p1)
+    assert stack_prizes.table(dynamo).get_item(Key={"gameId": "GAME01", "id": pending["id"]})["Item"]["state"] == "instagram_required"
+    with pytest.raises(stack_prizes.PrizeError):
+        stack_prizes.redeem(dynamo, "GAME01", 1, pending["id"])
+
+    # Player 2: linked + following=True -> IG rule allocated.
+    p2 = {
+        "gameId": "GAME01", "playerId": 2,
+        "type": {"STACK": {"attempt": {"status": "finished"}}},
+        "instagram": {"igAccountId": "17840001", "igsid": "90002", "followStatus": "linked_unverified"},
+    }
+    dynamo.Table("players").put_item(Item=p2)
+    monkeypatch.setattr(instagram, "fetch_user_follow_status", lambda igsid, tok: {
+        "username": "fan2", "isFollowing": True,
+    })
+    stack_prizes.allocate_rule(dynamo, game, p2, program, program["rules"][0], "job_2")
+    rows2 = stack_prizes.records(dynamo, "GAME01")
+    p2_ledger = next(r for r in rows2 if r.get("kind") == "allocation" and r.get("playerId") == 2)
+    assert p2_ledger["state"] == "allocated"
+    p2_pending = next(r for r in rows2 if r["id"].startswith("award_") and r["playerId"] == 2)
+    assert p2_pending["state"] == "instagram_required"
+    stock_before = dynamo.Table("games").get_item(Key={"gameId": "GAME01"})["Item"]["rewardStock"]
+    stack_prizes.release_instagram_awards(dynamo, game, p2)
+    stack_prizes.release_instagram_awards(dynamo, game, p2)
+    released = stack_prizes.table(dynamo).get_item(Key={"gameId": "GAME01", "id": p2_pending["id"]})["Item"]
+    assert released["state"] == "available"
+    assert "instagramDelivery" not in released
+    assert "emailState" not in released
+    assert dynamo.Table("games").get_item(Key={"gameId": "GAME01"})["Item"]["rewardStock"] == stock_before
+    assert stack_prizes.table(dynamo).get_item(Key={"gameId": "GAME01", "id": pending["id"]})["Item"]["state"] == "instagram_required"
+
+    # A Meta outage cannot prevent reserving a prize; claim can be retried.
+    p3 = {
+        "gameId": "GAME01", "playerId": 3,
+        "type": {"STACK": {"attempt": {"status": "finished"}}},
+        "instagram": {"igAccountId": "17840001", "igsid": "90003", "followStatus": "linked_unverified"},
+    }
+    dynamo.Table("players").put_item(Item=p3)
+    def _raise_transient(igsid, tok):
+        raise instagram.InstagramTransientError("InstagramRateOrServerError", http_status=503)
+    monkeypatch.setattr(instagram, "fetch_user_follow_status", _raise_transient)
+    stack_prizes.allocate_rule(dynamo, game, p3, program, program["rules"][0], "job_3")
+    with pytest.raises(instagram.InstagramTransientError):
+        stack_prizes.release_instagram_awards(dynamo, game, p3)
+    rows3 = stack_prizes.records(dynamo, "GAME01")
+    assert any(r.get("kind") == "allocation" and r.get("playerId") == 3 for r in rows3)
+    assert next(r for r in rows3 if r["id"].startswith("award_") and r["playerId"] == 3)["state"] == "instagram_required"
+
+
+def test_claim_rechecks_follow_even_if_recently_verified(env, monkeypatch):
+    dynamo, sm = env
+    game = _seed_connected_game(dynamo, sm)
+    player = {
+        "gameId": "GAME01", "playerId": 11,
+        "instagram": {
+            "igAccountId": "17840001", "igsid": "90011", "followStatus": "following",
+            "isFollowing": True, "checkedAt": instagram._iso_now(),
+        },
+    }
+    dynamo.Table("players").put_item(Item=player)
+    rule = game["rewardProgram"]["rules"][0]
+    prize = {"id": "p1", "source": "stand", "name": "Camiseta", "stockTotal": 10}
+    row = stack_prizes.award_units(game, player, rule, prize, 1, "claim-job")[0]
+    stack_prizes.transact(dynamo, [stack_prizes.put(row)])
+    monkeypatch.setattr(instagram, "fetch_user_follow_status", lambda *_: {
+        "username": "fan", "isFollowing": False,
+    })
+
+    stack_prizes.release_instagram_awards(dynamo, game, player)
+
+    saved = stack_prizes.table(dynamo).get_item(Key={"gameId": "GAME01", "id": row["id"]})["Item"]
+    assert saved["state"] == "instagram_required"
+    assert dynamo.Table("players").get_item(Key={"gameId": "GAME01", "playerId": 11})["Item"]["instagram"]["followStatus"] == "not_following"
+
+
+@pytest.mark.parametrize("source,email", [("stand", True), ("stand", False), ("kivly", False)])
+@pytest.mark.parametrize("inventory", [False, True])
+def test_instagram_claim_restores_delivery_once_without_reserving_stock_again(env, monkeypatch, source, email, inventory):
+    dynamo, sm = env
+    game = _seed_connected_game(dynamo, sm)
+    game["prizeNotification"] = {"play": True, "email": email}
+    rule = game["rewardProgram"]["rules"][0]
+    prize = {"id": "p1", "source": source, "name": "Camiseta", "stockTotal": 10,
+             "locationId": "loc", "rewardId": "reward"}
+    player = {"gameId": "GAME01", "playerId": 10,
+              "kivly": {"membership": {"locationId": "loc", "customerId": "customer"}}}
+    rows = stack_prizes.award_units(game, player, rule, prize, 1, "claim-job")
+    row = rows[0]
+    assert row["state"] == "instagram_required"
+    assert "work" not in row
+    assert row["emailState"] == "blocked"
+    if inventory:
+        monkeypatch.setenv("PRIZE_INVENTORY_TABLE", "inventory")
+        row["inventoryMovementKey"] = "movement"
+        dynamo.Table("inventory").put_item(Item={
+            "ownerId": game["ownerUserId"], "key": "movement",
+            "units": {row["id"]: {"state": "instagram_required"}},
+        })
+    for item in stack_prizes.reward_data.split_reward(row)[0]:
+        stack_prizes.table(dynamo).put_item(Item=item)
+    monkeypatch.setattr(instagram, "verify_player_follow", lambda *a, **k: {"eligible": True})
+    enqueued = []
+    monkeypatch.setattr(stack_prizes, "enqueue", lambda unit: enqueued.append(unit))
+    for _ in range(2):
+        stack_prizes.release_instagram_awards(dynamo, game, player)
+    released = stack_prizes.table(dynamo).get_item(Key={"gameId": "GAME01", "id": row["id"]})["Item"]
+    expected_state = "available" if source == "stand" else "queued"
+    assert released["state"] == expected_state
+    assert "instagramDelivery" not in released
+    assert len(enqueued) == (1 if email or source == "kivly" else 0)
+    if inventory:
+        movement = dynamo.Table("inventory").get_item(Key={"ownerId": game["ownerUserId"], "key": "movement"})["Item"]
+        assert movement["units"][row["id"]]["state"] == expected_state
+    if email:
+        assert released["emailState"] == "pending"
+    assert stack_prizes.releasable(row)
+
+
+def test_validate_program_backward_compat_and_require_instagram_follow():
+    meta = {"gameType": "STACK"}
+    raw = {
+        "version": 3,
+        "catalog": [{"id": "p1", "source": "stand", "name": "Premio", "stockTotal": 5}],
+        "rules": [
+            {"id": "r1", "condition": "completed", "requireInstagramFollow": True,
+             "groups": [{"allocations": [{"prizeId": "p1", "quantity": 1}]}]},
+            {"id": "r2", "condition": "score", "scoreOperator": ">=", "scoreValue": 10, "requireInstagramFollow": False,
+             "groups": [{"allocations": [{"prizeId": "p1", "quantity": 1}]}]},
+        ],
+        "storefrontUrl": "",
+    }
+    validated = stack_prizes.validate_program(raw, meta, None, [], False, [])
+    assert validated["rules"][0]["requireInstagramFollow"] is True
+    # False is omitted for full backward compatibility with legacy rules.
+    assert "requireInstagramFollow" not in validated["rules"][1]
+
+    bad = {**raw, "rules": [{**raw["rules"][0], "requireInstagramFollow": "yes"}]}
+    with pytest.raises(stack_prizes.PrizeError) as exc:
+        stack_prizes.validate_program(bad, meta, None, [], False, [])
+    assert exc.value.code == "InvalidStackPrizeRule"
+
+
+def test_event_analytics_separates_account_growth_and_verified_participants_and_handles_missing(env, monkeypatch):
+    dynamo, sm = env
+    game = _seed_connected_game(dynamo, sm, initial_followers=1000)
+    dynamo.Table("players").put_item(Item={
+        "gameId": "GAME01", "playerId": 1,
+        "instagram": {"igsid": "91", "followStatus": "following", "isFollowing": True},
+    })
+    dynamo.Table("players").put_item(Item={
+        "gameId": "GAME01", "playerId": 2,
+        "instagram": {"igsid": "92", "followStatus": "not_following", "isFollowing": False},
+    })
+    dynamo.Table("players").put_item(Item={
+        "gameId": "GAME01", "playerId": 3,
+        "instagram": {"igsid": "91", "followStatus": "conflict", "isFollowing": False},
+    })
+    dynamo.Table("players").put_item(Item={"gameId": "GAME01", "playerId": 4})
+
+    monkeypatch.setattr(instagram, "fetch_account_profile", lambda ig_id, tok: {
+        "id": ig_id, "username": "mi_marca", "followersCount": 1037,
+    })
+    analytics = instagram.get_event_analytics(dynamo, game)
+    assert analytics["enabled"] is True
+    assert analytics["accountFollowers"]["initial"] == 1000
+    assert analytics["accountFollowers"]["current"] == 1037
+    assert analytics["accountFollowers"]["netChange"] == 37
+    assert analytics["accountFollowers"]["netChangeBasis"] == "current"
+    assert analytics["participants"] == {
+        "total": 4, "linked": 3, "verifiedFollowers": 1, "notFollowing": 1, "conflicts": 1,
+    }
+
+    # Missing initial snapshot must yield netChange=None (never fake 0).
+    game_missing = {
+        **game,
+        "instagram": {**game["instagram"], "initialFollowersCount": None, "initialFollowersStatus": "unavailable"},
+    }
+    analytics_missing = instagram.get_event_analytics(dynamo, game_missing)
+    assert analytics_missing["accountFollowers"]["initial"] is None
+    assert analytics_missing["accountFollowers"]["netChange"] is None
+
+    # Close captures finalFollowersCount and computes final delta.
+    monkeypatch.setattr(instagram, "fetch_account_profile", lambda ig_id, tok: {
+        "id": ig_id, "username": "mi_marca", "followersCount": 1052,
+    })
+    closed_ig = instagram.capture_close_followers(dynamo, game)
+    assert closed_ig["finalFollowersCount"] == 1052
+    closed_game = {**game, "rewardState": "closed", "isActive": False, "instagram": closed_ig}
+    closed_analytics = instagram.get_event_analytics(dynamo, closed_game)
+    assert closed_analytics["accountFollowers"]["final"] == 1052
+    assert closed_analytics["accountFollowers"]["netChange"] == 52
+    assert closed_analytics["accountFollowers"]["netChangeBasis"] == "final"
+
+
+def test_delivery_grant_reserves_ig_rule_without_calling_meta(env, monkeypatch):
+    dynamo, sm = env
+    delivery_mod = _load_module("ig_delivery", "src/reward_worker/lambda_function.py")
+    monkeypatch.setattr(delivery_mod, "dynamo", dynamo)
+    monkeypatch.setattr(stack_prizes, "enqueue", lambda row: True)
+    monkeypatch.setattr(stack_prizes.prize_inventory, "capacity", lambda *a, **k: None)
+
+    game = _seed_connected_game(dynamo, sm)
+    game["rewardProgram"]["rules"].append({
+        "id": "r-plain",
+        "condition": "completed",
+        "groups": [{"allocations": [{"prizeId": "p1", "quantity": 1}]}],
+    })
+    dynamo.Table("games").put_item(Item=game)
+    player = {
+        "gameId": "GAME01", "playerId": 7,
+        "type": {"STACK": {"attempt": {"status": "finished"}}},
+        "instagram": {"igAccountId": "17840001", "igsid": "90007", "followStatus": "linked_unverified"},
+    }
+    dynamo.Table("players").put_item(Item=player)
+
+    job = {
+        "gameId": "GAME01", "id": "job#attempt#7", "kind": "grant",
+        "ownerUserId": "owner-1",
+        "condition": "finish",
+        "program": game["rewardProgram"],
+        "winners": [{"playerId": 7}],
+        "work": "grant", "dueAt": 0,
+    }
+    stack_prizes.task_table(dynamo).put_item(Item=job)
+
+    def _transient(igsid, tok):
+        raise instagram.InstagramTransientError("InstagramTimeout", http_status=503)
+    monkeypatch.setattr(instagram, "fetch_user_follow_status", _transient)
+
+    delivery_mod.grant(job)
+
+    rows = stack_prizes.records(dynamo, "GAME01")
+    plain_alloc = [r for r in rows if r.get("kind") == "allocation" and r.get("ruleId") == "r-plain"]
+    ig_alloc = [r for r in rows if r.get("kind") == "allocation" and r.get("ruleId") == "r-ig"]
+    updated_job = stack_prizes.task_table(dynamo).get_item(Key={"gameId": "GAME01", "id": "job#attempt#7"})["Item"]
+    # Both rules reserve normally; only the Instagram award waits for claim.
+    assert len(plain_alloc) == 1 and plain_alloc[0]["state"] == "allocated"
+    assert len(ig_alloc) == 1 and ig_alloc[0]["state"] == "allocated"
+    assert "work" not in updated_job
+    assert any(r.get("state") == "instagram_required" for r in rows)
+
+
+@pytest.fixture
+def dm(env, monkeypatch, request):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from stand_common import instagram_delivery
+
+    dynamo, sm = env
+    monkeypatch.setenv("STACK_INSTAGRAM_DM_ENABLED", "true")
+    monkeypatch.setenv("STACK_INSTAGRAM_DM_TEST_GAME", "")
+    monkeypatch.setenv("PLAYER_TOKEN_SECRET", "local-test-key")
+    monkeypatch.setenv("USER_MEDIA_BUCKET", "test-media")
+    game = _seed_connected_game(dynamo, sm)
+    game["gameType"] = getattr(request, "param", "STACK")
+    if game["gameType"] == "BASKET":
+        game["rewardProgram"]["rules"][0].update(condition="top_finish", topX=3)
+    dynamo.Table("games").put_item(Item=game)
+    player = {"gameId": game["gameId"], "playerId": 4}
+    dynamo.Table("players").put_item(Item=player)
+    link = instagram.create_participant_link(dynamo, game, player)["instagram"]["chatUrl"]
+    ref = parse_qs(urlparse(link).query)["ref"][0]
+    program = game["rewardProgram"]
+    award = stack_prizes.award_units(game, player, program["rules"][0], program["catalog"][0], 1, "test")[0]
+    table = stack_prizes.table(dynamo)
+    stack_prizes.transact(dynamo, [stack_prizes.put(award)])
+    jobs = []
+    monkeypatch.setattr(stack_prizes, "enqueue", jobs.append)
+    worker = _load_module("dm_worker", "src/reward_worker/lambda_function.py")
+    monkeypatch.setattr(worker, "dynamo", dynamo)
+    graph = Mock(return_value={"message_id": "accepted"})
+    follow = Mock(return_value={"username": "fan", "isFollowing": True})
+    monkeypatch.setattr(instagram, "_graph_request", graph)
+    monkeypatch.setattr(instagram, "fetch_user_follow_status", follow)
+    s3 = Mock()
+    s3.generate_presigned_url.return_value = "https://example.test/private-qr"
+    monkeypatch.setattr(instagram_delivery.boto3, "client", lambda service, **_: s3 if service == "s3" else sm)
+    timestamp = int(time.time() * 1000)
+
+    def event(*, sender="123", at=0, **fields):
+        item = {"sender": {"id": sender}, "timestamp": timestamp + at, **fields}
+        return instagram.process_webhook_payload(dynamo, {"entry": [{"id": "17840001", "messaging": [item]}]})
+
+    def run(index=0):
+        job = jobs[index]
+        return worker.lambda_handler({"gameId": job["gameId"], "id": job["id"]}, None)
+
+    return SimpleNamespace(
+        db=dynamo, game=game, ref=ref, jobs=jobs, graph=graph, follow=follow, s3=s3, event=event, run=run,
+        award=lambda: table.get_item(Key={"gameId": game["gameId"], "id": award["id"]})["Item"],
+        player=lambda: dynamo.Table("players").get_item(Key=player)["Item"],
+    )
+
+
+@pytest.mark.parametrize("dm,order", [
+    ("STACK", "together"), ("STACK", "ref_first"), ("STACK", "message_first"),
+    ("BASKET", "together"), ("DRIVE", "ref_first"), ("CROSS", "message_first"),
+], indirect=["dm"])
+def test_dm_releases_only_with_keyword_and_sends_one_redeemable_qr(dm, order, monkeypatch):
+    from stand_common import instagram_delivery
+    from stand_common.utils import verify_prize_token
+    from unittest.mock import Mock
+    encode = Mock(wraps=instagram_delivery.qr_png)
+    monkeypatch.setattr(instagram_delivery, "qr_png", encode)
+    view = stack_prizes.public_awards(dm.db, dm.game, dm.player(), lambda _: "signed")
+    assert view["instagramDm"] and view["awards"][0]["token"] is None
+    message = {"text": " premio ", "mid": "message-1"}
+    if order == "together":
+        dm.event(message={**message, "referral": {"ref": dm.ref}})
+    else:
+        events = [{"referral": {"ref": dm.ref}}, {"message": message, "at": 120}]
+        if order == "message_first":
+            events.reverse()
+        dm.event(**events[0])
+        assert dm.jobs == []
+        dm.event(**events[1])
+    dm.event(message=message, at=120)
+    assert len(dm.jobs) == 1
+    stack_prizes.release_instagram_awards(dm.db, dm.game, dm.player())
+    assert dm.award()["state"] == "instagram_required"
+    assert not dm.follow.called
+    dm.run()
+    dm.run()
+    dm.event(message=message, at=120)
+    greeting, image = dm.graph.call_args_list
+    for call in (greeting, image):
+        assert call.args[0] == "/17840001/messages"
+        assert call.kwargs["json_body"]["recipient"] == {"id": "123"}
+    text = greeting.kwargs["json_body"]["message"]["text"]
+    assert "¡Enhorabuena!" in text and "Camiseta" in text
+    assert "muestra el siguiente código QR al personal del evento" in text
+    body = image.kwargs["json_body"]
+    assert body["message"]["attachment"] == {
+        "type": "image", "payload": {"url": dm.s3.generate_presigned_url.return_value},
+    }
+    assert dm.s3.put_object.call_args.kwargs["Body"].startswith(b"\x89PNG")
+    assert dm.s3.generate_presigned_url.call_args.kwargs["ExpiresIn"] <= 300
+    assert dm.award()["instagramDmState"] == "accepted"
+    assert dm.award()["state"] == "available"
+    claims = verify_prize_token(encode.call_args.args[0], "local-test-key")
+    assert claims == {"awardId": dm.award()["id"], "gameId": "GAME01", "kind": "a", "playerId": 4}
+    stack_prizes.redeem(dm.db, "GAME01", 4, claims["awardId"])
+    with pytest.raises(stack_prizes.PrizeError, match="AlreadyDelivered"):
+        stack_prizes.redeem(dm.db, "GAME01", 4, claims["awardId"])
+
+
+def test_dm_test_game_does_not_change_web_claims_for_other_events(dm, monkeypatch):
+    monkeypatch.setenv("STACK_INSTAGRAM_DM_TEST_GAME", "ANOTHER")
+    dm.event(message={"text": "PREMIO", "mid": "first", "referral": {"ref": dm.ref}})
+    assert not dm.jobs and not dm.graph.called
+    assert not stack_prizes.public_awards(dm.db, dm.game, dm.player(), lambda _: "token").get("instagramDm")
+    stack_prizes.release_instagram_awards(dm.db, dm.game, dm.player())
+    assert dm.award()["state"] == "available"
+    assert "instagramDmState" not in dm.award()
+
+
+def test_dm_waits_for_prize_form_and_keeps_reservation_on_missing_consent(dm, monkeypatch):
+    from stand_common import game_forms
+    dm.event(message={"text": "PREMIO", "mid": "first", "referral": {"ref": dm.ref}})
+    with monkeypatch.context() as patch:
+        patch.setattr(game_forms, "pending", lambda *_: True)
+        dm.run()
+    assert not dm.follow.called and not dm.graph.called
+    dm.follow.return_value = {"isFollowing": None}
+    dm.event(message={"text": "PREMIO", "mid": "second"}, at=200)
+    dm.run(1)
+    assert dm.award()["state"] == "instagram_required"
+    assert dm.player()["instagram"]["followStatus"] == "no_consent"
+    assert not dm.graph.called
+
+
+def test_dm_prompt_requires_bound_sender_and_fresh_follow_check(dm):
+    dm.follow.return_value = {"isFollowing": False}
+    dm.event(message={"text": "PREMIO", "mid": "first", "referral": {"ref": dm.ref}})
+    dm.run()
+    assert dm.award()["state"] == "instagram_required"
+    assert dm.graph.call_count == 1
+    button = dm.graph.call_args.kwargs["json_body"]["message"]["quick_replies"][0]
+    assert button["title"] == "Ya sigo"
+    message = {"mid": "btn", "quick_reply": {"payload": button["payload"]}}
+    dm.event(sender="456", message=message)
+    assert len(dm.jobs) == 1
+    dm.follow.return_value = {"isFollowing": True}
+    dm.event(message=message)
+    dm.run(1)
+    assert dm.follow.call_count == 2
+    assert dm.award()["instagramDmState"] == "accepted"
+
+
+def test_dm_ignores_unrelated_messages_expired_refs_and_echoes(dm):
+    dm.event(message={"text": "PREMIO", "mid": "unrelated"}, sender="456")
+    dm.event(message={"text": "PREMIO", "mid": "echo", "is_echo": True, "referral": {"ref": dm.ref}})
+    dm.event(message={"text": "hola", "mid": "hello", "referral": {"ref": dm.ref}})
+    dm.event(message={"text": "PREMIO", "mid": "old", "referral": {"ref": dm.ref}}, at=-700000)
+    dm.db.Table("verifications").rows[("ig_ref#" + dm.ref,)]["expiresAt"] = 1
+    dm.event(message={"text": "PREMIO", "mid": "expired", "referral": {"ref": dm.ref}})
+    assert not dm.jobs and not dm.graph.called and not dm.follow.called
+    assert dm.award()["state"] == "instagram_required"
+
+
+def test_dm_greeting_failure_does_not_block_qr(dm):
+    dm.graph.side_effect = [instagram.InstagramTransientError(), {"message_id": "accepted"}]
+    dm.event(message={"text": "PREMIO", "mid": "first", "referral": {"ref": dm.ref}})
+    dm.run()
+    assert dm.graph.call_args.kwargs["json_body"]["message"]["attachment"]["type"] == "image"
+    assert dm.award()["instagramDmState"] == "accepted"
+
+
+def test_dm_unconfirmed_send_keeps_web_qr_and_does_not_resend(dm):
+    dm.graph.side_effect = [{"message_id": "greeting"}, instagram.InstagramTransientError()]
+    dm.event(message={"text": "PREMIO", "mid": "first", "referral": {"ref": dm.ref}})
+    dm.run()
+    dm.run()
+    assert dm.graph.call_count == 2
+    view = stack_prizes.public_awards(dm.db, dm.game, dm.player(), lambda _: "signed")
+    assert view["awards"][0]["token"] == "signed"
+    assert view["awards"][0]["instagramDmState"] == "uncertain"
+
+
+@pytest.mark.parametrize("dm", ["STACK", "CROSS"], indirect=True)
+def test_dm_recovery_and_mixed_rules_do_not_automatically_grant_kivly(dm):
+    other = dm.award()
+    other["id"] = "award_other"
+    other["prize"]["source"] = "kivly"
+    other["instagramDelivery"] = {"state": "connection_required"}
+    table = stack_prizes.table(dm.db)
+    stack_prizes.transact(dm.db, [stack_prizes.put(other)])
+    dm.follow.side_effect = [instagram.InstagramTransientError(), {"isFollowing": True}, {"isFollowing": True}]
+    dm.event(message={"text": "PREMIO", "mid": "first", "referral": {"ref": dm.ref}})
+    dm.run()
+    assert dm.award()["state"] == "instagram_required" and not dm.graph.called
+    stack_prizes.task_table(dm.db).rows[("GAME01", dm.jobs[0]["id"])]["dueAt"] = 0
+    dm.run()
+    assert dm.award()["state"] == "available"
+    assert table.rows[("GAME01", other["id"])]["state"] == "instagram_required"
+    stack_prizes.release_instagram_awards(dm.db, dm.game, dm.player())
+    assert table.rows[("GAME01", other["id"])]["state"] == "connection_required"
+
+
+def test_template_wires_instagram_routes_and_webhook():
+    template = (BACKEND_ROOT / "template.yaml").read_text(encoding="utf-8")
+    assert "StandInstagramWebhook:" in template
+    assert "Path: /webhook/instagram" in template
+    assert "          /v2/instagram:\n" in template
+    assert "          /v2/instagram/connect:\n" in template
+    assert "          /v2/events/{eventId}/instagram/analytics:\n" in template
+    assert "Path: /v2/public/events/{eventId}/me/instagram/link" in template
+    assert "Path: /v2/public/events/{eventId}/me/instagram/check" in template

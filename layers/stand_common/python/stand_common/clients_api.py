@@ -8,7 +8,7 @@ from decimal import Decimal
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
-from stand_common import client_index, stack_prizes
+from stand_common import client_index, rewards as stack_prizes
 from stand_common.utils import _get_claims, _resp, log
 
 OWNER_INDEX = "owner-clients"
@@ -156,15 +156,19 @@ def _directory(params, dynamo, owner_id, games_table=None):
 
 
 def _award_view(row, game):
+    from stand_common.prize_models import valid_model_id
+
     prize = row.get("prize") or {}
     source = prize.get("source")
     state = row.get("state")
     is_stand = source == "stand"
     is_kivly = source == "kivly"
+    model_id = valid_model_id(prize.get("modelId"))
     return {
         "id": row["id"],
         "name": prize.get("name"),
         "imageUrl": stack_prizes.image_url(prize, game),
+        **({"modelId": model_id} if model_id else {}),
         "source": source,
         "condition": row.get("condition"),
         "awardedAt": row.get("createdAt"),
@@ -218,7 +222,7 @@ def _detail(dynamo, owner_id, requested_id, games_table, players_table, selected
         references = [row for row in rows if row.get("recordKey") != client_index.PROFILE_KEY
                       and (not selected_game_id or row.get("gameId") == selected_game_id)]
         game_ids = sorted({row.get("gameId") for row in references if isinstance(row.get("gameId"), str)})
-        games, awards_by_game = {}, {}
+        games = {}
         for game_id in game_ids:
             game = selected_game if selected_game_id else games_table.get_item(
                 Key={"gameId": game_id}, ConsistentRead=True,
@@ -226,10 +230,6 @@ def _detail(dynamo, owner_id, requested_id, games_table, players_table, selected
             if not game or game.get("ownerUserId") != owner_id:
                 return _resp(409, {"ok": False, "error": "ClientHistoryChanged"})
             games[game_id] = game
-            awards_by_game[game_id] = [
-                row for row in stack_prizes.records(dynamo, game_id)
-                if isinstance(row.get("id"), str) and row["id"].startswith("award_")
-            ]
         participations = []
         for reference in references:
             game_id = reference.get("gameId")
@@ -250,8 +250,8 @@ def _detail(dynamo, owner_id, requested_id, games_table, players_table, selected
                             ))):
                 return _resp(409, {"ok": False, "error": "ClientHistoryChanged"})
             game = games[game_id]
-            awards = [_award_view(row, game) for row in awards_by_game[game_id]
-                      if row.get("playerId") is not None and int(row["playerId"]) == int(player_id)]
+            awards = [_award_view(row, game) for row in stack_prizes.player_records(dynamo, game_id, player_id)
+                      if row["id"].startswith("award_")]
             awards.sort(key=lambda row: row.get("awardedAt") or "", reverse=True)
             participations.append({
                 "gameId": game_id,

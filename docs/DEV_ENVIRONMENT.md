@@ -2,6 +2,10 @@
 
 This guide covers one-time AWS setup and deploy for the **dev** stack (`stand-backend-dev`). Production uses `sam deploy --config-env prod` with its own authorized signing-secret configuration.
 
+**Upgrading an existing stack:** follow [MIGRATION_V2.md](MIGRATION_V2.md)
+before deploying. Keep `STAND_V2_READY` unset during cutover. `EnableWorkers`
+defaults to `false`; activate it explicitly only after reconciliation.
+
 ## Prerequisites
 
 - AWS CLI and SAM CLI configured for account `us-east-1`
@@ -40,21 +44,19 @@ Create secrets (Stripe **test mode** keys recommended for dev):
 
 Same JSON shape as the prod secrets under `stand/prod/*`.
 
-The default Stripe store remains Secrets Manager. To use Parameter Store, first
+The template defaults to Secrets Manager, but the dev deployment selects
+Parameter Store with `StripeCredentialsStore=parameter`. Before deploying dev,
 provision `/stand/dev/stripe` as a standard `SecureString` containing the same
-JSON, without exposing its value in commands or logs. Then deploy with
-`StripeCredentialsStore=parameter`. Both billing Lambdas must be redeployed;
+JSON, without exposing its value in commands or logs. Both billing Lambdas must be redeployed;
 test checkout and webhooks before scheduling the original secret for deletion.
 Revert the setting to `secretsmanager` while the original secret remains
 available if rollback is needed. The equivalent production parameter is
 `/stand/prod/stripe`. Parameter values must fit within 4 KiB; KMS and Parameter
 Store permissions and charges also apply.
 
-`scripts/migrate_stripe_parameter.py --environment dev` checks the source
-without changing AWS. Add `--apply` only when authorized to create the
-parameter; it refuses to overwrite an existing parameter or delete the source.
-Run it with the configured AWS profile and region, and verify that the source
-has not changed between copying and switching stores.
+Provisioning or migrating the parameter requires explicit authorization.
+Verify that the source has not changed between copying and switching stores;
+no one-time migration script is included.
 
 ### Participant signing
 
@@ -71,7 +73,7 @@ secrets.
 
 If deploying from CI, arrange secure injection or reuse of the required
 CloudFormation parameter in the deployment configuration before pushing to the
-auto-deploy `dev` branch; the repository does not contain its value.
+`dev` branch; the repository does not contain its value.
 
 ## 2. Cognito App Client (dev)
 
@@ -225,7 +227,7 @@ Full cross-repo workflow (branches, CI jobs, prod, Cursor agents): **[DEVELOPMEN
 | Step | Action |
 |------|--------|
 | Feature work | Open PR **into `dev`** → **squash merge** (repo allows only squash) |
-| After merge to `dev` | GitHub Actions runs `pytest` (on PR) then **deploys** `stand-backend-dev` (on push to `dev`) |
+| After merge to `dev` | GitHub Actions runs `pytest` on PRs. A push to `dev` deploys only when `STAND_V2_READY=true`. |
 | Production | Merge `dev` → `main` when ready; deploy prod **manually**: `sam deploy --config-env prod` |
 
 Frontend/website: PRs to `dev` also use squash merge; `npm run build` runs on PRs. Hosted UI deploy stays on Amplify (branch/app per environment).
@@ -249,7 +251,7 @@ Frontend/website: PRs to `dev` also use squash merge; `npm run build` runs on PR
    |--------|--------|
    | `AWS_ROLE_ARN_DEV` | Role ARN from step 2 |
 
-4. Workflow [`.github/workflows/ci.yml`](../.github/workflows/ci.yml): `test` on PRs to `dev`/`main`; `deploy-dev` on push to `dev` only. Prod is never deployed from CI.
+4. After the coordinated migration, set the Actions repository variable `STAND_V2_READY=true` to enable `deploy-dev` on pushes to `dev`. Prod is never deployed from CI.
 
 ### Squash merge (all 3 repos, GitHub Free)
 

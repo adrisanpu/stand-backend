@@ -1,12 +1,6 @@
 """Impostor state exposes Web participant identity only."""
-import importlib.util
-from pathlib import Path
 from unittest.mock import MagicMock
-
-_LAMBDA_PATH = Path(__file__).parent.parent / "src" / "stand_prod_game_fn_impostor" / "lambda_function.py"
-spec = importlib.util.spec_from_file_location("impostor_lambda", _LAMBDA_PATH)
-impostor = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(impostor)
+from stand_common.games.impostor import commands as impostor
 
 
 def test_state_uses_web_username_and_participant_photo(monkeypatch):

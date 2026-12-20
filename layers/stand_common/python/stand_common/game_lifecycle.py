@@ -5,22 +5,20 @@ import os
 import time
 import uuid
 
-from stand_common import stack_prizes as prizes
-from stand_common import prize_inventory, stack_auto_close
+from stand_common import rewards as prizes
+from stand_common import leaderboard, prize_inventory, auto_close as stack_auto_close
+from stand_common.game_access import ATTEMPT_GAMES
 from stand_common.utils import _iso_now, _parse_iso, get_game_type_blob, log
 
 
-_SHARED_PRIZE_GAMES = frozenset({"STACK", "BASKET"})
-
-
 def _uses_shared_prizes(meta):
-    return (meta.get("gameType") or "").upper() in _SHARED_PRIZE_GAMES
+    return (meta.get("gameType") or "").upper() in ATTEMPT_GAMES
 
 
 def state(meta):
     if meta.get("lifecycleState"):
         return meta["lifecycleState"]
-    if meta.get("stackPrizeState") == "closing":
+    if meta.get("rewardState") == "closing":
         return "closing"
     return "active" if meta.get("isActive", True) else "inactive"
 
@@ -44,31 +42,36 @@ def change_active(dynamo, meta, active):
             return meta
         expression = ", isActive = :active, lifecycleState = :state, updatedAt = :now"
         values = {":active": True, ":state": "active", ":now": _iso_now()}
+        removes = []
         if _uses_shared_prizes(meta):
-            expression += ", stackPrizeState = :open"
+            expression += ", rewardState = :open"
             values[":open"] = "open"
             if "stackFinishDeadline" in meta:
-                expression += " REMOVE stackFinishDeadline"
+                removes.append("stackFinishDeadline")
+        if "nativeSettledCycle" in meta:
+            removes.append("nativeSettledCycle")
+        if removes:
+            expression += " REMOVE " + ", ".join(removes)
         prizes.transact(dynamo, [prizes.game_update(meta, expression, values)])
     elif meta.get("lifecycleState") == "inactive":
         return meta
     elif state(meta) != "closing":
         cycle = uuid.uuid4().hex
         task = {"gameId": meta["gameId"], "id": "lifecycle_" + cycle,
-                "kind": "lifecycle", "cycle": cycle, "work": "pending", "dueAt": 0,
+                "kind": "lifecycle", "cycle": cycle, "work": "lifecycle", "dueAt": 0, "createdAt": _iso_now(),
                 "prizeCatalog": meta.get("prizeCatalog") or {}}
         expression = (", isActive = :active, lifecycleState = :state, closeCycle = :cycle, "
                       "updatedAt = :now, closingStartedAt = :now")
         values = {":active": False, ":state": "closing", ":cycle": cycle, ":now": _iso_now()}
         cleanup = []
         if _uses_shared_prizes(meta):
-            expression += ", stackPrizeState = :closing"
+            expression += ", rewardState = :closing"
             values[":closing"] = "closing"
-            if "stackPrizeProgram" not in meta:
+            if "rewardProgram" not in meta:
                 program = prizes.upgrade_program(prizes.legacy_program(meta))
-                expression += ", stackPrizeProgram = :program, stackPrizeStock = :stock"
+                expression += ", rewardProgram = :program, rewardStock = :stock"
                 values.update({":program": program, ":stock": prizes.initial_stock(
-                    program, prizes.records(dynamo, meta["gameId"]))})
+                    program, prizes.award_records(dynamo, meta["gameId"]))})
             schedule = meta.get("stackAutoClose")
             if schedule:
                 if stack_auto_close.starts_closed(meta):
@@ -91,14 +94,13 @@ def auto_close(dynamo, row):
     if (schedule.get("id") != row["id"] or not _uses_shared_prizes(meta)
             or state(meta) != "active" or not meta.get("isActive", True)
             or any(meta.get(key) for key in ("archivedAt", "deletionStartedAt", "deletedAt"))):
-        prizes.table(dynamo).delete_item(Key={"gameId": row["gameId"], "id": row["id"]})
+        prizes.task_table(dynamo).delete_item(Key={"gameId": row["gameId"], "id": row["id"]})
     elif stack_auto_close.starts_closed(meta):
         change_active(dynamo, meta, False)
 
 
 def pending_calculations(dynamo, game_id):
-    return any(row.get("work") == "pending" and row.get("kind") in ("grant", "close")
-               for row in prizes.records(dynamo, game_id))
+    return any(row.get("work") in ("grant", "close") for row in prizes.tasks(dynamo, game_id))
 
 
 def archive(dynamo, meta):
@@ -115,9 +117,9 @@ def archive(dynamo, meta):
             values.update({":closing": "closing", ":cycle": meta["closeCycle"]})
             extra += " AND lifecycleState = :closing AND closeCycle = :cycle"
         if _uses_shared_prizes(meta):
-            expression += ", stackPrizeState = :closed"
+            expression += ", rewardState = :closed"
             values.update({":closed": "closed", ":stackClosing": "closing"})
-            extra += " AND stackPrizeState = :stackClosing"
+            extra += " AND rewardState = :stackClosing"
         elif meta.get("lifecycleState") != "closing" or not meta.get("closeCycle"):
             raise prizes.PrizeError("GameMustBeInactive")
     elif meta.get("lifecycleState"):
@@ -166,11 +168,7 @@ def finish(dynamo, row):
                     pending_expiries.append(expires.timestamp())
             now = time.time()
             if pending_expiries and max(pending_expiries) > now:
-                prizes.table(dynamo).update_item(
-                    Key={"gameId": row["gameId"], "id": row["id"]},
-                    UpdateExpression="SET dueAt = :next",
-                    ExpressionAttributeValues={":next": int(max(pending_expiries))},
-                )
+                prizes.task_checkpoint(dynamo, row, due_at=int(max(pending_expiries)))
                 return
             expire_pending = bool(pending)
         deadline = row.get("finishDeadline")
@@ -179,7 +177,8 @@ def finish(dynamo, row):
             expire_pending=expire_pending or deadline is not None and time.time() >= deadline,
         )
         meta = current(dynamo, row["gameId"])
-        if meta.get("stackPrizeState") != "closed":
+        if meta.get("rewardState") != "closed":
+            prizes.task_checkpoint(dynamo, row, due_at=int(time.time()) + 30)
             return
     else:
         settle_native(dynamo, {**meta, "prizeCatalog": row.get("prizeCatalog", meta.get("prizeCatalog"))})
@@ -188,20 +187,23 @@ def finish(dynamo, row):
         complete(dynamo, row)
         return
     if pending_calculations(dynamo, row["gameId"]):
+        prizes.task_checkpoint(dynamo, row, due_at=int(time.time()) + 30)
         return
+    set_expr = ", lifecycleState = :state, updatedAt = :now, settledCycle = :cycle"
+    set_values = {":state": "inactive", ":now": _iso_now(), ":cycle": row["cycle"], ":closing": "closing"}
+    if not _uses_shared_prizes(meta):
+        set_expr += ", nativeSettledCycle = :cycle"
     prizes.transact(dynamo, [prizes.game_update(
-        meta, ", lifecycleState = :state, updatedAt = :now",
-        {":state": "inactive", ":now": _iso_now(), ":cycle": row["cycle"], ":closing": "closing"},
+        meta, set_expr, set_values,
         extra=" AND closeCycle = :cycle AND lifecycleState = :closing",
     )])
+    from stand_common import instagram
+    instagram.capture_close_followers(dynamo, meta)
     complete(dynamo, row)
 
 
 def complete(dynamo, row):
-    prizes.table(dynamo).update_item(
-        Key={"gameId": row["gameId"], "id": row["id"]},
-        UpdateExpression="REMOVE #w, dueAt", ExpressionAttributeNames={"#w": "work"},
-    )
+    prizes.task_checkpoint(dynamo, row)
 
 
 def native_identity(slot, prize):
@@ -242,7 +244,7 @@ def issue_native_award(dynamo, meta, player, slot, _attempt=0):
     if existing:
         return existing
 
-    records = prizes.records(dynamo, meta["gameId"])
+    records = prizes.player_records(dynamo, meta["gameId"], player["playerId"])
     previous = next((row for row in records if row.get("playerId") == player["playerId"]
                      and row.get("id", "").startswith("award_") and native_matches(slot, prize, row)), None)
     if previous:
@@ -251,10 +253,13 @@ def issue_native_award(dynamo, meta, player, slot, _attempt=0):
     if available is not None and not available[identity]["remaining"]:
         log("native_prize_not_awarded", {"gameId": meta["gameId"], "slot": slot, "reason": available[identity]["reason"]})
         return None
-    existing_count = sum(1 for row in records if native_matches(slot, prize, row))
     limit = prize.get("limit")
-    if limit is not None and existing_count >= int(limit):
-        return None
+    if limit is not None:
+        # Historical imports and close-time settlements can predate the live claim counter.
+        existing_count = sum(1 for row in prizes.award_records(dynamo, meta["gameId"])
+                             if native_matches(slot, prize, row))
+        if existing_count >= int(limit):
+            return None
 
     game_type = (meta.get("gameType") or "").upper()
     blob = get_game_type_blob(player, game_type)
@@ -303,18 +308,14 @@ def issue_native_award(dynamo, meta, player, slot, _attempt=0):
 def settle_native(dynamo, meta):
     """Snapshot only configured rewards and already confirmed results."""
     catalog = meta.get("prizeCatalog") or {}
-    if not catalog:
+    if not catalog and meta["gameType"] != "T1MER":
         return
     game_type = meta["gameType"]
     cycle = meta["closeCycle"]
     players = prizes.players(dynamo, meta["gameId"])
     cutoff = meta["closingStartedAt"]
-    ranked = [p for p in players
-              if get_game_type_blob(p, game_type).get("score") is not None
-              and get_game_type_blob(p, game_type).get("timer") is not None
-              and get_game_type_blob(p, game_type).get("scoreUpdatedAt", "") <= cutoff]
-    ranked.sort(key=lambda p: (get_game_type_blob(p, game_type)["score"], int(p["playerId"])))
-    ranks = {p["playerId"]: i for i, p in enumerate(ranked, 1)}
+    ranked = leaderboard.freeze(dynamo, meta, players) if game_type == "T1MER" else []
+    ranks = {p["playerId"]: p["rank"] for p in ranked}
     raffle_dates = {}
     for winner in meta.get("raffleWinners", []):
         if winner.get("wonAt", "") <= cutoff:
@@ -342,7 +343,7 @@ def settle_native(dynamo, meta):
             raffle_dates.get(p["playerId"], get_game_type_blob(p, game_type).get("raffleWinAt", "")),
             int(p["playerId"]),
         ))
-        existing = [r for r in prizes.records(dynamo, meta["gameId"]) if native_matches(slot, prize, r)]
+        existing = [r for r in prizes.award_records(dynamo, meta["gameId"]) if native_matches(slot, prize, r)]
         awarded = {r["playerId"] for r in existing}
         remaining = max(0, prize["limit"] - len(existing)) if prize.get("limit") is not None else len(winners)
         for player in winners:

@@ -14,8 +14,9 @@ from stand_common import kivly_registration as registration
 from stand_common import kivly_registration_api as api
 from stand_common import kivly_resolver as resolver
 from stand_common.kivly import KivlyClient, KivlyError
-from stand_common.stack import DEFAULT_CONFIG
+from stand_common.games.stack.rules import DEFAULT_CONFIG
 from tests.email_fake import FakeDynamoError
+from tests.stack_prize_fake import Condition, PrizeTable
 from tests.test_email_verification import (
     GAME_ID, EMAIL, rig, request_code, join, sent_code, response_body, FakeKeyExpression,
 )
@@ -74,6 +75,11 @@ class RegistrationTable:
             for field in removal.split():
                 row.pop(field, None)
             self.items[Key["id"]] = row
+
+    def query(self, IndexName, KeyConditionExpression, Limit, **kwargs):
+        assert IndexName == "pending-work" and Limit <= 100
+        return {"Items": [{"id": row["id"]} for row in self.items.values()
+                          if PrizeTable.matches(row, KeyConditionExpression)][:Limit]}
 
     def scan(self, FilterExpression, ExpressionAttributeNames, ExpressionAttributeValues, **kwargs):
         rows = [deepcopy(row) for row in self.items.values() if self._condition(
@@ -145,6 +151,7 @@ class OfflineClient(KivlyClient):
 
 @pytest.fixture
 def club(rig, monkeypatch):
+    monkeypatch.setattr(resolver, "Key", Condition)
     monkeypatch.setenv("GAMES_TABLE", "games")
     monkeypatch.setenv("KIVLY_REGISTRATION_TABLE", "registrations")
     monkeypatch.setenv("GAMEPLAYER_TABLE", "players")
@@ -289,7 +296,10 @@ def test_email_and_phone_pointing_to_distinct_profiles_is_conflict(club):
 
 
 @pytest.mark.parametrize("email", ["someone@club.test", "", None])
-def test_phone_only_match_requires_authenticated_organizer_then_revalidation(club, email):
+def test_phone_only_match_requires_authenticated_organizer_then_revalidation(club, email, monkeypatch):
+    from operator_api import resources
+    from tests.test_game_players import event as request_event, game
+
     club["client"].rows = [customer(email=email)]
     identifier = request(club)
     drain(club)
@@ -301,8 +311,9 @@ def test_phone_only_match_requires_authenticated_organizer_then_revalidation(clu
     listing = response_body(api.handle(event, "GET", club["dynamo"]))
     assert listing["requests"][0]["customer"]["name"] == "Kivly Name"
     assert listing["requests"][0]["requestId"] == identifier
-    approval = {**event, "body": json.dumps({"requestId": identifier})}
-    assert api.handle(approval, "POST", club["dynamo"])["statusCode"] == 200
+    monkeypatch.setattr(resources, "dynamodb", club["dynamo"])
+    approval = request_event("POST", f"/v2/events/{GAME_ID}/kivly/registrations", {"requestId": identifier})
+    assert game.lambda_handler(approval, None)["statusCode"] == 200
     assert record(club, identifier)["approvedBy"] == "owner"
     assert record(club, identifier)["state"] == "pending"
     drain(club)
@@ -490,7 +501,8 @@ def test_external_write_switch_blocks_creation_not_existing_lookup(club, monkeyp
 def test_worker_never_creates_for_inactive_or_full_games(club, field, value):
     game = club["dynamo"].rows("games")[0]
     if field == "maxPlayers":
-        game.update(maxPlayers=1, playersCount=1)
+        game.update(maxPlayers=1)
+        club["dynamo"].seed("runtime", {"gameId": GAME_ID, "key": "RUNTIME", "playersCount": 1})
     else:
         game[field] = value
     club["dynamo"].seed("games", game)
@@ -510,10 +522,23 @@ def test_stalled_outbox_is_requeued_by_schedule(club, monkeypatch):
     assert club["queue"][0][0] == identifier
     drain(club)
     assert record(club, identifier)["state"] == "confirmed"
+    assert "work" not in record(club, identifier) and "dueAt" not in record(club, identifier)
+
+
+def test_recovery_ignores_stale_gsi_keys_and_paginates(club, monkeypatch):
+    identifier = request(club)
+    club["queue"].clear()
+    acquired = resolver._acquire(club["table"], identifier, club["clock"][0])
+    cursor = {"id": identifier, "work": "registration", "dueAt": acquired["dueAt"]}
+    monkeypatch.setattr(club["table"], "query", lambda **_: {
+        "Items": [{"id": identifier}], "LastEvaluatedKey": cursor,
+    })
+    resolver.recover(club["dynamo"])
+    assert club["queue"] == [(None, 0, {"kind": "recovery", "cursor": cursor})]
 
 
 def load_worker():
-    path = Path(__file__).parents[1] / "src" / "stand_kivly_registration" / "lambda_function.py"
+    path = Path(__file__).parents[1] / "src" / "kivly_registration_worker" / "lambda_function.py"
     spec = importlib.util.spec_from_file_location("registration_worker_tests", path)
     worker = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(worker)

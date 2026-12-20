@@ -17,6 +17,9 @@ class Condition:
     def begins_with(self, value):
         return Condition(operator="begins_with", values=(self, value))
 
+    def lte(self, value):
+        return Condition(operator="<=", values=(self, value))
+
     def __or__(self, other):
         return Condition(operator="OR", values=(self, other))
 
@@ -36,6 +39,14 @@ class PrizeDynamo:
         if name not in self.tables:
             self.tables[name] = PrizeTable(self, name)
         return self.tables[name]
+
+    def batch_get_item(self, RequestItems):
+        result = {}
+        for name, request in RequestItems.items():
+            assert request["ConsistentRead"] and len(request["Keys"]) <= 100
+            result[name] = [item for key in request["Keys"]
+                            if (item := self.Table(name).get_item(Key=key).get("Item"))]
+        return {"Responses": result}
 
     def transact_write_items(self, TransactItems):
         self.last_transaction = deepcopy(TransactItems)
@@ -73,8 +84,12 @@ class PrizeTable:
             return (item["ownerId"], item["key"])
         if "userId" in item:
             return (item["userId"],)
+        if "gameId" in item and "key" in item:
+            return item["gameId"], item["key"]
         if "id" in item:
-            return (item.get("gameId"), item["id"]) if self.name == os.environ.get("STACK_PRIZES_TABLE") else (item["id"],)
+            if self.name in (os.environ.get("AWARDS_TABLE"), os.environ.get("REWARD_TASKS_TABLE")):
+                return item["gameId"], item["id"]
+            return (item["id"],)
         return tuple(item[k] for k in ("gameId", "playerId") if k in item)
 
     def get_item(self, Key, **_):
@@ -94,6 +109,8 @@ class PrizeTable:
         if expr["operator"] == "AND":
             return all(cls.matches(item, value) for value in values)
         actual = item.get(values[0].name)
+        if expr["operator"] == "<=":
+            return actual is not None and actual <= values[1]
         return (str(actual or "").startswith(values[1]) if expr["operator"] == "begins_with"
                 else actual == values[1])
 

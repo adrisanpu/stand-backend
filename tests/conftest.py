@@ -66,6 +66,9 @@ sys.modules.setdefault("boto3.dynamodb.types", dynamodb_types)
 # 2. Add the Lambda Layer (stand_common) to sys.path so imports resolve
 # ---------------------------------------------------------------------------
 BACKEND_ROOT = Path(__file__).parent.parent
+# Each Lambda package is imported from its own CodeUri in AWS.
+for function in ("operator_api", "participant_api"):
+    sys.path.insert(0, str(BACKEND_ROOT / "src" / function))
 LAYER_PATH = BACKEND_ROOT / "layers" / "stand_common" / "python"
 if LAYER_PATH.exists() and str(LAYER_PATH) not in sys.path:
     sys.path.insert(0, str(LAYER_PATH))
@@ -111,6 +114,14 @@ def configure_kivly_error_types(monkeypatch):
     from stand_common import client_index, kivly_registration, kivly_settings
     from tests.email_fake import FakeDynamoError
 
+    from operator_api import resources
+    from participant_api import participants
+    from tests.email_fake import FakeDynamo
+    monkeypatch.setattr(resources, "dynamodb", FakeDynamo())
+    monkeypatch.setattr(participants, "dynamo_r", FakeDynamo())
+    monkeypatch.setenv("REWARD_TASKS_TABLE", "reward-tasks")
+    monkeypatch.setenv("EVENT_RUNTIME_TABLE", "runtime")
+    monkeypatch.setenv("LEADERBOARD_TABLE", "leaderboards")
     monkeypatch.setattr(kivly_registration, "ClientError", FakeDynamoError)
     monkeypatch.setattr(kivly_registration, "BotoCoreError", FakeDynamoError)
     monkeypatch.setattr(kivly_settings, "ClientError", FakeDynamoError)
@@ -129,14 +140,9 @@ def verified_web_assignment(monkeypatch):
 
     table, record = MagicMock(), {"verifiedAt": 1700000000}
     monkeypatch.setattr(assign_mod, "_verified_email", lambda *_: (table, record))
-    monkeypatch.setattr(
-        assign_mod, "_find_verified_player",
-        lambda _table, game_id, email: assign_mod._find_existing_player_by_email(game_id, email),
-    )
-    def put(_table, _record, player, _max, _now):
-        assign_mod._put_player(player)
-        return "created"
-    monkeypatch.setattr(assign_mod, "_put_verified_player", put)
+    monkeypatch.setattr(assign_mod, "_find_verified_player", lambda *_: None)
+    monkeypatch.setattr(assign_mod.event_runtime, "read", MagicMock(return_value={"lastPlayerId": 0, "playersCount": 0, "validatedCount": 0}))
+    monkeypatch.setattr(assign_mod, "_put_verified_player", MagicMock(return_value="created"))
     monkeypatch.setattr(assign_mod, "_complete_verified_player", lambda _table, _record, player: player)
     monkeypatch.setattr(assign_mod, "complete_registration", MagicMock())
     monkeypatch.setattr(client_index, "index_player", MagicMock(return_value=False))

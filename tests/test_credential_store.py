@@ -115,7 +115,7 @@ def test_kivly_migration_keeps_previous_secrets_manager_secret(monkeypatch):
 
 
 @pytest.mark.parametrize("filename", [
-    "stand_prod_billing_fn_checkout", "stand_prod_webhook_fn_stripe",
+    "billing_checkout", "stripe_webhook",
 ])
 def test_stripe_loads_parameter_when_selected(monkeypatch, filename):
     monkeypatch.setenv("STRIPE_CREDENTIALS_STORE", "parameter")
@@ -132,22 +132,3 @@ def test_stripe_loads_parameter_when_selected(monkeypatch, filename):
     spec.loader.exec_module(module)
     reader.assert_called_once_with("/stand/dev/stripe")
     assert module.STRIPE_SECRET_KEY == "key"
-
-
-def test_stripe_migration_is_non_destructive_and_explicit():
-    path = Path(__file__).resolve().parents[1] / "scripts" / "migrate_stripe_parameter.py"
-    spec = importlib.util.spec_from_file_location("stripe_migration_test", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    secrets, ssm, session = MagicMock(), MagicMock(), MagicMock()
-    session.client.side_effect = lambda name: {"secretsmanager": secrets, "ssm": ssm}[name]
-    secrets.get_secret_value.return_value = {"SecretString": '{"STRIPE_SECRET_KEY":"private"}'}
-
-    assert module.migrate(session, "dev", False) == "/stand/dev/stripe"
-    ssm.put_parameter.assert_not_called()
-    assert module.migrate(session, "dev", True) == "/stand/dev/stripe"
-    ssm.put_parameter.assert_called_once_with(
-        Name="/stand/dev/stripe", Value='{"STRIPE_SECRET_KEY":"private"}',
-        Type="SecureString", Tier="Standard", Overwrite=False,
-    )
-    secrets.delete_secret.assert_not_called()

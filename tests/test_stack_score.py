@@ -10,13 +10,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from stand_common.stack import DEFAULT_CONFIG, public_assignment, replay, get_ranking
+from stand_common.games.stack.rules import DEFAULT_CONFIG, public_assignment, replay, get_ranking
 
-SCORE_DIR = Path(__file__).parent.parent / "src" / "stand_prod_game_score"
-sys.path.insert(0, str(SCORE_DIR))
-spec = importlib.util.spec_from_file_location("stack_score", SCORE_DIR / "games" / "stack.py")
-stack = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(stack)
+from stand_common.games.stack import scoring as stack
 
 META = {
     "gameId": "ABCDEF", "gameType": "STACK", "isActive": True,
@@ -55,6 +51,7 @@ class AttemptTable:
         if finishing:
             assert kwargs["UpdateExpression"] == (
                 "SET #type.#g.#attempt = :attempt, #type.#g.#score = :score, #type.#g.#updated = :now"
+                ", leaderboardId = :leaderboardId, leaderboardKey = :leaderboardKey"
             )
             assert kwargs["ConditionExpression"] == (
                 "attribute_exists(gameId) AND attribute_exists(playerId) "
@@ -80,10 +77,12 @@ class AttemptTable:
             blob["attempt"] = deepcopy(values[":attempt"])
             if finishing:
                 blob.update(score=values[":score"], scoreUpdatedAt=values[":now"])
+                self.player.update(leaderboardId=values[":leaderboardId"], leaderboardKey=values[":leaderboardKey"])
             self.writes += 1
 
     def query(self, **kwargs):
-        assert kwargs["ConsistentRead"] is True
+        assert kwargs["IndexName"] == "leaderboard" and kwargs["Limit"] == 10
+        assert not kwargs.get("ConsistentRead")
         return {"Items": [deepcopy(self.player)] if self.player else []}
 
 
@@ -371,7 +370,9 @@ def test_dynamodb_decimal_roundtrip_keeps_float_evidence_hash_and_current_rank()
     recovered = public_assignment(table.player, table)
     assert recovered["score"] == 2 and recovered["rank"] == 2
     assert _json_sanitize(recovered)["playerId"] == 7
-    assert all(call.kwargs["ConsistentRead"] is True for call in table.query.call_args_list)
+    assert recovered["provisional"] is True
+    assert all(call.kwargs["IndexName"] == "leaderboard" and not call.kwargs.get("ConsistentRead")
+               for call in table.query.call_args_list)
     assert "ExclusiveStartKey" in table.query.call_args.kwargs
     assert "placements" not in table.player["type"]["STACK"]["attempt"]
 
@@ -490,7 +491,10 @@ def test_ranking_all_pages_descending_deterministic_ties_safe_display():
                    ranked_player(11, timestamp="bad"), ranked_player(12, Decimal("NaN")),
                    ranked_player(13, 1, instagramUsername="legacy", instagramProfilePicUrl="https://avatar")]},
     ]
-    table.query.side_effect = deepcopy(pages)
+    table.query.side_effect = [
+        {"Items": [pages[1]["Items"][0], pages[0]["Items"][0]], "LastEvaluatedKey": pages[0]["LastEvaluatedKey"]},
+        {"Items": [pages[1]["Items"][2], pages[0]["Items"][1]], "LastEvaluatedKey": {"playerId": 3}},
+    ]
     result = get_ranking("ABCDEF", table, 4)["results"]
     assert [p["playerId"] for p in result] == [9, 7, 5, 3]
     assert [p["rank"] for p in result] == [1, 2, 3, 4]
@@ -498,8 +502,12 @@ def test_ranking_all_pages_descending_deterministic_ties_safe_display():
     assert result[1]["username"] == "Jugador 7"
     assert "secret" not in str(result)
     assert table.query.call_args.kwargs["ExclusiveStartKey"] == pages[0]["LastEvaluatedKey"]
+    assert [call.kwargs["Limit"] for call in table.query.call_args_list] == [4, 2]
+    assert all(call.kwargs["IndexName"] == "leaderboard" for call in table.query.call_args_list)
     table.query.side_effect = deepcopy(pages)
     all_results = get_ranking("ABCDEF", table, None)["results"]
+    assert table.query.call_args.kwargs["ConsistentRead"] is True
+    assert "IndexName" not in table.query.call_args.kwargs
     assert [p["playerId"] for p in all_results] == [9, 7, 5, 3, 4, 13, 6]
     legacy = next(p for p in all_results if p["playerId"] == 13)
     assert legacy["username"] == "Jugador 13" and legacy["profilePicUrl"] is None

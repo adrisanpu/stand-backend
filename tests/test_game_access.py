@@ -1,3 +1,5 @@
+from dataclasses import replace
+from stand_common.game_runtime import enrollment, scoring, validation
 """Approved mobile/web access policy and legacy gameplay compatibility."""
 import importlib.util
 import json
@@ -8,18 +10,20 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from stand_common.game_access import (
-    GAME_ACCESS_CAPABILITIES,
+    capabilities,
     GameAccessError,
     access_for_create,
     access_for_update,
     resolve_game_access,
     validate_game_access,
 )
-from stand_common.stack import DEFAULT_CONFIG
-from stand_common.utils import (
-    issue_player_token,
-)
-from tests.test_public_web import assign_mod, public_mod, SECRET
+from stand_common.game_runtime.registry import GAMES
+from stand_common.games.stack.rules import DEFAULT_CONFIG
+from stand_common.utils import issue_player_token
+from tests.test_public_web import assign_mod, public_mod
+
+from operator_api import event_read, event_update, events, resources
+from participant_api import overview, participants
 
 ROOT = Path(__file__).parent.parent
 
@@ -31,19 +35,18 @@ def load(name, path):
     return module
 
 
-game = load("access_crud", ROOT / "src" / "stand_prod_game_fn_game" / "lambda_function.py")
-quiz = load("access_quiz", ROOT / "src" / "stand_prod_game_fn_quiz" / "lambda_function.py")
+quiz = load("access_quiz", ROOT / "src" / "forms_api" / "lambda_function.py")
 
-ALL_TYPES = ["EMPAREJA2", "T1MER", "STACK", "BASKET", "L3TRAS", "RULET4", "CUPIDO", "SEMAFORO", "INFOCARDS", "IMPOSTOR"]
+ALL_TYPES = ["EMPAREJA2", "T1MER", "STACK", "BASKET", "DRIVE", "CROSS", "LETRAS", "RULETA", "IMPOSTOR"]
 APPROVED = {gt: {("mobile", "web")} for gt in ALL_TYPES}
 
 
 # ---------------- matrix and legacy resolution ----------------
 
 def test_matrix_matches_approved_plan_and_frontend_contract():
-    assert set(GAME_ACCESS_CAPABILITIES) == set(ALL_TYPES)
+    assert set(GAMES) == set(ALL_TYPES)
     for gt in ALL_TYPES:
-        caps = GAME_ACCESS_CAPABILITIES[gt]
+        caps = capabilities(gt)
         allowed = {
             (pm, jc) for pm in ("master", "mobile") for jc in ("instagram", "web")
             if pm in caps["playModes"] and jc in caps["joinChannels"]
@@ -78,7 +81,7 @@ def test_validate_rejects_unknown_values(pm, jc):
     {"gameType": "EMPAREJA2", "joinChannel": "instagram", "playMode": "mobile"},
     {"gameType": "STACK"},
     {"gameType": "STACK", "playMode": "tablet", "joinChannel": "email"},
-    {"gameType": "L3TRAS"},
+    {"gameType": "LETRAS"},
 ])
 def test_legacy_resolution(item):
     resolved = resolve_game_access(item)
@@ -109,12 +112,12 @@ def operator_event(body, **query):
 
 def _create(body):
     table = MagicMock()
-    with patch.object(game, "games_table", table), \
-         patch.object(game, "_get_user", return_value={}), \
-         patch.object(game, "_is_user_pro", return_value=True), \
-         patch.object(game, "_new_join_code", return_value="ABCDEF"), \
-         patch.object(game, "_load_default_quiz_from_catalog", return_value=(None, None)):
-        return game._handle_post(operator_event(body)), table
+    with patch.object(resources, "games_table", table), \
+         patch.object(resources, "get_user", return_value={}), \
+         patch.object(resources, "is_user_pro", return_value=True), \
+         patch.object(events, "_new_join_code", return_value="ABCDEF"), \
+         patch.object(events, "_load_default_quiz_from_catalog", return_value=(None, None)):
+        return events.create(operator_event(body)), table
 
 
 @pytest.mark.parametrize("body,expected", [
@@ -122,7 +125,7 @@ def _create(body):
     ({"gameType": "EMPAREJA2"}, ("mobile", "web")),
     ({"gameType": "STACK"}, ("mobile", "web")),
     ({"gameType": "BASKET"}, ("mobile", "web")),
-    ({"gameType": "L3TRAS"}, ("mobile", "web")),
+    ({"gameType": "LETRAS"}, ("mobile", "web")),
 ])
 def test_create_persists_both_fields(body, expected):
     response, table = _create(body)
@@ -139,18 +142,18 @@ def test_home_raffle_visibility_create_and_read(show):
     response, table = _create({"gameType": "T1MER", "showRaffleOnHome": show})
     assert response["statusCode"] == 201
     item = table.put_item.call_args.kwargs["Item"]
-    assert game._public_game_shape(item)["showRaffleOnHome"] is show
-    assert game._public_game_shape({"gameType": "T1MER"})["showRaffleOnHome"] is True
+    assert event_read._public_game_shape(item)["showRaffleOnHome"] is show
+    assert event_read._public_game_shape({"gameType": "T1MER"})["showRaffleOnHome"] is True
 
 
 def test_basket_creation_persists_fixed_v1_configuration_and_access():
-    from stand_common.basket import BASKET_CONFIG
+    from stand_common.games.basket.rules import BASKET_CONFIG
     response, table = _create({"gameType": "BASKET"})
     assert response["statusCode"] == 201
     item = table.put_item.call_args.kwargs["Item"]
     assert item["type"]["BASKET"] == BASKET_CONFIG
     assert item["requiresValidation"] is False
-    assert item["participantFields"] == game.normalize_participant_fields("BASKET", None)
+    assert item["participantFields"] == event_update.normalize_participant_fields("BASKET", None)
     assert (item["playMode"], item["joinChannel"]) == ("mobile", "web")
 
 
@@ -158,8 +161,8 @@ def test_basket_creation_persists_fixed_v1_configuration_and_access():
 def test_home_raffle_visibility_can_be_updated_alone(show):
     table = MagicMock()
     table.get_item.return_value = {"Item": {"gameId": "ABCDEF", "gameType": "T1MER", "ownerUserId": "owner"}}
-    with patch.object(game, "games_table", table):
-        response = game._handle_put(operator_event({"gameId": "ABCDEF", "showRaffleOnHome": show}))
+    with patch.object(resources, "games_table", table):
+        response = event_update.update(operator_event({"gameId": "ABCDEF", "showRaffleOnHome": show}))
     assert response["statusCode"] == 200
     write = table.update_item.call_args.kwargs
     assert write["ExpressionAttributeValues"][":show"] is show
@@ -171,8 +174,8 @@ def test_home_raffle_visibility_rejects_non_booleans(show):
     response, table = _create({"gameType": "T1MER", "showRaffleOnHome": show})
     assert response["statusCode"] == 400
     table.put_item.assert_not_called()
-    with patch.object(game, "games_table", table):
-        response = game._handle_put(operator_event({"gameId": "ABCDEF", "showRaffleOnHome": show}))
+    with patch.object(resources, "games_table", table):
+        response = event_update.update(operator_event({"gameId": "ABCDEF", "showRaffleOnHome": show}))
     assert response["statusCode"] == 400
     table.update_item.assert_not_called()
 
@@ -180,8 +183,8 @@ def test_home_raffle_visibility_rejects_non_booleans(show):
 def test_home_raffle_visibility_rejects_other_owner():
     table = MagicMock()
     table.get_item.return_value = {"Item": {"gameId": "ABCDEF", "gameType": "T1MER", "ownerUserId": "someone-else"}}
-    with patch.object(game, "games_table", table):
-        response = game._handle_put(operator_event({"gameId": "ABCDEF", "showRaffleOnHome": False}))
+    with patch.object(resources, "games_table", table):
+        response = event_update.update(operator_event({"gameId": "ABCDEF", "showRaffleOnHome": False}))
     assert response["statusCode"] == 403
     table.update_item.assert_not_called()
 
@@ -189,8 +192,7 @@ def test_home_raffle_visibility_rejects_other_owner():
 @pytest.mark.parametrize("body", [
     {"gameType": "STACK", "playMode": "master"},
     {"gameType": "EMPAREJA2", "joinChannel": "instagram"},
-    {"gameType": "L3TRAS", "joinChannel": "instagram"},
-    {"gameType": "CUPIDO", "playMode": "mobile", "joinChannel": "instagram"},
+    {"gameType": "LETRAS", "joinChannel": "instagram"},
     {"gameType": "EMPAREJA2", "playMode": "tablet"},
     {"gameType": "EMPAREJA2", "joinChannel": None},
 ])
@@ -206,12 +208,12 @@ def test_get_returns_resolved_fields_for_legacy_games():
         "gameId": "ABCDEF", "gameType": "T1MER", "ownerUserId": "owner",
         "playMode": "master", "joinChannel": "unsupported",
     }
-    other = {"gameId": "QWERTY", "gameType": "RULET4", "ownerUserId": "owner"}
+    other = {"gameId": "QWERTY", "gameType": "RULETA", "ownerUserId": "owner"}
     table.get_item.return_value = {"Item": legacy}
     table.query.return_value = {"Items": [legacy, other]}
-    with patch.object(game, "games_table", table):
-        one = json.loads(game._handle_get(operator_event({}, gameId="ABCDEF"))["body"])["game"]
-        listed = json.loads(game._handle_get(operator_event({}))["body"])["games"]
+    with patch.object(resources, "games_table", table):
+        one = json.loads(event_read.get(operator_event({}, gameId="ABCDEF"))["body"])["game"]
+        listed = json.loads(event_read.get(operator_event({}))["body"])["items"]
     assert (one["playMode"], one["joinChannel"]) == ("mobile", "web")
     assert [(g["playMode"], g["joinChannel"]) for g in listed] == [("mobile", "web")] * 2
 
@@ -220,12 +222,12 @@ def test_put_persists_both_fields_in_one_conditional_write():
     table = MagicMock()
     stored = {"gameId": "ABCDEF", "gameType": "EMPAREJA2", "ownerUserId": "owner", "joinChannel": "web"}
     table.get_item.return_value = {"Item": stored}
-    with patch.object(game, "games_table", table):
-        response = game._handle_put(operator_event({"gameId": "ABCDEF", "playMode": "mobile", "joinChannel": "web"}))
+    with patch.object(resources, "games_table", table):
+        response = event_update.update(operator_event({"gameId": "ABCDEF", "playMode": "mobile", "joinChannel": "web"}))
     assert response["statusCode"] == 200
     assert table.update_item.call_count == 1
     write = table.update_item.call_args.kwargs
-    assert write["UpdateExpression"] == "SET playMode = :pm, joinChannel = :jc, updatedAt = :u"
+    assert "playMode = :pm, joinChannel = :jc" in write["UpdateExpression"]
     values = write["ExpressionAttributeValues"]
     assert (values[":pm"], values[":jc"]) == ("mobile", "web")
     assert "ownerUserId = :owner" in write["ConditionExpression"]
@@ -234,14 +236,14 @@ def test_put_persists_both_fields_in_one_conditional_write():
 def test_put_channel_only_on_legacy_game_persists_both():
     table = MagicMock()
     table.get_item.return_value = {"Item": {"gameId": "ABCDEF", "gameType": "T1MER", "ownerUserId": "owner"}}
-    with patch.object(game, "games_table", table):
-        assert game._handle_put(operator_event({"gameId": "ABCDEF", "joinChannel": "web"}))["statusCode"] == 200
+    with patch.object(resources, "games_table", table):
+        assert event_update.update(operator_event({"gameId": "ABCDEF", "joinChannel": "web"}))["statusCode"] == 200
     values = table.update_item.call_args.kwargs["ExpressionAttributeValues"]
     assert (values[":pm"], values[":jc"]) == ("mobile", "web")
 
 
 @pytest.mark.parametrize("meta,updates", [
-    ({"gameType": "L3TRAS"}, {"joinChannel": "instagram", "isActive": False}),
+    ({"gameType": "LETRAS"}, {"joinChannel": "instagram", "isActive": False}),
     ({"gameType": "STACK", "type": {"STACK": deepcopy(DEFAULT_CONFIG)}},
      {"playMode": "master", "settings": {"stack": {"initialSpeed": 3}}}),
     ({"gameType": "EMPAREJA2"}, {"playMode": "phone", "participantFields": {"email": {"required": True}}}),
@@ -250,8 +252,8 @@ def test_put_channel_only_on_legacy_game_persists_both():
 def test_put_invalid_access_rejected_before_any_write(meta, updates):
     table = MagicMock()
     table.get_item.return_value = {"Item": {"gameId": "ABCDEF", "ownerUserId": "owner", **meta}}
-    with patch.object(game, "games_table", table):
-        response = game._handle_put(operator_event({"gameId": "ABCDEF", **updates}))
+    with patch.object(resources, "games_table", table):
+        response = event_update.update(operator_event({"gameId": "ABCDEF", **updates}))
     assert response["statusCode"] == 400
     table.update_item.assert_not_called()
 
@@ -268,8 +270,8 @@ def test_put_rejects_explicit_unsupported_access_values(access):
     table.get_item.return_value = {"Item": {
         "gameId": "ABCDEF", "gameType": "EMPAREJA2", "ownerUserId": "owner",
     }}
-    with patch.object(game, "games_table", table):
-        response = game._handle_put(operator_event({"gameId": "ABCDEF", **access}))
+    with patch.object(resources, "games_table", table):
+        response = event_update.update(operator_event({"gameId": "ABCDEF", **access}))
     assert response["statusCode"] == 400
     table.update_item.assert_not_called()
 
@@ -291,47 +293,26 @@ def ig_player(gt="T1MER", **extra):
 
 
 def post_event(path, body):
-    return {"rawPath": path, "requestContext": {"http": {"method": "POST"}},
-            "body": json.dumps(body)}
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    token = body.pop("playerToken", "")
+    return {"rawPath": path, "requestContext": {"http": {"method": "GET" if path.endswith("/me") else "POST"}},
+            "headers": {"authorization": "Bearer " + token}, "body": json.dumps(body)}
 
 
 def test_post_player_supports_session_recovery_without_query_credentials():
     table = MagicMock()
     table.get_item.return_value = {"Item": ig_player()}
     token = issue_player_token("ABCDEF", 7, ACCESS_SECRET)
-    with patch.object(public_mod, "PLAYER_TOKEN_SECRET", ACCESS_SECRET), \
-         patch.object(public_mod, "gp_table", table), \
-         patch.object(public_mod, "_get_game", return_value=mobile_meta()):
-        result = public_mod.lambda_handler(post_event("/v1/public/player", {
+    with patch.object(participants, "PLAYER_TOKEN_SECRET", ACCESS_SECRET), \
+         patch.object(participants, "gp_table", table), \
+         patch.object(participants, "get_game", return_value=mobile_meta()):
+        result = public_mod.lambda_handler(post_event("/v2/public/events/ABCDEF/me", {
             "gameId": "ABCDEF", "playerToken": token}), None)
     assert result["statusCode"] == 200
     assert json.loads(result["body"])["assignment"]["playerId"] == 7
 
 
 def test_personal_access_endpoint_is_removed():
-    result = public_mod.lambda_handler(post_event("/v1/public/access", {
+    result = public_mod.lambda_handler(post_event("/v2/public/access", {
         "gameId": "ABCDEF", "accessToken": "retired-token",
     }), None)
     assert result["statusCode"] == 404
@@ -342,8 +323,8 @@ def test_personal_access_endpoint_is_removed():
     {"source": "instagram", "game_id": "ABCDEF", "psid": "psid7"},
 ])
 def test_assignment_rejects_non_web_enrollment(payload):
-    with patch.object(assign_mod, "_put_player") as create:
-        result = assign_mod.lambda_handler(payload, None)
+    with patch.object(assign_mod, "_put_verified_player") as create:
+        result = assign_mod.enroll(payload)
     assert result == {"ok": False, "reason": "unsupported_source"}
     create.assert_not_called()
 
@@ -355,21 +336,20 @@ def test_assignment_rejects_non_web_enrollment(payload):
 def test_instagram_quiz_events_are_disconnected(kind, event):
     with patch.object(quiz.gp_table, "update_item") as update:
         result = quiz.lambda_handler(event, None)
-    assert result == {"ok": True, "ignored": True}
+    assert result["statusCode"] == 404
     update.assert_not_called()
 
 
 def test_stored_master_mode_still_allows_mobile_gameplay_actions():
     token = issue_player_token("ABCDEF", 7, ACCESS_SECRET)
-    with patch.object(public_mod, "PLAYER_TOKEN_SECRET", ACCESS_SECRET), \
-         patch.object(public_mod, "VALIDATE_LAMBDA", "validate"), \
-         patch.object(public_mod, "SCORE_LAMBDA", "score"), \
-         patch.object(public_mod, "_get_player", return_value=ig_player()), \
-         patch.object(public_mod, "_get_game", return_value=mobile_meta(playMode="master")), \
-         patch.object(public_mod, "_invoke_validate", return_value={"ok": True}) as validate, \
-         patch.object(public_mod, "_invoke_score_store", return_value={"ok": True}) as score:
+    with patch.object(participants, "PLAYER_TOKEN_SECRET", ACCESS_SECRET), \
+         patch.object(participants, "get_player", return_value=ig_player()), \
+         patch.object(participants, "get_game", return_value=mobile_meta(playMode="master")) as get_game, \
+         patch.object(validation, "validate", return_value={"ok": True}) as validate, \
+         patch.object(scoring, "submit", return_value={"ok": True}) as score:
         for path, extra in [("validate", {"codes": ["1234", "4321"]}), ("score", {"timer": "10.0", "score": 0})]:
-            result = public_mod.lambda_handler(post_event(f"/v1/public/{path}", {
+            get_game.return_value = mobile_meta("EMPAREJA2" if path == "validate" else "T1MER", playMode="master")
+            result = public_mod.lambda_handler(post_event(f"/v2/public/events/ABCDEF/me/play/{path}", {
                 "gameId": "ABCDEF", "playerToken": token, **extra}), None)
             assert result["statusCode"] == 200
     validate.assert_called_once()
@@ -382,10 +362,10 @@ def test_stored_master_mode_still_allows_mobile_gameplay_actions():
 @pytest.mark.parametrize("jc", ["instagram", "web"])
 def test_public_metadata_normalizes_legacy_access_and_uses_web_join_target(gt, jc):
     meta = mobile_meta(gt, joinChannel=jc, type={"STACK": deepcopy(DEFAULT_CONFIG)})
-    with patch.object(public_mod, "_get_game", return_value=meta), \
-         patch.object(public_mod, "_t1mer_ranking", return_value=[]), \
-         patch.object(public_mod, "stack_ranking", return_value={"results": []}):
-        response = public_mod._handle_get_game({"queryStringParameters": {"gameId": "ABCDEF"}})
+    with patch.object(participants, "get_game", return_value=meta), \
+         patch.object(overview, "_t1mer_ranking", return_value=[]), \
+         patch.object(overview, "stack_ranking", return_value={"results": []}):
+        response = overview.get_game_info({"queryStringParameters": {"gameId": "ABCDEF"}})
     assert response["statusCode"] == 200
     data = json.loads(response["body"])
     assert data["playMode"] == "mobile" and data["joinChannel"] == "web"
@@ -399,13 +379,10 @@ def test_web_registration_normalizes_old_game_modes(gt, pm, verified_web_assignm
     with patch.object(assign_mod, "_get_game_meta", return_value={
             **mobile_meta(gt, playMode=pm, joinChannel="web"), "ownerUserId": "owner",
     }), \
-         patch.object(assign_mod, "_find_existing_player_by_email", return_value=None), \
-         patch.object(assign_mod, "_ensure_game_counters"), \
-         patch.object(assign_mod, "_reserve_player_slot", return_value=True), \
-         patch.object(assign_mod, "_get_last_player_id", return_value=6), \
-         patch.object(assign_mod, "_put_player") as create, \
-         patch.object(assign_mod, "ASSIGNERS", {
-             gt: lambda ctx: {"type": player["type"]}}):
+         patch.object(assign_mod, "_find_verified_player", return_value=None), \
+         patch.object(assign_mod.event_runtime, "read", return_value={"lastPlayerId": 6}), \
+         patch.object(assign_mod, "_put_verified_player", return_value="created") as create, \
+         patch.dict(assign_mod.GAMES, {gt: replace(assign_mod.GAMES[gt], assign=lambda ctx: {"type": player["type"]})}):
         result = assign_mod._handle_web_assign({
             "source": "web", "game_id": "ABCDEF", "email": "player@example.test", "username": "Player",
             "phone": "+34612345678",
@@ -415,5 +392,5 @@ def test_web_registration_normalizes_old_game_modes(gt, pm, verified_web_assignm
     assert result["assignment"]["playerId"] == 7
     assert result["playerToken"]
     create.assert_called_once()
-    assert create.call_args.args[0]["username"] == "Player"
-    assert "instagramPSID" not in create.call_args.args[0]
+    assert create.call_args.args[2]["username"] == "Player"
+    assert "instagramPSID" not in create.call_args.args[2]

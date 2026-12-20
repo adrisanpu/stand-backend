@@ -1,17 +1,15 @@
 """Supported games use mobile gameplay and web enrollment exclusively."""
 
+from stand_common.game_runtime.registry import GAMES
+
 PLAY_MODES = ("mobile",)
 JOIN_CHANNELS = ("web",)
+DISTANCE_GAMES = frozenset(name for name, game in GAMES.items() if "distance" in game.evidence)
+ATTEMPT_GAMES = frozenset(name for name, game in GAMES.items() if game.evidence)
+RANKING_GAMES = frozenset(name for name, game in GAMES.items() if game.score)
+KIVLY_GAMES = frozenset(name for name, game in GAMES.items() if game.kivly)
 
 _MOBILE_WEB = {"playModes": PLAY_MODES, "joinChannels": JOIN_CHANNELS}
-GAME_ACCESS_CAPABILITIES = {
-    game_type: _MOBILE_WEB
-    for game_type in (
-        "EMPAREJA2", "T1MER", "STACK", "BASKET", "L3TRAS", "RULET4", "CUPIDO",
-        "SEMAFORO", "INFOCARDS", "IMPOSTOR",
-    )
-}
-_DEFAULT_CAPABILITIES = _MOBILE_WEB
 
 
 class GameAccessError(ValueError):
@@ -19,19 +17,13 @@ class GameAccessError(ValueError):
 
 
 def capabilities(game_type: str) -> dict:
-    return GAME_ACCESS_CAPABILITIES.get((game_type or "").upper(), _DEFAULT_CAPABILITIES)
+    if (game_type or "").upper() not in GAMES:
+        raise GameAccessError("UnsupportedGameType")
+    return _MOBILE_WEB
 
 
 def _norm(value):
     return value.strip().lower() if isinstance(value, str) else value
-
-
-def _legacy_channel(game_type: str) -> str:
-    return "web"
-
-
-def _legacy_mode(game_type: str, join_channel: str) -> str:
-    return "mobile"
 
 
 def resolve_game_access(item: dict | None) -> dict:

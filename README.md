@@ -18,7 +18,33 @@ flowchart LR
 ```
 
 Las funciones comparten utilidades en `layers/stand_common/`. La plataforma
-valida la sesión y guarda resultados y estados de premios.
+valida la sesión y guarda resultados y estados de premios; las escenas de los juegos desacoplados no reciben tokens
+ni acceden directamente a la API.
+
+El [mapa de las 13 Lambda](docs/LAMBDA_ARCHITECTURE.md) detalla los módulos de
+administración y móvil, el registro de juegos y la recuperación de trabajos.
+Para sustituir v1, seguir la [guía de migración y reversión](docs/MIGRATION_V2.md)
+antes de publicar backend o frontend.
+
+### CROSS · API v2
+
+`settings.cross` permite cambiar `character` y `scenario` por separado
+(por defecto `sudorin` y `barcelona`, `configVersion: "1"`).
+`GET /v2/events/{id}/configuration` devuelve los tres campos en `configuration`;
+la lectura pública los expone en `crossConfig` y `type.CROSS`.
+
+Como DRIVE, usa `POST /v2/public/events/{id}/me/attempts` y
+`POST /v2/public/events/{id}/me/attempts/{attemptId}/finish` con Bearer. Reutilizar
+`attemptId` en reintentos. El inicio fija `configSnapshot`, recuperable en
+`assignment.attempt.configSnapshot`. El final acepta `distance` en metros
+enteros (0–1 000 000) y `reason`: `collision`, `lag` o `interrupted`.
+No hay simulación en servidor: tras una interrupción se reconcilia al volver,
+sin abrir otro intento ni saltarse el cierre del evento.
+
+Los premios usan las reglas comunes. En `rewardSummary.awards` o `nativePrizes`
+solo cuentan como victoria los IDs de Stand `available`/`delivered` o de
+Kivly `confirmed`. La cola, los errores y la conexión pendiente no confirman
+entrega. Deduplicar por ID de adjudicación, no por `prizeOutcome`.
 
 ## Desarrollo local
 
@@ -45,22 +71,24 @@ tests locales no verifican servicios externos ni despliegan recursos.
 | `src/` | Implementación de las Lambda |
 | `layers/stand_common/python/` | Utilidades y dependencias compartidas |
 | `tests/` | Pruebas automatizadas |
-| `scripts/` | Comprobaciones y migraciones explícitas |
+| `scripts/` | Comprobaciones y utilidades operativas |
 
 ## Contratos y despliegue
 
 - La configuración específica de un juego se almacena en `type.<GAME_TYPE>`;
   reutiliza los helpers de `stand_common` y los contratos existentes.
-- El registro web verifica el correo y aplica las reglas de datos de
-  participante de esta versión y sus integraciones.
-- La ruleta de esta rama usa **RULET4**. El cambio a RULETA está en desarrollo
-  y requiere una migración coordinada antes de utilizarse en esta rama.
+- El registro web verifica el correo. Los demás campos dependen de la
+  configuración del evento y de las integraciones activas.
+- **RULETA sustituye a RULET4** en el código actual. Los datos antiguos pueden
+  requerir una migración coordinada y copia de seguridad; no hay una herramienta
+  de migración puntual incluida ni se ejecuta automáticamente.
 - El cierre de un evento y la entrega de premios pueden ser asíncronos. Un
   premio asignado, un correo aceptado y un premio recogido son estados distintos.
 
 `dev` y producción usan recursos separados; comprueba siempre la versión
 desplegada antes de integrar cambios de frontend. El workflow de backend prueba
-las PR hacia `dev` y `main`, y despliega dev al recibir un push a `dev`.
+las PR hacia `dev` y `main`, y solo despliega un push a `dev` si la variable
+de Actions `STAND_V2_READY` vale `true`.
 **Un despliegue, migración o cambio en datos reales requiere autorización.**
 
 ## Guías
@@ -68,6 +96,7 @@ las PR hacia `dev` y `main`, y despliega dev al recibir un push a `dev`.
 - [Entorno de desarrollo y despliegue](docs/DEV_ENVIRONMENT.md)
 - [Flujo de trabajo y ramas](docs/DEVELOPMENT_WORKFLOW.md)
 - [Configuración del correo](docs/EMAIL_SETUP.md)
+- [Integración con Instagram](docs/INSTAGRAM_INTEGRATION.md)
 - [Integración Kivly](docs/KIVLY_INTEGRATION.md)
 - [BASKET](docs/BASKET.md)
 - [Referencia histórica de contratos y migraciones](PROJECT_REFERENCE.md):

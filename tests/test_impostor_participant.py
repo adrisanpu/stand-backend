@@ -5,7 +5,9 @@ from unittest.mock import patch
 import pytest
 
 from stand_common.utils import issue_player_token
-from tests.test_public_web import public_mod, SECRET
+from tests.test_public_web import SECRET
+
+from participant_api import participants, player_api
 
 
 def _meta(**blob):
@@ -27,9 +29,9 @@ ROUND = {
 
 def _get_player_state(meta, player_id):
     token = issue_player_token("G1", player_id, SECRET)
-    with patch.object(public_mod, "_get_game", return_value=meta), \
-         patch.object(public_mod, "_get_player", side_effect=lambda _g, pid: PLAYERS.get(int(pid))):
-        response = public_mod._handle_get_player({
+    with patch.object(participants, "get_game", return_value=meta), \
+         patch.object(participants, "get_player", side_effect=lambda _g, pid: PLAYERS.get(int(pid))):
+        response = player_api.get_player_state({
             "requestContext": {"http": {"method": "POST"}},
             "body": json.dumps({"gameId": "G1", "playerToken": token}),
         })

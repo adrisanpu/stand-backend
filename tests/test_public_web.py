@@ -1,3 +1,4 @@
+from stand_common.game_runtime import enrollment, scoring, validation
 """Tests for participant tokens and public web join helpers."""
 import importlib.util
 import json
@@ -6,6 +7,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+from participant_api import gameplay, overview, participants, photos, player_api, public_catalog, reward_api
 
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT / "layers" / "stand_common" / "python"))
@@ -23,15 +26,9 @@ from stand_common.utils import (  # noqa: E402
     OPTIONAL_PARTICIPANT_FIELDS,
 )
 
-ASSIGN_DIR = ROOT / "src" / "stand_prod_game_fn_assign"
-sys.path.insert(0, str(ASSIGN_DIR))
-ASSIGN_PATH = ASSIGN_DIR / "lambda_function.py"
-_spec = importlib.util.spec_from_file_location("assign_lambda", ASSIGN_PATH)
-assign_mod = importlib.util.module_from_spec(_spec)
-assert _spec.loader is not None
-_spec.loader.exec_module(assign_mod)
+from stand_common.game_runtime import enrollment as assign_mod
 
-PUBLIC_DIR = ROOT / "src" / "stand_prod_game_fn_public"
+PUBLIC_DIR = ROOT / "src" / "participant_api"
 sys.path.insert(0, str(PUBLIC_DIR))
 PUBLIC_PATH = PUBLIC_DIR / "lambda_function.py"
 _pspec = importlib.util.spec_from_file_location("public_lambda", PUBLIC_PATH)
@@ -42,31 +39,45 @@ with patch("boto3.resource"), patch("boto3.client"):
     _pspec.loader.exec_module(public_mod)
 
 SECRET = "test-secret"
-public_mod.PLAYER_TOKEN_SECRET = SECRET
+participants.PLAYER_TOKEN_SECRET = SECRET
+
+
+@pytest.mark.parametrize("method,path,status,error", [
+    ("GET", "/prod/v2/public/events/ABC123/me", 401, "MissingPlayerToken"),
+    ("GET", "/v2/public/me", 401, "MissingPlayerToken"),
+    ("POST", "/prod/v2/public/events/ABC123/me/play/score", 401, "MissingPlayerToken"),
+    ("GET", "/v2/public/score", 404, "NotFound"),
+    ("POST", "/v2/public/access", 404, "NotFound"),
+])
+def test_public_route_contract_before_data_access(method, path, status, error):
+    event = {"requestContext": {"http": {"path": path, "method": method}}}
+    response = public_mod.lambda_handler(event, None)
+    assert response["statusCode"] == status
+    assert json.loads(response["body"])["error"] == error
 
 
 def test_stand_wallet_pass_endpoint_is_disabled_by_default(monkeypatch):
     monkeypatch.delenv("STAND_WALLET_PASSES_ENABLED", raising=False)
     client = MagicMock()
-    monkeypatch.setattr(public_mod.boto3, "client", client)
+    monkeypatch.setattr(participants.boto3, "client", client)
 
-    response = public_mod._handle_wallet_pass({"queryStringParameters": {}})
+    response = reward_api.wallet_pass({"queryStringParameters": {}})
 
     assert response["statusCode"] == 503
     assert json.loads(response["body"]) == {"ok": False, "error": "WalletPassUnavailable"}
     client.assert_not_called()
 
 
-@pytest.mark.parametrize("game_type", ["L3TRAS", "SEMAFORO", "CUPIDO", "INFOCARDS"])
+@pytest.mark.parametrize("game_type", ["LETRAS"])
 def test_mobile_games_cannot_reach_legacy_validator_or_expose_private_records(game_type, monkeypatch):
     game_id = "ABC123"
-    monkeypatch.setattr(public_mod, "VALIDATE_LAMBDA", "validator")
-    monkeypatch.setattr(public_mod, "_get_game", lambda _: {
+
+    monkeypatch.setattr(participants, "get_game", lambda _: {
         "gameId": game_id, "gameType": game_type, "isActive": True,
     })
     invoke = MagicMock(return_value={"players": [{"email": "private", "type": {"quizAnswers": {"q2": "secret"}}}]})
-    monkeypatch.setattr(public_mod, "_invoke_validate", invoke)
-    result = public_mod._handle_validate({"body": json.dumps({
+    monkeypatch.setattr(validation, "validate", invoke)
+    result = gameplay.validate({"body": json.dumps({
         "gameId": game_id, "playerToken": issue_player_token(game_id, 1, SECRET),
         "codes": ["1234", "5678"],
     })})
@@ -75,30 +86,20 @@ def test_mobile_games_cannot_reach_legacy_validator_or_expose_private_records(ga
     invoke.assert_not_called()
 
 
-def test_infocards_participant_read_requires_a_valid_player_token(monkeypatch):
-    read = MagicMock()
-    monkeypatch.setattr(public_mod.mobile_gameplay, "assignment", read)
-    result = public_mod._handle_get_player({"httpMethod": "POST", "body": json.dumps({
-        "gameId": "ABC123", "playerToken": "invalid",
-    })})
-    assert result["statusCode"] == 403
-    read.assert_not_called()
-
-
 @pytest.fixture
 def photo_game(monkeypatch):
-    monkeypatch.setattr(public_mod, "_get_game", lambda _: {
+    monkeypatch.setattr(participants, "get_game", lambda _: {
         "gameType": "STACK", "participantFields": {"profilePhoto": {"enabled": True}},
     })
 
 
 def test_photo_upload_is_rejected_when_the_game_does_not_request_photos(monkeypatch):
     monkeypatch.setenv("USER_MEDIA_BUCKET", "media")
-    monkeypatch.setattr(public_mod, "_get_game", lambda _: {"gameType": "STACK"})
+    monkeypatch.setattr(participants, "get_game", lambda _: {"gameType": "STACK"})
     token = issue_player_token("ABC123", 7, SECRET)
-    with patch.object(public_mod, "_get_player", return_value={"playerId": 7}), \
-         patch.object(public_mod.boto3, "client") as client:
-        response = public_mod._handle_player_photo({"body": json.dumps({
+    with patch.object(participants, "get_player", return_value={"playerId": 7}), \
+         patch.object(participants.boto3, "client") as client:
+        response = photos.handle({"body": json.dumps({
             "action": "upload-url", "playerToken": token, "contentType": "image/png", "sizeBytes": 10,
         })})
     assert response["statusCode"] == 400
@@ -110,8 +111,8 @@ def test_photo_upload_is_rejected_when_the_game_does_not_request_photos(monkeypa
 def test_deleted_or_deleting_events_are_not_publicly_resolved(marker):
     table = MagicMock()
     table.get_item.return_value = {"Item": {"gameId": "ABC123", marker: "2026-01-01T00:00:00Z", "isActive": False}}
-    with patch.object(public_mod, "games_table", table):
-        assert public_mod._get_game("ABC123") is None
+    with patch.object(participants, "games_table", table):
+        assert participants.get_game("ABC123") is None
 
 
 @pytest.mark.parametrize("code", ["K9R4QM", "012345"])
@@ -140,10 +141,10 @@ def test_public_game_exposes_only_selected_owner_logo(selected, key, expected, m
     s3 = MagicMock()
     s3.generate_presigned_url.return_value = "signed:client"
     meta = {"gameId": "ABC123", "gameType": "EMPAREJA2", "ownerUserId": "owner"}
-    with patch.object(public_mod, "_get_game", return_value=meta), \
-         patch.object(public_mod.dynamo_r, "Table", return_value=table), \
-         patch.object(public_mod.boto3, "client", return_value=s3):
-        response = public_mod._handle_get_game({"queryStringParameters": {"gameId": "ABC123"}})
+    with patch.object(participants, "get_game", return_value=meta), \
+         patch.object(participants.dynamo_r, "Table", side_effect=lambda name: table if name == "users" else MagicMock(get_item=lambda **_: {})), \
+         patch.object(participants.boto3, "client", return_value=s3):
+        response = overview.get_game_info({"queryStringParameters": {"gameId": "ABC123"}})
     assert response["statusCode"] == 200
     payload = json.loads(response["body"])
     assert payload["clientLogoUrl"] == expected
@@ -164,19 +165,19 @@ def test_public_stack_game_exposes_only_the_selected_reward_name(monkeypatch):
         "gameId": "ABC123", "gameType": "STACK", "ownerUserId": "owner",
         "kivlyReward": {"id": "private-reward-id", "name": "Coffee", "locationId": "location"},
     }
-    monkeypatch.setattr(public_mod, "_get_game", lambda *_: meta)
-    monkeypatch.setattr(public_mod.kivly_registration, "game_settings", lambda *_: {
+    monkeypatch.setattr(participants, "get_game", lambda *_: meta)
+    monkeypatch.setattr(participants.kivly_registration, "game_settings", lambda *_: {
         "enabled": True, "clubName": "Club", "privacyUrl": "https://club.test/privacy",
         "termsUrl": "https://club.test/terms", "consentVersion": "version",
     })
-    monkeypatch.setattr(public_mod.kivly_registration, "connection", lambda *_: {"locationId": "location"})
-    monkeypatch.setattr(public_mod, "stack_game_config", lambda *_: {})
-    monkeypatch.setattr(public_mod, "stack_ranking", lambda *_args, **_kwargs: {"results": []})
-    monkeypatch.setattr(public_mod, "_client_appearance", lambda *_: {
+    monkeypatch.setattr(participants.kivly_registration, "connection", lambda *_: {"locationId": "location"})
+    monkeypatch.setattr(overview, "stack_game_config", lambda *_: {})
+    monkeypatch.setattr(overview, "stack_ranking", lambda *_args, **_kwargs: {"results": []})
+    monkeypatch.setattr(overview, "_client_appearance", lambda *_: {
         "clientLogoUrl": None, "appearance": {"colors": None, "themeMode": "dark"},
     })
 
-    response = public_mod._handle_get_game({"queryStringParameters": {"gameId": "ABC123"}})
+    response = overview.get_game_info({"queryStringParameters": {"gameId": "ABC123"}})
 
     assert response["statusCode"] == 200
     payload = json.loads(response["body"])
@@ -186,8 +187,8 @@ def test_public_stack_game_exposes_only_the_selected_reward_name(monkeypatch):
 
 def test_public_logo_without_owner_does_not_read_users(monkeypatch):
     monkeypatch.setenv("USER_MEDIA_BUCKET", "media")
-    with patch.object(public_mod.dynamo_r, "Table") as table:
-        assert public_mod._client_appearance({}) == {
+    with patch.object(participants.dynamo_r, "Table") as table:
+        assert overview._client_appearance({}) == {
             "clientLogoUrl": None, "appearance": {"colors": None, "themeMode": "dark"},
         }
     table.assert_not_called()
@@ -196,20 +197,22 @@ def test_public_logo_without_owner_does_not_read_users(monkeypatch):
 def test_public_game_hides_legacy_instagram_registration_field():
     meta = {
         "gameId": "ABC123",
-        "gameType": "OTHER",
+        "gameType": "T1MER",
         "participantFields": {
             "email": {"required": False},
             "instagram": {"required": True},
             "phone": {"required": True},
         },
     }
-    with patch.object(public_mod, "_get_game", return_value=meta):
-        response = public_mod._handle_get_game({"queryStringParameters": {"gameId": "ABC123"}})
+    with patch.object(participants, "get_game", return_value=meta):
+        response = overview.get_game_info({"queryStringParameters": {"gameId": "ABC123"}})
     assert response["statusCode"] == 200
     assert json.loads(response["body"])["participantFields"] == {
         "email": {"required": True},
         "phone": {"required": True, "enabled": True},
-        "profilePhoto": {"enabled": False}, **{name: {"enabled": False} for name in OPTIONAL_PARTICIPANT_FIELDS},
+        "profilePhoto": {"enabled": False},
+        **{name: {"enabled": False, **({"required": False} if name != "jobTitle" else {})}
+           for name in OPTIONAL_PARTICIPANT_FIELDS},
     }
 
 
@@ -220,8 +223,8 @@ def test_public_player_display_ignores_legacy_instagram_values():
         "instagramUsername": "@legacy",
         "instagramProfilePicUrl": "https://example.invalid/legacy.png",
     }
-    assert public_mod._player_display_label(player) == "Web player"
-    assert public_mod._player_profile_pic_url(player) is None
+    assert participants.player_display_label(player) == "Web player"
+    assert participants.player_profile_pic_url(player) is None
 
 
 def test_public_appearance_uses_owner_colors_and_logo(monkeypatch):
@@ -235,9 +238,9 @@ def test_public_appearance_uses_owner_colors_and_logo(monkeypatch):
     }}}
     s3 = MagicMock()
     s3.generate_presigned_url.return_value = "signed:custom"
-    with patch.object(public_mod.dynamo_r, "Table", return_value=table), \
-         patch.object(public_mod.boto3, "client", return_value=s3):
-        result = public_mod._client_appearance({"ownerUserId": "owner"})
+    with patch.object(participants.dynamo_r, "Table", return_value=table), \
+         patch.object(participants.boto3, "client", return_value=s3):
+        result = overview._client_appearance({"ownerUserId": "owner"})
     assert result == {"clientLogoUrl": "signed:custom", "appearance": appearance}
 
 
@@ -252,13 +255,13 @@ def test_public_game_adds_signed_prize_catalog_at_top_level(monkeypatch):
     }
     s3 = MagicMock()
     s3.generate_presigned_url.return_value = "signed:prize"
-    with patch.object(public_mod, "_get_game", return_value=meta), \
-         patch.object(public_mod, "_client_appearance", return_value={
+    with patch.object(participants, "get_game", return_value=meta), \
+         patch.object(overview, "_client_appearance", return_value={
              "clientLogoUrl": None, "appearance": {"colors": None, "themeMode": "dark"},
          }), \
-         patch.object(public_mod, "_t1mer_ranking", return_value=[]), \
-         patch.object(public_mod.boto3, "client", return_value=s3):
-        response = public_mod._handle_get_game({"queryStringParameters": {"gameId": "ABC123"}})
+         patch.object(overview, "_t1mer_ranking", return_value=[]), \
+         patch.object(participants.boto3, "client", return_value=s3):
+        response = overview.get_game_info({"queryStringParameters": {"gameId": "ABC123"}})
     payload = json.loads(response["body"])
     assert response["statusCode"] == 200
     assert payload["prizeCatalog"]["ranking"]["imageUrl"] == "signed:prize"
@@ -290,10 +293,10 @@ def test_public_game_resolves_shared_prize_catalog_image(monkeypatch):
     }}
     s3 = MagicMock()
     s3.generate_presigned_url.return_value = "signed:shared-gift"
-    with patch.object(public_mod, "_get_game", return_value=meta), \
-         patch.object(public_mod.dynamo_r, "Table", return_value=users), \
-         patch.object(public_mod.boto3, "client", return_value=s3):
-        response = public_mod._handle_get_game({"queryStringParameters": {"gameId": "ABC123"}})
+    with patch.object(participants, "get_game", return_value=meta), \
+         patch.object(participants.dynamo_r, "Table", side_effect=lambda name: users if name == "users" else MagicMock(get_item=lambda **_: {})), \
+         patch.object(participants.boto3, "client", return_value=s3):
+        response = overview.get_game_info({"queryStringParameters": {"gameId": "ABC123"}})
 
     assert response["statusCode"] == 200
     prize = json.loads(response["body"])["prizeCatalog"]["validation"]
@@ -329,10 +332,10 @@ def test_player_response_adds_catalog_and_keeps_won_raffle_prize(monkeypatch):
     token = issue_player_token(game_id, 7, SECRET)
     s3 = MagicMock()
     s3.generate_presigned_url.side_effect = ["signed:validation", "signed:raffle"]
-    with patch.object(public_mod, "_get_player", return_value=player), \
-         patch.object(public_mod, "_get_game", return_value=meta), \
-         patch.object(public_mod.boto3, "client", return_value=s3):
-        response = public_mod._handle_get_player({
+    with patch.object(participants, "get_player", return_value=player), \
+         patch.object(participants, "get_game", return_value=meta), \
+         patch.object(participants.boto3, "client", return_value=s3):
+        response = player_api.get_player_state({
             "requestContext": {"http": {"method": "POST"}},
             "body": json.dumps({"gameId": game_id, "playerToken": token}),
         })
@@ -356,9 +359,9 @@ def test_mobile_player_game_types_return_configured_catalog(game_type, slot, mon
         "ownerUserId": "owner",
         "prizeCatalog": {slot: {"name": "Gift", "limit": None, "imageKey": None}},
     }
-    with patch.object(public_mod, "stack_public_assignment", return_value={}), \
-         patch.object(public_mod, "_t1mer_ranking", return_value=[]):
-        response = public_mod._player_response(meta, {"playerId": 1}, "ABC123", 1, "token")
+    with patch.object(player_api, "stack_public_assignment", return_value={}), \
+         patch.object(overview, "_t1mer_ranking", return_value=[]):
+        response = player_api._player_response(meta, {"playerId": 1}, "ABC123", 1, "token")
     payload = json.loads(response["body"])
     assert response["statusCode"] == 200
     assert payload["prizeCatalog"][slot]["imageUrl"] is None
@@ -367,9 +370,9 @@ def test_mobile_player_game_types_return_configured_catalog(game_type, slot, mon
 def test_legacy_player_response_omits_prize_catalog():
     player = {"playerId": 7, "validated": True, "type": {"EMPAREJA2": {}}}
     token = issue_player_token("ABC123", 7, SECRET)
-    with patch.object(public_mod, "_get_player", return_value=player), \
-         patch.object(public_mod, "_get_game", return_value={"gameType": "EMPAREJA2"}):
-        response = public_mod._handle_get_player({
+    with patch.object(participants, "get_player", return_value=player), \
+         patch.object(participants, "get_game", return_value={"gameType": "EMPAREJA2"}):
+        response = player_api.get_player_state({
             "requestContext": {"http": {"method": "POST"}},
             "body": json.dumps({"gameId": "ABC123", "playerToken": token}),
         })
@@ -383,16 +386,16 @@ def test_all_mobile_games_publish_owner_appearance(game_type):
         "colors": {"primary": "#ff0000", "accent": "#00ff00"}, "themeMode": "dark",
     }}
     slot = "validation" if game_type == "EMPAREJA2" else "ranking"
-    with patch.object(public_mod, "_get_game", return_value={
+    with patch.object(participants, "get_game", return_value={
              "gameId": "ABC123",
              "gameType": game_type,
              "prizeCatalog": {slot: {"name": "Gift", "limit": None, "imageKey": None}},
          }), \
-         patch.object(public_mod, "_client_appearance", return_value=branding), \
-         patch.object(public_mod, "_t1mer_ranking", return_value=[]), \
-         patch.object(public_mod, "stack_game_config", return_value={}), \
-         patch.object(public_mod, "stack_ranking", return_value={"results": []}):
-        response = public_mod._handle_get_game({"queryStringParameters": {"gameId": "ABC123"}})
+         patch.object(overview, "_client_appearance", return_value=branding), \
+         patch.object(overview, "_t1mer_ranking", return_value=[]), \
+         patch.object(overview, "stack_game_config", return_value={}), \
+         patch.object(overview, "stack_ranking", return_value={"results": []}):
+        response = overview.get_game_info({"queryStringParameters": {"gameId": "ABC123"}})
     assert response["statusCode"] == 200
     assert json.loads(response["body"])["appearance"] == branding["appearance"]
     assert json.loads(response["body"])["prizeCatalog"][slot]["imageUrl"] is None
@@ -406,9 +409,9 @@ def test_web_participant_can_request_a_scoped_photo_upload(monkeypatch, photo_ga
         "url": "signed:post",
         "fields": {"key": "players/ABC123/7/profile-photo.png", "policy": "signed"},
     }
-    with patch.object(public_mod, "_get_player", return_value={"playerId": 7}), \
-         patch.object(public_mod.boto3, "client", return_value=s3):
-        response = public_mod._handle_player_photo({"body": json.dumps({
+    with patch.object(participants, "get_player", return_value={"playerId": 7}), \
+         patch.object(participants.boto3, "client", return_value=s3):
+        response = photos.handle({"body": json.dumps({
             "action": "upload-url",
             "playerToken": token,
             "contentType": "image/png",
@@ -440,8 +443,8 @@ def test_web_participant_can_request_a_scoped_photo_upload(monkeypatch, photo_ga
 def test_photo_upload_rejects_unsupported_or_oversized_images(monkeypatch, image_type, size, error, photo_game):
     monkeypatch.setenv("USER_MEDIA_BUCKET", "media")
     token = issue_player_token("ABC123", 7, SECRET)
-    with patch.object(public_mod, "_get_player", return_value={"playerId": 7}):
-        response = public_mod._handle_player_photo({"body": json.dumps({
+    with patch.object(participants, "get_player", return_value={"playerId": 7}):
+        response = photos.handle({"body": json.dumps({
             "action": "upload-url", "playerToken": token,
             "contentType": image_type, "sizeBytes": size,
         })})
@@ -450,8 +453,8 @@ def test_photo_upload_rejects_unsupported_or_oversized_images(monkeypatch, image
 
 
 def test_photo_upload_requires_a_valid_player_token():
-    with patch.object(public_mod, "_get_player") as get_player:
-        response = public_mod._handle_player_photo({"body": json.dumps({
+    with patch.object(participants, "get_player") as get_player:
+        response = photos.handle({"body": json.dumps({
             "action": "upload-url", "playerToken": "invalid",
             "contentType": "image/png", "sizeBytes": 10,
         })})
@@ -469,10 +472,10 @@ def test_photo_completion_validates_image_and_persists_s3_key(monkeypatch, photo
     s3.get_object.return_value = {"Body": MagicMock(read=MagicMock(return_value=b"\x89PNG\r\n\x1a\nxxxx"))}
     s3.generate_presigned_url.return_value = "signed:get"
     update_item = MagicMock()
-    with patch.object(public_mod, "_get_player", return_value={"playerId": 7}), \
-         patch.object(public_mod.boto3, "client", return_value=s3), \
-         patch.object(public_mod.gp_table, "update_item", update_item):
-        response = public_mod._handle_player_photo({"body": json.dumps({
+    with patch.object(participants, "get_player", return_value={"playerId": 7}), \
+         patch.object(participants.boto3, "client", return_value=s3), \
+         patch.object(participants.gp_table, "update_item", update_item):
+        response = photos.handle({"body": json.dumps({
             "action": "complete", "playerToken": token, "photoKey": photo_key,
         })})
 
@@ -495,10 +498,10 @@ def test_photo_completion_rejects_non_image_bytes(monkeypatch, photo_game):
     s3.head_object.return_value = {"ContentType": "image/png", "ContentLength": 12}
     s3.get_object.return_value = {"Body": MagicMock(read=MagicMock(return_value=b"not-an-image"))}
     update_item = MagicMock()
-    with patch.object(public_mod, "_get_player", return_value={"playerId": 7}), \
-         patch.object(public_mod.boto3, "client", return_value=s3), \
-         patch.object(public_mod.gp_table, "update_item", update_item):
-        response = public_mod._handle_player_photo({"body": json.dumps({
+    with patch.object(participants, "get_player", return_value={"playerId": 7}), \
+         patch.object(participants.boto3, "client", return_value=s3), \
+         patch.object(participants.gp_table, "update_item", update_item):
+        response = photos.handle({"body": json.dumps({
             "action": "complete", "playerToken": token, "photoKey": photo_key,
         })})
     assert response["statusCode"] == 400
@@ -515,8 +518,8 @@ def test_player_response_returns_signed_photo_for_play(monkeypatch):
     }
     s3 = MagicMock()
     s3.generate_presigned_url.return_value = "signed:profile-photo"
-    with patch.object(public_mod.boto3, "client", return_value=s3):
-        response = public_mod._player_response(
+    with patch.object(participants.boto3, "client", return_value=s3):
+        response = player_api._player_response(
             {"gameType": "T1MER"}, player, "ABC123", 7, "player-token",
         )
     payload = json.loads(response["body"])
@@ -535,7 +538,7 @@ def test_web_assignment_includes_partner_image(partner):
         "playerId": 7, "validationCode": 1234,
         "type": {"EMPAREJA2": {"characterName": "Alice", "partnerCharacterName": partner}},
     }
-    with patch("assigners.empareja2._character_image_url", side_effect=lambda name: f"signed:{name}") as image:
+    with patch("stand_common.games.empareja2.assignment._character_image_url", side_effect=lambda name: f"signed:{name}") as image:
         result = assign_mod._empareja2_web_assignment(player)
     assert result["characterImageUrl"] == "signed:Alice"
     assert result["partnerCharacterImageUrl"] == ("signed:Bob" if partner else None)
@@ -552,10 +555,10 @@ def test_recovered_empareja2_assignment_includes_partner_image(bucket, monkeypat
     s3 = MagicMock()
     s3.generate_presigned_url.side_effect = lambda operation, **kwargs: f"signed:{kwargs['Params']['Key']}"
     token = issue_player_token("ABC123", 7, SECRET)
-    with patch.object(public_mod, "_get_player", return_value=player), \
-         patch.object(public_mod, "_get_game", return_value={"gameType": "EMPAREJA2"}), \
-         patch.object(public_mod.boto3, "client", return_value=s3):
-        response = public_mod._handle_get_player({
+    with patch.object(participants, "get_player", return_value=player), \
+         patch.object(participants, "get_game", return_value={"gameType": "EMPAREJA2"}), \
+         patch.object(participants.boto3, "client", return_value=s3):
+        response = player_api.get_player_state({
             "requestContext": {"http": {"method": "POST"}},
             "body": json.dumps({"gameId": "ABC123", "playerToken": token}),
         })
@@ -571,11 +574,11 @@ def test_partner_image_signing_failure_keeps_own_image_and_logs(monkeypatch):
     player = {"type": {"EMPAREJA2": {"characterName": "Alice", "partnerCharacterName": "Bob"}}}
     s3 = MagicMock()
     s3.generate_presigned_url.side_effect = ["signed:Alice.png", ValueError("Cannot sign")]
-    with patch.object(public_mod.boto3, "client", return_value=s3), \
-         patch.object(public_mod, "ClientError", RuntimeError), \
-         patch.object(public_mod, "BotoCoreError", RuntimeError), \
-         patch.object(public_mod, "log") as log:
-        result = public_mod._empareja2_assignment_from_player(player)
+    with patch.object(participants.boto3, "client", return_value=s3), \
+         patch.object(player_api, "ClientError", RuntimeError), \
+         patch.object(player_api, "BotoCoreError", RuntimeError), \
+         patch.object(player_api, "log") as log:
+        result = player_api._empareja2_assignment_from_player(player)
     assert result["characterImageUrl"] == "signed:Alice.png"
     assert result["partnerCharacterImageUrl"] is None
     log.assert_called_once_with("character_image_url_error", {"error": "Cannot sign"})
@@ -589,11 +592,11 @@ def test_empareja2_assignment_uses_explicit_keys_even_with_duplicate_names(monke
     }}}
     s3 = MagicMock()
     s3.generate_presigned_url.side_effect = lambda operation, **kwargs: f"signed:{kwargs['Params']['Key']}"
-    with patch.object(public_mod.boto3, "client", return_value=s3):
-        recovered = public_mod._empareja2_assignment_from_player(player)
+    with patch.object(participants.boto3, "client", return_value=s3):
+        recovered = player_api._empareja2_assignment_from_player(player)
     assert recovered["characterImageUrl"] == "signed:custom/a.png"
     assert recovered["partnerCharacterImageUrl"] == "signed:custom/b.png"
-    with patch("assigners.empareja2._character_image_url", side_effect=lambda name, key: f"signed:{key}"):
+    with patch("stand_common.games.empareja2.assignment._character_image_url", side_effect=lambda name, key: f"signed:{key}"):
         assigned = assign_mod._empareja2_web_assignment(player)
     assert assigned["characterImageUrl"] == "signed:custom/a.png"
     assert assigned["partnerCharacterImageUrl"] == "signed:custom/b.png"
@@ -665,15 +668,11 @@ def test_web_assign_game_not_found(mock_meta):
 
 
 @pytest.mark.usefixtures("verified_web_assignment")
-@patch.object(assign_mod, "_find_existing_player_by_email", return_value=None)
+@patch.object(assign_mod, "_find_verified_player", return_value=None)
 @patch.object(assign_mod, "_empareja2_web_assignment", return_value={"characterName": "Alice", "validationCode": 1234, "validated": False})
-@patch.object(assign_mod, "_put_player")
-@patch.object(assign_mod, "_reserve_player_slot", return_value=True)
-@patch.object(assign_mod, "_ensure_game_counters")
-@patch.object(assign_mod, "_get_last_player_id", return_value=0)
-@patch.object(assign_mod, "ASSIGNERS")
 @patch.object(assign_mod, "_get_game_meta")
-def test_web_assign_creates_player(mock_meta, mock_assigners, *_mocks):
+def test_web_assign_creates_player(mock_meta, _projection, _lookup, monkeypatch):
+    from dataclasses import replace
     mock_meta.return_value = {
         "gameId": "ABC123",
         "gameType": "EMPAREJA2",
@@ -685,7 +684,7 @@ def test_web_assign_creates_player(mock_meta, mock_assigners, *_mocks):
     mock_assigner = MagicMock(return_value={
         "type": {"EMPAREJA2": {"characterName": "Alice", "partnerCharacterName": "Bob", "pairGroupId": "1", "characterId": 1}},
     })
-    mock_assigners.get.return_value = mock_assigner
+    monkeypatch.setitem(assign_mod.GAMES, "EMPAREJA2", replace(assign_mod.GAMES["EMPAREJA2"], assign=mock_assigner))
 
     out = assign_mod._handle_web_assign({
         "source": "web",
@@ -701,14 +700,9 @@ def test_web_assign_creates_player(mock_meta, mock_assigners, *_mocks):
 
 
 @pytest.mark.usefixtures("verified_web_assignment")
-@patch.object(assign_mod, "_find_existing_player_by_email", return_value=None)
-@patch.object(assign_mod, "_put_player")
-@patch.object(assign_mod, "_reserve_player_slot", return_value=True)
-@patch.object(assign_mod, "_ensure_game_counters")
-@patch.object(assign_mod, "_get_last_player_id", return_value=0)
-@patch.object(assign_mod, "ASSIGNERS")
+@patch.object(assign_mod, "_find_verified_player", return_value=None)
 @patch.object(assign_mod, "_get_game_meta")
-def test_web_assign_creates_t1mer_player(mock_meta, mock_assigners, *_mocks):
+def test_web_assign_creates_t1mer_player(mock_meta, *_mocks):
     mock_meta.return_value = {
         "gameId": "TMR001",
         "gameType": "T1MER",
@@ -717,7 +711,6 @@ def test_web_assign_creates_t1mer_player(mock_meta, mock_assigners, *_mocks):
         "maxPlayers": 50,
         "participantFields": default_participant_fields("T1MER"),
     }
-    mock_assigners.get.return_value = MagicMock(return_value={"type": {"T1MER": {}}})
 
     out = assign_mod._handle_web_assign({
         "source": "web",
@@ -734,7 +727,7 @@ def test_web_assign_creates_t1mer_player(mock_meta, mock_assigners, *_mocks):
 
 
 @patch.object(assign_mod, "_empareja2_web_assignment", return_value={"characterName": "X", "validationCode": 1234, "validated": False})
-@patch.object(assign_mod, "_find_existing_player_by_email")
+@patch.object(assign_mod, "_find_verified_player")
 @patch.object(assign_mod, "_get_game_meta")
 def test_web_assign_dedup_email(mock_meta, mock_find, mock_assignment, verified_web_assignment):
     mock_meta.return_value = {
@@ -747,6 +740,8 @@ def test_web_assign_dedup_email(mock_meta, mock_find, mock_assignment, verified_
     }
     mock_find.return_value = {
         "playerId": 3,
+        "email": "player@example.com",
+        "username": "Player",
         "validationCode": 1234,
         "validated": False,
         "type": {"EMPAREJA2": {"characterName": "X", "partnerCharacterName": "Y", "characterId": 1, "pairGroupId": "3"}},
@@ -764,31 +759,26 @@ def test_web_assign_dedup_email(mock_meta, mock_find, mock_assignment, verified_
     assert mock_assignment.call_args.args[0]["type"]["EMPAREJA2"]["pairGroupId"] == "3"
 
 
-def test_web_assign_rolls_back_reserved_slot_if_empareja2_configuration_is_invalid(monkeypatch):
+def test_web_assign_never_reserves_if_empareja2_configuration_is_invalid(monkeypatch, verified_web_assignment):
     monkeypatch.setattr(assign_mod, "_get_game_meta", lambda _: {
         "gameId": "ABC123", "gameType": "EMPAREJA2", "ownerUserId": "owner",
         "type": {"EMPAREJA2": {"numPairs": 0}},
     })
-    monkeypatch.setattr(assign_mod, "registration_values", lambda *_: {})
+    monkeypatch.setattr(assign_mod, "registration_values", lambda *_: {"email": "test@example.com"})
+    monkeypatch.setattr(assign_mod, "_find_verified_player", lambda *_: None)
     monkeypatch.setattr(assign_mod.kivly_registration, "ensure_membership", lambda *_: None)
-    monkeypatch.setattr(assign_mod, "_ensure_game_counters", lambda *_: None)
-    monkeypatch.setattr(assign_mod, "_reserve_player_slot", lambda *_: True)
-    monkeypatch.setattr(assign_mod, "_get_last_player_id", lambda *_: 0)
-    rollback = MagicMock()
-    monkeypatch.setattr(assign_mod, "_rollback_player_slot", rollback)
     assigner = MagicMock(side_effect=RuntimeError("EMPAREJA2 numPairs must be a positive integer"))
-    monkeypatch.setitem(assign_mod.ASSIGNERS, "EMPAREJA2", assigner)
+    monkeypatch.setattr(assign_mod, "GAMES", {"EMPAREJA2": MagicMock(assign=assigner)})
 
     with pytest.raises(RuntimeError, match="EMPAREJA2 numPairs"):
         assign_mod._handle_web_assign({"game_id": "ABC123"})
-    rollback.assert_called_once()
-    assert rollback.call_args.args[0] == "ABC123"
+    assign_mod._put_verified_player.assert_not_called()
 
 
 def _redeem_event(prize_token: str) -> dict:
     return {
         "requestContext": {"http": {"method": "POST"}},
-        "rawPath": "/v1/public/redeem",
+        "rawPath": "/v2/public/redeem",
         "body": json.dumps({"prizeToken": prize_token}),
     }
 
@@ -796,13 +786,13 @@ def _redeem_event(prize_token: str) -> dict:
 def _score_event(body: dict) -> dict:
     return {
         "requestContext": {"http": {"method": "POST"}},
-        "rawPath": "/v1/public/score",
+        "rawPath": "/v2/public/score",
         "body": json.dumps(body),
     }
 
 
 def test_public_score_rejects_bad_token():
-    resp = public_mod._handle_score(_score_event({
+    resp = gameplay.score(_score_event({
         "gameId": "ABCDEF",
         "playerToken": "not-a-token",
         "timer": "10.1",
@@ -812,7 +802,7 @@ def test_public_score_rejects_bad_token():
     assert json.loads(resp["body"])["error"] == "InvalidPlayerToken"
 
 
-def test_public_score_happy():
+def test_public_score_happy(monkeypatch):
     mock_games = MagicMock()
     mock_gp = MagicMock()
     mock_games.get_item.return_value = {
@@ -822,21 +812,24 @@ def test_public_score_happy():
         "Item": {"gameId": "ABCDEF", "playerId": 2, "email": "a@b.com"}
     }
     token = issue_player_token("ABCDEF", 2, SECRET)
-    public_mod.SCORE_LAMBDA = "score-fn"
-    with patch.object(public_mod, "games_table", mock_games), \
-         patch.object(public_mod, "gp_table", mock_gp), \
-         patch.object(public_mod, "_invoke_score_store", return_value={"ok": True, "rank": 1, "score": 100}) as mock_inv:
-        resp = public_mod._handle_score(_score_event({
-            "gameId": "ABCDEF",
-            "playerToken": token,
-            "timer": "10.100",
-            "score": 100,
-        }))
+
+    with patch.object(participants, "games_table", mock_games), \
+         patch.object(participants, "gp_table", mock_gp), \
+         patch.object(scoring, "submit", return_value={"ok": True, "rank": 1, "score": 100}) as mock_inv:
+        resp = public_mod.lambda_handler({
+            "requestContext": {"http": {"method": "POST"}},
+            "rawPath": "/v2/public/events/ABCDEF/me/play/score",
+            "headers": {"Authorization": f"Bearer {token}"},
+            "body": json.dumps({"timer": "10.100", "score": 100}),
+        }, None)
     assert resp["statusCode"] == 200
+    mock_games.get_item.assert_called_once()
     body = json.loads(resp["body"])
     assert body["ok"] is True
     assert body["rank"] == 1
-    mock_inv.assert_called_once_with("ABCDEF", 2, "10.100", 100, token)
+    mock_inv.assert_called_once_with(mock_games.get_item.return_value["Item"], {
+        "gameId": "ABCDEF", "playerId": 2, "timer": "10.100", "score": 100,
+    }, mock_gp, participants.dynamo_r)
 
 
 def test_redeem_validation_happy(monkeypatch):
@@ -857,15 +850,16 @@ def test_redeem_validation_happy(monkeypatch):
         }
     }
     token = issue_prize_token("ABC123", 5, "v", SECRET)
-    with patch.object(public_mod, "games_table", mock_games), patch.object(public_mod, "gp_table", mock_gp):
-        resp = public_mod._handle_redeem(_redeem_event(token))
+    with patch.object(participants, "games_table", mock_games), patch.object(participants, "gp_table", mock_gp), \
+            patch.object(participants, "dynamo_r", MagicMock()) as dynamo:
+        resp = reward_api.redeem(_redeem_event(token))
     assert resp["statusCode"] == 200
     body = json.loads(resp["body"])
     assert body["ok"] is True
     assert body["kind"] == "validation"
     assert body["prize"] is None
     assert mock_gp.update_item.call_count == 2
-    transaction = public_mod.dynamo_r.meta.client.transact_write_items.call_args.kwargs["TransactItems"]
+    transaction = dynamo.meta.client.transact_write_items.call_args.kwargs["TransactItems"]
     assert transaction[1]["Update"]["ExpressionAttributeValues"][":d"] is True
 
 
@@ -884,13 +878,87 @@ def test_redeem_already_delivered():
         }
     }
     token = issue_prize_token("ABC123", 5, "v", SECRET)
-    with patch.object(public_mod, "games_table", mock_games), patch.object(public_mod, "gp_table", mock_gp):
-        resp = public_mod._handle_redeem(_redeem_event(token))
+    with patch.object(participants, "games_table", mock_games), patch.object(participants, "gp_table", mock_gp):
+        resp = reward_api.redeem(_redeem_event(token))
     assert resp["statusCode"] == 409
     assert json.loads(resp["body"])["error"] == "AlreadyDelivered"
 
 
 def test_redeem_invalid_token():
-    resp = public_mod._handle_redeem(_redeem_event("not-a-token"))
+    resp = reward_api.redeem(_redeem_event("not-a-token"))
     assert resp["statusCode"] == 400
     assert json.loads(resp["body"])["error"] == "InvalidPrizeToken"
+
+
+def test_public_empareja2_catalog_returns_sanitized_paginated_pairs_with_num_pairs_limit(monkeypatch):
+    monkeypatch.setenv("CHAR_BUCKET", "empareja2-chars-bucket")
+    monkeypatch.setenv("CHAR_URL_TTL", "600")
+    monkeypatch.setattr(participants, "get_game", lambda gid: {
+        "gameId": gid,
+        "gameType": "EMPAREJA2",
+        "isActive": True,
+        "type": {"EMPAREJA2": {"numPairs": 2}},
+    })
+    catalog_items = [
+        {"pk": "EMPAREJA2#CHARACTERS#v1", "sk": "CHAR#0001", "characterId": 1, "pairGroupId": 10, "characterName": "Sol", "imageKey": "chars/sol.png", "secret": "nope"},
+        {"pk": "EMPAREJA2#CHARACTERS#v1", "sk": "CHAR#0002", "characterId": 2, "pairGroupId": 10, "characterName": "Luna", "imageKey": "chars/luna.png"},
+        {"pk": "EMPAREJA2#CHARACTERS#v1", "sk": "CHAR#0003", "characterId": 3, "pairGroupId": 11, "characterName": "Mortadelo", "imageKey": "chars/mort.png"},
+        {"pk": "EMPAREJA2#CHARACTERS#v1", "sk": "CHAR#0004", "characterId": 4, "pairGroupId": 11, "characterName": "Filemón", "imageKey": "chars/file.png"},
+        {"pk": "EMPAREJA2#CHARACTERS#v1", "sk": "CHAR#0005", "characterId": 5, "pairGroupId": 12, "characterName": "ExtraA", "imageKey": "chars/a.png"},
+        {"pk": "EMPAREJA2#CHARACTERS#v1", "sk": "CHAR#0006", "characterId": 6, "pairGroupId": 12, "characterName": "ExtraB", "imageKey": "chars/b.png"},
+        # Incomplete pair should be ignored
+        {"pk": "EMPAREJA2#CHARACTERS#v1", "sk": "CHAR#0007", "characterId": 7, "pairGroupId": 13, "characterName": "Solo", "imageKey": "chars/solo.png"},
+    ]
+    monkeypatch.setattr(public_catalog, "_empareja2_catalog_items", lambda: catalog_items)
+    mock_s3 = MagicMock()
+    mock_s3.generate_presigned_url.side_effect = (
+        lambda _op, Params, ExpiresIn: f"https://signed.test/{Params['Key']}?ttl={ExpiresIn}"
+    )
+    monkeypatch.setattr(participants.boto3, "client", lambda service: mock_s3 if service == "s3" else MagicMock())
+
+    resp = public_catalog.list_pairs({
+        "queryStringParameters": {"gameId": "ABC123", "offset": "0", "limit": "1"},
+    })
+    assert resp["statusCode"] == 200
+    body = json.loads(resp["body"])
+    assert body["ok"] is True
+    assert body["total"] == 2
+    assert body["offset"] == 0
+    assert body["limit"] == 1
+    assert body["hasMore"] is True
+    assert body["expiresIn"] == 600
+    assert len(body["pairs"]) == 1
+    pair = body["pairs"][0]
+    assert set(pair.keys()) == {"characters"}
+    assert len(pair["characters"]) == 2
+    assert set(pair["characters"][0].keys()) == {"name", "imageUrl"}
+    assert set(pair["characters"][1].keys()) == {"name", "imageUrl"}
+    assert pair["characters"][0] == {"name": "Sol", "imageUrl": "https://signed.test/chars/sol.png?ttl=600"}
+    assert pair["characters"][1] == {"name": "Luna", "imageUrl": "https://signed.test/chars/luna.png?ttl=600"}
+
+    # Second page returns the second pair and hasMore=False (respecting numPairs=2)
+    resp2 = public_catalog.list_pairs({
+        "queryStringParameters": {"gameId": "ABC123", "offset": "1", "limit": "50"},
+    })
+    body2 = json.loads(resp2["body"])
+    assert body2["limit"] == 12  # clamped to max 12
+    assert body2["hasMore"] is False
+    assert [c["name"] for c in body2["pairs"][0]["characters"]] == ["Mortadelo", "Filemón"]
+
+
+@pytest.mark.parametrize(
+    "query,game,expected_status,expected_error",
+    [
+        ({}, None, 400, "InvalidGameId"),
+        ({"gameId": "ABC123"}, None, 404, "GameNotFound"),
+        ({"gameId": "ABC123"}, {"gameId": "ABC123", "gameType": "T1MER", "isActive": True}, 400, "InvalidGameType"),
+        ({"gameId": "ABC123"}, {"gameId": "ABC123", "gameType": "EMPAREJA2", "isActive": False}, 403, "GameInactive"),
+        ({"gameId": "ABC123", "offset": "-1"}, {"gameId": "ABC123", "gameType": "EMPAREJA2", "isActive": True}, 400, "InvalidPagination"),
+        ({"gameId": "ABC123", "limit": "abc"}, {"gameId": "ABC123", "gameType": "EMPAREJA2", "isActive": True}, 400, "InvalidPagination"),
+    ],
+)
+def test_public_empareja2_catalog_validation_errors(query, game, expected_status, expected_error, monkeypatch):
+    monkeypatch.setattr(participants, "get_game", lambda _gid: game)
+    resp = public_catalog.list_pairs({"queryStringParameters": query})
+    assert resp["statusCode"] == expected_status
+    assert json.loads(resp["body"])["error"] == expected_error

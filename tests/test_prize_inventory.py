@@ -5,16 +5,18 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from stand_common import prize_inventory as inventory, stack_prizes as prizes
+from stand_common import prize_inventory as inventory, rewards as prizes
 from stand_common import game_lifecycle, kivly_registration, shared_prizes
 from tests.email_fake import FakeDynamoError
 from tests.stack_prize_fake import PrizeDynamo, Condition
+
+from participant_api import participants, reward_api
 
 
 @pytest.fixture
 def db(monkeypatch):
     for key, name in {
-        "PRIZE_INVENTORY_TABLE": "inventory", "STACK_PRIZES_TABLE": "awards",
+        "PRIZE_INVENTORY_TABLE": "inventory", "AWARDS_TABLE": "awards",
         "GAMES_TABLE": "games", "USERS_TABLE": "users", "GAMEPLAYER_TABLE": "players",
     }.items():
         monkeypatch.setenv(key, name)
@@ -42,7 +44,7 @@ def adjustment(quantity, action="initialize", request_id="first", revision=0):
 
 def reserve(db, owner, pid, payload):
     meta = db.Table("games").get_item(Key={"gameId": "ABC123"})["Item"]
-    catalog = meta.setdefault("stackPrizeProgram", {"version": 3, "catalog": [], "rules": []})["catalog"]
+    catalog = meta.setdefault("rewardProgram", {"version": 3, "catalog": [], "rules": []})["catalog"]
     catalog.append({"id": pid, "name": "Gift", "source": "stand",
                     "sharedPrizeId": pid, "stockTotal": payload["quantity"]})
     db.Table("games").put_item(Item=meta)
@@ -62,7 +64,7 @@ def test_delete_unused_kivly_reward_is_scoped_and_preserves_used_prizes(db, monk
     row = inventory.balance(db, "owner", pid)
     if blocked == "linked":
         saved = configured_reservation(db, "ABC123", None, active=False)
-        saved["stackPrizeProgram"]["catalog"] = [{**prize, "id": "coffee", "stockTotal": None}]
+        saved["rewardProgram"]["catalog"] = [{**prize, "id": "coffee", "stockTotal": None}]
         db.Table("games").put_item(Item=saved)
     if blocked == "initialized":
         row["initialized"] = True
@@ -205,7 +207,7 @@ def test_multiple_local_ids_share_one_inventory_write(db):
     prizes.transact(db, [prizes.put(first), prizes.put(second)])
     assert inventory.balance(db, "owner", "gift")["assigned"] == 2
     assert first["inventoryMovementKey"] == second["inventoryMovementKey"]
-    assert len(db.last_transaction) == 4  # two awards, one balance, one movement
+    assert len(db.last_transaction) == 5  # two awards, one pointer, one balance, one movement
 
 
 def test_kivly_identity_is_location_and_reward_scoped_not_name(db):
@@ -221,7 +223,7 @@ def test_kivly_delivery_failure_never_refunds_stock(db):
     pid = inventory.prize_id(row["prize"])
     reserve(db, "owner", pid, {**adjustment(2), "prizeId": pid})
     meta = db.Table("games").get_item(Key={"gameId": "ABC123"})["Item"]
-    meta["stackPrizeProgram"]["catalog"] = [{**row["prize"], "stockTotal": 2}]
+    meta["rewardProgram"]["catalog"] = [{**row["prize"], "stockTotal": 2}]
     db.Table("games").put_item(Item=meta)
     activate(db)
     concede(db, row)
@@ -265,10 +267,10 @@ def test_worst_case_eighty_units_fits_transaction_limit(db):
             row["prize"]["sharedPrizeId"] = pid
             rows.append(row)
     prizes.transact(db, [
-        {"Put": {"TableName": "awards", "Item": {"gameId": "ABC123", "id": "allocation_one"}}},
+        prizes.put({"gameId": "ABC123", "id": "allocation_one", "playerId": 1, "kind": "allocation"}),
         prizes.game_update({"gameId": "ABC123"}, ""), *[prizes.put(row) for row in rows],
     ])
-    assert len(db.last_transaction) == 98
+    assert len(db.last_transaction) == 99
 
 
 def legacy_game(db):
@@ -376,7 +378,7 @@ def test_native_denial_is_visible_and_event_cap_is_separate(db):
 def configured_reservation(db, game_id, quantity, active=True):
     program = stack_program(quantity)
     meta = {"gameId": game_id, "gameName": game_id, "ownerUserId": "owner", "gameType": "STACK",
-            "isActive": active, "stackPrizeProgram": program}
+            "isActive": active, "rewardProgram": program}
     db.Table("games").put_item(Item=meta)
     return meta
 
@@ -396,12 +398,12 @@ def test_exclusive_reservations_work_without_manual_initialization(db, monkeypat
     first = configured_reservation(db, "ABC123", 2)
     second = configured_reservation(db, "DEF456", 3)
     for player_id in (1, 2):
-        prizes.allocate_rule(db, first, {"playerId": player_id}, first["stackPrizeProgram"],
-                             first["stackPrizeProgram"]["rules"][0], f"first-{player_id}")
+        prizes.allocate_rule(db, first, {"playerId": player_id}, first["rewardProgram"],
+                             first["rewardProgram"]["rules"][0], f"first-{player_id}")
     assert len([row for row in prizes.records(db, "ABC123") if row["id"].startswith("award_")]) == 2
-    assert inventory.capacity(db, "owner", second["stackPrizeProgram"]["catalog"], second)["local-gift"]["remaining"] == 3
-    prizes.allocate_rule(db, second, {"playerId": 1}, second["stackPrizeProgram"],
-                         second["stackPrizeProgram"]["rules"][0], "second-1")
+    assert inventory.capacity(db, "owner", second["rewardProgram"]["catalog"], second)["local-gift"]["remaining"] == 3
+    prizes.allocate_rule(db, second, {"playerId": 1}, second["rewardProgram"],
+                         second["rewardProgram"]["rules"][0], "second-1")
     projected = next(prize for prize in inventory_response(db, monkeypatch)["catalog"] if prize["id"] == "gift")
     assert projected["reservation"] == {"total": 5, "available": 1, "assigned": 4, "redeemed": 0, "error": None}
     assert {game["gameId"]: game["remaining"] for game in projected["games"]} == {"ABC123": 0, "DEF456": 1}
@@ -414,11 +416,11 @@ def test_exclusive_reservations_work_without_manual_initialization(db, monkeypat
 def test_reservation_sum_includes_inactive_events_and_prizes_without_rules(db, monkeypatch):
     first = configured_reservation(db, "ABC123", 10)
     second = configured_reservation(db, "DEF456", 20, active=False)
-    second["stackPrizeProgram"]["rules"] = []
+    second["rewardProgram"]["rules"] = []
     db.Table("games").put_item(Item=second)
     projected = next(prize for prize in inventory_response(db, monkeypatch)["catalog"] if prize["id"] == "gift")
     assert projected["reservation"]["total"] == projected["reservation"]["available"] == 30
-    assert first["stackPrizeProgram"]["catalog"][0]["stockTotal"] == 10
+    assert first["rewardProgram"]["catalog"][0]["stockTotal"] == 10
     assert sorted(game["limit"] for game in projected["games"]) == [10, 20]
 
 
@@ -434,14 +436,14 @@ def test_reservation_stock_tracks_history_and_redemption_without_reinitializing(
     db.Table("awards").delete_item(Key={"gameId": meta["gameId"], "id": old["id"]})
     after = next(prize for prize in inventory_response(db, monkeypatch)["catalog"] if prize["id"] == "gift")
     assert after["reservation"] == {"total": 10, "available": 9, "assigned": 1, "redeemed": 1, "error": None}
-    assert inventory.capacity(db, "owner", meta["stackPrizeProgram"]["catalog"], meta)["local-gift"]["remaining"] == 9
+    assert inventory.capacity(db, "owner", meta["rewardProgram"]["catalog"], meta)["local-gift"]["remaining"] == 9
 
 
 def test_reservation_refresh_reflects_edits_without_accumulating_or_changing_balances(db, monkeypatch):
     meta = configured_reservation(db, "ABC123", 10)
     configured_reservation(db, "DEF456", 20)
     first = inventory_response(db, monkeypatch)
-    meta["stackPrizeProgram"]["catalog"][0]["stockTotal"] = 12
+    meta["rewardProgram"]["catalog"][0]["stockTotal"] = 12
     db.Table("games").put_item(Item=meta)
     second = inventory_response(db, monkeypatch)
     third = inventory_response(db, monkeypatch)
@@ -453,10 +455,10 @@ def test_reservation_refresh_reflects_edits_without_accumulating_or_changing_bal
 @pytest.mark.parametrize("source", ["stand", "kivly"])
 @pytest.mark.parametrize("quantity", [10, None])
 def test_rule_removal_updates_admin_reservations_using_durable_history(db, monkeypatch, source, quantity):
-    from stand_common import stack_prize_api, reward_conditions
+    from stand_common import reward_api as stack_prize_api, reward_conditions
     meta = configured_reservation(db, "ABC123", quantity)
     if source == "kivly":
-        meta["stackPrizeProgram"]["catalog"][0] = {
+        meta["rewardProgram"]["catalog"][0] = {
             "id": "local-gift", "source": "kivly", "name": "Gift", "stockTotal": quantity,
             "locationId": "club", "rewardId": "reward",
         }
@@ -467,7 +469,7 @@ def test_rule_removal_updates_admin_reservations_using_durable_history(db, monke
         client.list_rewards.return_value = [{"id": "reward", "name": "Gift"}]
         monkeypatch.setattr(kivly_registration, "_client", lambda *_: client)
     db.Table("games").put_item(Item=meta)
-    prize = meta["stackPrizeProgram"]["catalog"][0]
+    prize = meta["rewardProgram"]["catalog"][0]
     for index in range(2):
         row = {**award(f"award_{index}", source=source), "prize": deepcopy(prize)}
         db.Table("awards").put_item(Item=deepcopy(row))
@@ -483,8 +485,8 @@ def test_rule_removal_updates_admin_reservations_using_durable_history(db, monke
     response = stack_prize_api.handle(event, "PUT", db, lambda _: True, lambda _: b"")
     assert response["statusCode"] == 200, response
     saved = db.Table("games").get_item(Key={"gameId": "ABC123"})["Item"]
-    assert saved["stackPrizeProgram"]["catalog"][0]["stockTotal"] == 2
-    assert saved["stackPrizeStock"]["local-gift"] == {"total": 2, "remaining": 0}
+    assert saved["rewardProgram"]["catalog"][0]["stockTotal"] == 2
+    assert saved["rewardStock"]["local-gift"] == {"total": 2, "remaining": 0}
     after = inventory_response(db, monkeypatch)
     pid = inventory.prize_id(prize)
     projected = next(item for item in after["catalog"] if item["id"] == pid)
@@ -509,7 +511,7 @@ def test_reserved_competing_transactions_cannot_spend_another_events_units(db):
         inventory.write(db, [prizes.put(second), *two])
     with pytest.raises(inventory.InventoryError, match="EventLimitReached"):
         inventory.award_operations(db, meta, [second])
-    assert inventory.capacity(db, "owner", other["stackPrizeProgram"]["catalog"], other)["local-gift"]["remaining"] == 100
+    assert inventory.capacity(db, "owner", other["rewardProgram"]["catalog"], other)["local-gift"]["remaining"] == 100
 
 
 def test_missing_numeric_substock_is_explicit_not_guessed(db, monkeypatch):
@@ -518,7 +520,7 @@ def test_missing_numeric_substock_is_explicit_not_guessed(db, monkeypatch):
     projected = next(prize for prize in inventory_response(db, monkeypatch)["catalog"] if prize["id"] == "gift")
     assert projected["reservation"]["total"] is None
     assert projected["reservation"]["error"] == "EventReservationRequired"
-    assert inventory.capacity(db, "owner", meta["stackPrizeProgram"]["catalog"], meta)["local-gift"]["reason"] == "EventReservationRequired"
+    assert inventory.capacity(db, "owner", meta["rewardProgram"]["catalog"], meta)["local-gift"]["reason"] == "EventReservationRequired"
     with pytest.raises(inventory.InventoryError, match="EventReservationRequired"):
         inventory.award_operations(db, meta, [award()])
 
@@ -535,7 +537,7 @@ def stack_program(cap=None):
 
 def allocate(db, program, player_id=1):
     meta = db.Table("games").get_item(Key={"gameId": "ABC123"})["Item"]
-    meta["stackPrizeProgram"] = deepcopy(program)
+    meta["rewardProgram"] = deepcopy(program)
     db.Table("games").put_item(Item=meta)
     prizes.allocate_rule(db, meta, {"gameId": meta["gameId"], "playerId": player_id},
                          program, program["rules"][0], f"finish-{player_id}")
@@ -572,7 +574,8 @@ def test_pre_inventory_native_award_is_reused_after_shared_id_migration(db):
     old = award()
     old["condition"] = "validation"
     old["prize"].pop("sharedPrizeId")
-    db.Table("awards").put_item(Item=old)
+    for item in prizes.reward_data.split_reward(old)[0]:
+        db.Table("awards").put_item(Item=item)
     activate(db)
     assert game_lifecycle.issue_native_award(db, meta, {"playerId": 1}, "validation")["id"] == old["id"]
     assert inventory.balance(db, "owner", "gift")["assigned"] == 0
@@ -580,7 +583,6 @@ def test_pre_inventory_native_award_is_reused_after_shared_id_migration(db):
 
 @pytest.mark.parametrize("active", [True, False])
 def test_old_public_qr_updates_award_counter_and_legacy_flag_atomically(db, monkeypatch, active):
-    from tests.test_public_web import public_mod
     from stand_common.utils import issue_prize_token
     meta = legacy_game(db)
     meta["isActive"] = active
@@ -588,15 +590,15 @@ def test_old_public_qr_updates_award_counter_and_legacy_flag_atomically(db, monk
     db.Table("players").put_item(Item=player)
     inventory.project_legacy_player(db, meta, player)
     activate(db)
-    monkeypatch.setattr(public_mod, "dynamo_r", db)
-    monkeypatch.setattr(public_mod, "_get_game", lambda _: meta)
-    monkeypatch.setattr(public_mod, "_get_player", lambda gid, pid: db.Table("players").get_item(
+    monkeypatch.setattr(participants, "dynamo_r", db)
+    monkeypatch.setattr(participants, "get_game", lambda _: meta)
+    monkeypatch.setattr(participants, "get_player", lambda gid, pid: db.Table("players").get_item(
         Key={"gameId": gid, "playerId": pid})["Item"])
     monkeypatch.setattr(kivly_registration, "require_player", lambda *_: None)
-    token = issue_prize_token("ABC123", 1, "v", public_mod.PLAYER_TOKEN_SECRET)
+    token = issue_prize_token("ABC123", 1, "v", participants.PLAYER_TOKEN_SECRET)
     event = {"body": json.dumps({"prizeToken": token})}
-    assert public_mod._handle_redeem(event)["statusCode"] == 200
-    assert public_mod._handle_redeem(event)["statusCode"] == 409
+    assert reward_api.redeem(event)["statusCode"] == 200
+    assert reward_api.redeem(event)["statusCode"] == 409
     assert inventory.balance(db, "owner", "gift")["historicalRedeemed"] == 1
     assert db.Table("players").get_item(Key={"gameId": "ABC123", "playerId": 1})["Item"]["type"]["EMPAREJA2"]["validationPrizeDelivered"]
 
@@ -643,16 +645,16 @@ def test_eighty_units_with_legacy_player_guard_fits_one_hundred_operations(db, m
         program["catalog"].append(prize)
         program["rules"][0]["groups"][0]["allocations"].append({"prizeId": prize["id"], "quantity": 10})
     activate(db)
-    meta["stackPrizeProgram"] = program
+    meta["rewardProgram"] = program
     db.Table("games").put_item(Item=meta)
     prizes.allocate_rule(db, meta, participant, program, program["rules"][0], "finish")
-    assert len(db.last_transaction) == 99
+    assert len(db.last_transaction) == 100
     targets = [(next(iter(op.values()))["TableName"],
                 json.dumps(next(iter(op.values())).get("Key") or {
                     k: v for k, v in next(iter(op.values()))["Item"].items()
                     if k in ("ownerId", "key", "gameId", "id")
                 }, sort_keys=True)) for op in db.last_transaction]
-    assert len(set(targets)) == 99
+    assert len(set(targets)) == 100
     assert len([r for r in prizes.records(db, "ABC123") if r["id"].startswith("award_")]) == 80
 
 
@@ -669,7 +671,7 @@ def test_same_prize_under_multiple_stack_ids_preserves_active_association(db):
     program = stack_program(0)
     program["catalog"].append({**program["catalog"][0], "id": "second-local", "stockTotal": 4})
     program["rules"][0]["groups"][0]["allocations"].append({"prizeId": "second-local", "quantity": 1})
-    meta = {"gameId": "ABC123", "gameType": "STACK", "ownerUserId": "owner", "stackPrizeProgram": program}
+    meta = {"gameId": "ABC123", "gameType": "STACK", "ownerUserId": "owner", "rewardProgram": program}
     db.Table("games").put_item(Item=meta)
     entries, _ = inventory.definitions(db, "owner")
     assert entries["gift"]["games"][0]["active"] is True
@@ -702,6 +704,17 @@ def test_owner_api_requires_authentication(db, monkeypatch):
     from stand_common import utils
     monkeypatch.setattr(utils, "_get_claims", lambda _: {})
     assert inventory.handle({}, "GET", db)["statusCode"] == 401
+
+
+@pytest.mark.parametrize("action", ["activate", "initialize", "replenish", "adjust"])
+def test_retired_inventory_actions_return_gone_without_writes(db, monkeypatch, action):
+    from stand_common import utils
+    monkeypatch.setattr(utils, "_get_claims", lambda _: {"sub": "owner"})
+    before = {name: deepcopy(table.rows) for name, table in db.tables.items()}
+    response = inventory.handle({"body": json.dumps({"action": action})}, "POST", db)
+    assert response["statusCode"] == 410
+    assert json.loads(response["body"])["error"] == "InventoryActionRetired"
+    assert {name: table.rows for name, table in db.tables.items()} == before
 
 
 def test_removed_player_award_is_voided_and_returns_event_reservation(db):

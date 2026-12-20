@@ -87,6 +87,19 @@ Resources:
                   - iam:TagPolicy
                   - iam:UntagPolicy
                 Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/stand-dev-game-role-policy"
+              - Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricAlarm
+                  - cloudwatch:DeleteAlarms
+                  - cloudwatch:ListTagsForResource
+                  - cloudwatch:TagResource
+                  - cloudwatch:UntagResource
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:stand-dev-reward-worker-errors"
+                  - !Sub "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:stand-dev-registration-worker-errors"
+              - Effect: Allow
+                Action: cloudwatch:DescribeAlarms
+                Resource: "*"
 
 Outputs:
   RoleArn:

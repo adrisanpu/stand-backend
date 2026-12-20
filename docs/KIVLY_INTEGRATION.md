@@ -56,7 +56,11 @@ their public registration, session or gameplay flows, even when old game data
 contains a Kivly flag.
 
 The general form policy is independent of Kivly: full name (`username`) and
-mandatory verified email and phone in every game (both STACK channels included).
+mandatory verified email in every game. Phone is configurable by default, but an
+active Kivly account connection forces enabled, required phone for STACK, including
+games configured before the connection was activated. Public/form-editor
+`participantFields.phone` is `{"enabled":true,"required":true}` while active;
+explicit field saves cannot weaken it (`KivlyPhoneRequired`, HTTP 400).
 Legacy disabled/optional contact settings resolve to mandatory contacts; writes
 cannot disable them. Registration starts with email, then missing identity/details
 and consent, before verification. Optional address, company, sex, birth date and
@@ -75,7 +79,7 @@ been deployed or that installed-wallet propagation is verified.
 
 ## Organizer API (Cognito authenticated)
 
-`POST /v1/prizes/inventory` with `{"action":"delete","prizeId":"<inventory-id>"}`
+`POST /v2/prizes/inventory` with `{"action":"delete","prizeId":"<inventory-id>"}`
 deletes an unused, uninitialized Kivly reward from its connected account's
 catalog using `DELETE /api/v1/rewards/{reward_id}` (204, empty body).
 The inventory ID is resolved server-side; the client cannot supply an external
@@ -86,17 +90,17 @@ the shared catalog endpoint. Uncertain external deletions return
 uninitialized orphan balance rows do not resurrect deleted catalog entries.
 This deletion flow has only been checked offline with mocked transport.
 
-The organizer connection route is `/v1/kivly`, handled by the game-management Lambda.
+The organizer connection route is `/v2/kivly`, handled by `operator_api`.
 Use the organizer's existing authenticated API client. A game ID is not needed.
 
 ### Review phone-only identity matches
 
-`GET /v1/game/kivly/registrations?gameId=ABC123` lists that game's pending
+`GET /v2/events/ABC123/kivly/registrations` lists that game's pending
 identity reviews to its authenticated owner. The organizer compares the submitted
 contact details with the proposed Kivly record and explicitly confirms whether
 they identify the same person.
 
-`POST /v1/game/kivly/registrations?gameId=ABC123` accepts `{"requestId":"..."}`.
+`POST /v2/events/ABC123/kivly/registrations` accepts `{"requestId":"..."}`.
 The server resolves the candidate from its saved request; it never trusts a
 customer ID supplied by the browser. Approval revalidates the connection and
 customer, records the actor and does not modify Kivly contact data. The participant
@@ -104,7 +108,7 @@ then retries the verified registration; the normal single-participation check
 still applies. Conflicts between two different customer records are not merge
 requests and cannot be approved through this action.
 
-### Read connection: `GET /v1/kivly`
+### Read connection: `GET /v2/kivly`
 
 Disconnected is a successful state, not an error:
 
@@ -142,9 +146,9 @@ GET verifies the saved credentials using token/context and a read-only customer
 listing. A connection failure returns an error, never a misleading disconnected
 success. `clubSettings` can be null on older connections; those do not activate
 STACK club registration. No secret ARN, credentials, owner ID or token is returned.
-Generic `/v1/user` responses also omit the private connection.
+Generic `/v2/user` responses also omit the private connection.
 
-### Connect/reconnect: `PUT /v1/kivly`
+### Connect/reconnect: `PUT /v2/kivly`
 
 ```json
 {"clientId": "entered-in-owner-ui", "clientSecret": "entered-in-owner-ui"}
@@ -161,7 +165,7 @@ the organizer's saved club details.
 Success: `{"ok":true}`. Old-secret cleanup failure is an additive success warning:
 `{"ok":true,"warning":"KivlySecretCleanupRequired"}`.
 
-### Save shared club details: `PUT /v1/kivly`
+### Save shared club details: `PUT /v2/kivly`
 
 ```json
 {
@@ -193,7 +197,7 @@ Changing only the storefront does not change `consentVersion`, invalidate an
 email challenge, or invalidate registered membership. Legal name/URLs and location
 remain the inputs to consent versioning.
 
-### Disconnect: `DELETE /v1/kivly`
+### Disconnect: `DELETE /v2/kivly`
 
 Returns `{"ok":true}` (idempotent if already disconnected), optionally with the
 cleanup warning above. It removes the account reference and schedules secret
@@ -204,7 +208,7 @@ HTTP 409 `KivlyConnectionChanged`; reload before retrying.
 
 ## Public registration contract
 
-`GET /v1/public/game?gameId=ABC123` keeps its existing response. Only an active
+`GET /v2/public/events/ABC123` returns public event information. Only an active
 STACK integration adds:
 
 ```json
@@ -220,15 +224,18 @@ STACK integration adds:
 
 Missing connection, missing club details, demo-disabled settings and all
 non-STACK games omit `loyalty`; do not show club consent in those cases.
-Public field metadata always resolves email to `{"required":true}` and phone to
-`{"required":true,"enabled":true}` for every game, including legacy configuration.
-The optional `address`, `company`, `sex`, legacy `jobTitle` and `birthDate` entries each expose
-only `{"enabled":true|false}`. Profile values are never public metadata.
+Public field metadata always resolves email to `{"required":true}`. Phone is
+`{"required":true,"enabled":true}` for active STACK Kivly or enabled prize-email
+notifications; otherwise it respects explicit settings and defaults off/optional.
+Address, company, sex and birthDate expose boolean `enabled` and `required`
+(legacy enabled-only entries default `required:false`). Legacy `jobTitle` and
+optional `profilePhoto` expose only `enabled`; neither accepts `required`.
+Profile values are never public metadata.
 There is no public customer ID, location ID or credential in `loyalty`.
 
 ### Request email challenge
 
-`POST /v1/public/email/request`:
+`POST /v2/public/events/{id}/email/request`:
 
 ```json
 {
@@ -281,7 +288,7 @@ sends email; it never creates a customer.
 
 ### Confirm and register
 
-`POST /v1/public/join`:
+`POST /v2/public/events/{id}/sessions`:
 
 ```json
 {"gameId":"ABC123","challengeId":"opaque-challenge-id","code":"123456"}
@@ -296,7 +303,8 @@ not issue a player session.
 The successful response remains the existing PlayerResponse:
 `{ok:true,gameId,gameType,playerToken,assignment,prizes}`. An initial STACK
 assignment has no started attempt (`assignment.attempt: null`). Persist the
-returned player token, not email/code/credentials. Repeating a valid confirmation
+returned player token, not email/code/credentials. Send the token only in
+`Authorization: Bearer <playerToken>` for `/me` requests. Repeating a valid confirmation
 recovers the same player without consuming another slot or renaming them.
 Phone is passed to Kivly only on new customer creation; an existing
 customer is reused without modifying its name, email, phone or other data.
@@ -312,7 +320,7 @@ unrelated game-rule saves.
 
 ## Durable creation and failure handling
 
-The dedicated `stand-{env}-kivly-registration-table` uses a private HMAC identity
+The dedicated `stand-{env}-registrations-v2` table uses a private HMAC identity
 scoped to organizer, authorized location and normalized email. It is retained
 with point-in-time recovery and deliberately has **no TTL**.
 
@@ -358,7 +366,7 @@ There is no distributed transaction between Kivly and DynamoDB: a club customer
 may exist even if subsequent STAND player persistence fails or capacity changes.
 Known-full games are rejected before external creation.
 
-Errors use `{"ok":false,"error":"SafeCode"}`; a propagated assignment failure may
+Errors include `ok:false`, `code`, `message` and `requestId`; an assignment failure may
 also include `reason` and `status`. HTTP 409 includes busy/changed connection,
 uncertain creation, or invalid customer; HTTP 429 includes rate limiting; HTTP
 503 indicates unavailable/unverified configuration or upstream access. A safe
@@ -367,8 +375,8 @@ network failures. Existing email rate limits, expiry and attempt caps still appl
 
 ## STACK prize rules, delivery and Wallet
 
-The owner-only `GET /v1/game/kivly/rewards?gameId=...` lists the connected
-location's active rewards. `POST /v1/game/kivly/rewards` creates a Kivly reward
+The owner-only `GET /v2/events/{id}/kivly/rewards` lists the connected
+location's active rewards. `POST /v2/events/{id}/kivly/rewards` creates a Kivly reward
 for an owned STACK game through the organizer's saved connection; the browser
 never supplies credentials or a location:
 
@@ -401,12 +409,9 @@ reward before explicitly trying again. `KIVLY_EXTERNAL_WRITES_ENABLED=false`
 blocks creation and returns `KivlyWritesDisabled` while leaving catalog reads
 available.
 
-The other owner endpoint is
-`/v1/game/stack/prizes`: GET takes `gameId` in the query; PUT accepts
-`{gameId, program}`; POST accepts `{gameId, excludePlayerIds: []}` as a
-compatibility entry into the common asynchronous deactivation flow. Nonempty
-exclusions are rejected: started attempts must finish. All reject other
-owners and non-STACK games.
+The owner endpoint `/v2/events/{id}/rewards` supports GET for the current
+program, PUT for program changes and POST only for `retry_email`.
+Closing is a separate command; started attempts cannot be excluded manually.
 
 GET and successful PUT return normalized `program` with `version: 3`,
 `storefrontUrl`, `deliveryChannel`, `catalog` and `rules`. The retained program URL is a
@@ -446,13 +451,13 @@ neither changes identity nor causes previously earned prizes to be awarded again
 | `raffle` | Selected raffle winners |
 
 STACK games with a `top_final` rule can schedule a game-wide automatic close
-in `PUT /v1/game/stack/prizes` (`action: "rules"`). Set `autoClose` to
+in `PUT /v2/events/{id}/rewards` (`action: "rules"`). Set `autoClose` to
 `{"hours": 1, "minutes": 30}` to schedule the close when the save succeeds, or
 `null` to cancel. Omitting it preserves the schedule unless the last `top_final`
 rule is removed. Saving the same duration keeps the existing deadline. `GET`
 and successful saves return `autoClose` with the duration and `closesAt` (Unix
 seconds), or `null`. Public game metadata exposes the deadline as
-`stackAutoCloseAt` while scheduled. At that deadline, no new attempts can start.
+`autoCloseAt` while scheduled. At that deadline, no new attempts can start.
 Already-started attempts have up to 120 seconds from the deadline to submit
 their scores. The server then excludes unfinished attempts and finalizes the
 ranking; publication can follow after the background worker runs. Closing
@@ -481,7 +486,7 @@ Each rules save also reconciles catalog entries left without any condition by
 older edits. Catalog-only edits do not release reservations.
 
 Event reservations are now the only live inventory source, for STAND and Kivly.
-`GET /v1/prizes/inventory` returns `mode: "reservations"`; each prize includes an
+`GET /v2/prizes/inventory` returns `mode: "reservations"`; each prize includes an
 authoritative reservation summary and event usage derived from durable movements.
 An event without a numeric reservation cannot borrow another event's stock or a
 legacy manual balance. `activate`, `initialize`, `replenish` and `adjust` actions
@@ -490,27 +495,10 @@ deletion protections and already-issued QR redemption remain supported.
 Public reads resolve persisted awards only; explicit historical import retains
 compatibility with pre-outbox player flags without recreating claims on reads.
 
-`scripts/migrate_prize_reservations.py` is dev-account/region/table guarded and
-read-only by default. Supply `--target-game`, `--target-prize` and `--target-total`
-to inspect a plan; `--apply` imports unmarked historical awards, conditionally
-updates the selected total (including awards already assigned), archives manual
-balance values and atomically archives/removes old control/request records.
-Before applying, create DynamoDB backups and resolve every preflight blocker.
-Assignments, redemption states, prize snapshots and movement history are retained;
-orphan STAND awards get archive-only identities, not recreated catalog entries.
-The operation performs no Kivly requests and is idempotent on a second run.
-
-For an explicitly approved destructive dev cleanup,
-`scripts/align_dev_prize_reservations.py` keeps only prizes referenced by the
-current conditions of existing events. It preserves those configured totals and
-their awards, removes unused STAND definitions and event catalog entries, deletes
-orphan/unreferenced awards and movements, prunes historical job/ledger references
-and recomputes retained balance counters. This intentionally erases local history
-of removed prizes, including uncertain Kivly deliveries, without revoking any
-external Kivly rewards. It defaults to dry-run; obtain explicit approval of that
-data loss and fresh backups of the four affected dev tables before `--apply`.
-Writes check event and row snapshots; interrupted runs must be inspected with a
-new dry-run before retrying. No deployment or external Kivly mutation is involved.
+Migration of old manual inventory, or cleanup of historical prize records,
+requires a separately reviewed procedure, explicit approval and fresh backups.
+The former one-time dev migration and destructive alignment scripts are no
+longer included; their removal does not confirm migration in any environment.
 
 Unit allocation accepts integral DynamoDB `Decimal` quantities as well as Python
 integers, and rejects fractional, non-finite or out-of-range quantities before
@@ -525,11 +513,12 @@ or inactive, and awarded players retain their history after reactivation.
 The existing unified close POST also works before any program has been saved,
 initializing a normalized legacy program in the same transaction that begins
 closing. `isActive` becomes false immediately; valid finishes for admitted
-attempts are explicitly allowed. `stackPrizeState: "closed"` freezes that
+attempts are explicitly allowed. `rewardState: "closed"` freezes that
 cycle's ranking, while `lifecycleState` remains `closing` until award jobs
 finish. Assignment/delivery remains asynchronous and recoverable afterwards.
-Generic `PUT /v1/game {gameId, isActive:false}` now uses this same closure
-for every game. Reactivation during calculation returns `409 GameClosing`;
+`POST /v2/events/{id}/close` returns 202 for every game. Poll
+`GET /v2/events/{id}/operations/{operationId}` for the calculation status.
+Reactivation during calculation returns `409 GameClosing`;
 afterwards it preserves consumed attempts, scores, stock and prior awards.
 Later closures may reward new winners, never re-award the same prize to
 the same participant. Raffles are still manual. Deletion archives inactive
@@ -537,14 +526,13 @@ events and keeps queued deliveries, metadata and prize claims.
 Owner game reads and public result/collection reads remain available after
 STACK closure and archival; new registrations/starts do not.
 
-The retained prize table stores unit awards, allocation records and a durable
-outbox. After the finish transaction commits, the score handler immediately
-hands its grant job to the delivery Lambda via async invoke (`InvocationType=Event`;
-no SQS, so there is no idle polling cost). Committed Kivly unit awards are likewise
+`awards-v2` stores units and allocations; `reward-tasks-v2` stores grant jobs.
+After the finish transaction commits, the runtime hands the grant job to
+`reward_worker` via async invoke (`InvocationType=Event`). Kivly unit awards are likewise
 handed over immediately after allocation, without waiting for the scheduler.
 Invoke failures are logged and leave the durable outbox pending; a one-minute
 schedule re-invokes due work (Lambda retries are disabled to avoid duplicates).
-Producers need `STACK_PRIZES_FUNCTION` and `lambda:InvokeFunction` permission. Duplicate
+Producers need `REWARD_WORKER_FUNCTION` and `lambda:InvokeFunction` permission. Duplicate
 invocations remain
 safe through allocation ledgers and conditional delivery transitions; grant jobs
 process winners in chunks. Owner views show remaining stock, allocation
@@ -562,7 +550,7 @@ participant club binding becomes `connection_required`. Historical
 confirmation stay unchanged and require explicit reconciliation; do not replay
 their earn requests.
 
-Public player responses add `stackPrizes`: individual awards, lifecycle state,
+Public player responses add `rewardSummary`: individual awards, lifecycle state,
 whether final awards are pending, and a `walletUrl` when verified membership
 matches the current connection. STAND tokens bind game, player and award;
 atomic redemption consumes only that unit. Kivly awards never get a STAND redemption token.
@@ -616,13 +604,13 @@ Throttled sends and failed pre-send Kivly reads retry at most three times.
 An interrupted send, network failure or SES 5xx requires reconciliation, never
 automatic resending. The organizer can POST
 `{"gameId":"ABC123","action":"retry_email","awardId":"award_..."}`
-to `/v1/game/stack/prizes` for a `confirmed` email award with `emailState: failed`,
+to `/v2/events/ABC123/rewards` for a `confirmed` email award with `emailState: failed`,
 even after closure. Fix a missing phone in Kivly first. This resets only the
 notification and never calls `earn` again. Accepted or uncertain sends cannot
 use that retry action; investigate provider evidence before any manual recovery.
 
-Public game metadata and the owner `GET /v1/game` response (by game ID or name)
-expose the same top-level `stackPrizeRules` promotional list:
+Public game metadata and the owner `GET /v2/events/{id}` response
+expose the same top-level `rewardRules` promotional list:
 `{condition, topX?, names: string[], prizes: {id, name, imageUrl: string|null}[]}[]`.
 Each rule flattens all groups, deduplicating by prize ID; `names` is retained for
 old clients. Zero-limit disabled prizes stay excluded; remaining stock does not
@@ -633,9 +621,9 @@ clears the image. Omitting it retains the existing external-image behavior.
 The documented upstream reward `image` string is optionally mapped to `imageUrl`
 only when it is a safe HTTPS URL. Missing/unsafe images remain absent/null; no
 additional Kivly operation or invented image field is used.
-The owner response also exposes top-level `stackPrizeProgram` in normalized
+The owner response also exposes top-level `rewardProgram` in normalized
 version 3 with the shared effective storefront and resolved catalog images, and
-`stackPrizeState`. No additional widget API request is necessary.
+`rewardState`. No additional widget API request is necessary.
 
 ### Migration and legacy participants
 
@@ -645,8 +633,8 @@ active. Already finished legacy participants retain their existing claims;
 final jobs do not retroactively award them. Legacy prize stickers are not used
 as promotions for a new program.
 
-The previous `/v1/game/kivly` selection and
-`POST /v1/public/kivly/reward` remain for legacy data. The latter returns `none`
+The `/v2/events/{id}/kivly` selection and
+`POST /v2/public/events/{id}/me/kivly/reward` support legacy data. The latter returns `none`
 for managed attempts: viewing/reloading a result must never trigger another
 Kivly earn. New awards are delivered without a browser request.
 
@@ -666,7 +654,7 @@ table and narrowly scoped secret/table permissions; no new committed credential
 or production Python dependency is needed. The test requirements include boto3
 for offline validation of DynamoDB transaction serialization.
 
-Safe initial dev checks: authenticated disconnected GET; load existing RULET4,
+Safe initial dev checks: authenticated disconnected GET; load existing RULETA,
 T1MER and EMPAREJA2 games and ensure no club prompt; confirm game rules and
 native player deletion still work. Connecting/GET status uses external read-only
 token/context/customer requests with organizer-provided credentials.

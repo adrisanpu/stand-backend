@@ -11,15 +11,24 @@ from tests.email_fake import FakeDynamoError
 read_connection = kivly_settings.registration.connection
 
 
-def test_reward_creation_is_exposed_as_an_authenticated_sam_route():
+def test_reward_creation_is_exposed_as_an_authenticated_operator_route():
     template = (Path(__file__).resolve().parents[1] / "template.yaml").read_text()
-    route = template.split("        GameKivlyRewardsPost:\n", 1)[1].split("        StackPrizesGet:", 1)[0]
-    assert "Type: HttpApi" in route
-    assert "ApiId: !Ref GameApi" in route
-    assert "Path: /v1/game/kivly/rewards" in route
-    assert "Method: POST" in route
-    assert "Authorizer: NONE" not in route
+    api = template.split("  GameApi:\n", 1)[1].split("\n# =========================", 1)[0]
+    route = api.split("          /v2/events/{eventId}/kivly/rewards:\n", 1)[1].split("          /", 1)[0]
+    assert "            post: *OperatorRoute" in route
+    assert "Authorizer: NONE" not in api
     assert "DefaultAuthorizer: CognitoAuthorizer" in template
+
+
+def test_operator_routes_share_a_scoped_gateway_permission():
+    template = (Path(__file__).resolve().parents[1] / "template.yaml").read_text()
+    operator = template.split("  StandOperatorApi:\n", 1)[1].split("  StandOperatorApiGatewayPermission:\n", 1)[0]
+    permission = template.split("  StandOperatorApiGatewayPermission:\n", 1)[1].split("  StandCatalogMaintenance:\n", 1)[0]
+    assert "      Events:\n" not in operator
+    assert "Type: AWS::Lambda::Permission" in permission
+    assert "FunctionName: !Ref StandOperatorApi" in permission
+    assert "Principal: apigateway.amazonaws.com" in permission
+    assert "${GameApi}/*/*/v2/*" in permission
 
 
 def account_event(body=None):
@@ -165,7 +174,7 @@ def test_game_settings_ignore_old_per_game_club_configuration():
     assert settings == {"enabled": False, "clubName": "", "privacyUrl": "", "termsUrl": ""}
 
 
-@pytest.mark.parametrize("game_type", ["STACK", "T1MER", "L3TRAS", "EMPAREJA2", "IMPOSTOR", "RULET4", "INFOCARDS", "SEMAFORO"])
+@pytest.mark.parametrize("game_type", ["STACK", "T1MER", "LETRAS", "EMPAREJA2", "IMPOSTOR", "RULETA"])
 def test_account_connection_applies_only_to_stack_without_game_opt_in(monkeypatch, game_type):
     conn = {
         "locationId": "location",
@@ -526,7 +535,7 @@ def test_generic_user_response_hides_private_connection():
     import importlib.util
     from pathlib import Path
 
-    path = Path(__file__).resolve().parents[1] / "src" / "stand_prod_user_fn_user" / "lambda_function.py"
+    path = Path(__file__).resolve().parents[1] / "src" / "account_api" / "lambda_function.py"
     spec = importlib.util.spec_from_file_location("kivly_user_redaction_test", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -680,7 +689,7 @@ def test_game_reward_selection_validates_catalog_and_saves_only_stack_reward(mon
 
 def test_game_reward_catalog_rejects_other_games_and_disconnected_account(monkeypatch):
     dynamo, games = MagicMock(), MagicMock()
-    games.get_item.return_value = {"Item": {"ownerUserId": "owner", "gameType": "RULET4"}}
+    games.get_item.return_value = {"Item": {"ownerUserId": "owner", "gameType": "RULETA"}}
     response = kivly_settings.handle_game(game_event("GAME1"), "GET", dynamo, games, catalog=True)
     assert response["statusCode"] == 400
     dynamo.Table.assert_not_called()

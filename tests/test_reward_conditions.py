@@ -3,11 +3,13 @@ from copy import deepcopy
 from decimal import Decimal
 
 import pytest
-from stand_common import reward_conditions, stack_prize_api, stack_prizes as prizes
+from stand_common import reward_conditions, reward_api as stack_prize_api, rewards as prizes
 from tests.test_stack_prize_rules import rig, meta  # noqa: F401
-from tests.test_stack_integration import game, operator_event
-from stand_common.stack import DEFAULT_CONFIG
+from tests.test_stack_integration import operator_event
+from stand_common.games.stack.rules import DEFAULT_CONFIG
 from stand_common.utils import _json_sanitize
+
+from operator_api import event_read, event_update, resources
 
 
 @pytest.fixture
@@ -16,17 +18,17 @@ def configured(rig, monkeypatch):
     saved = meta(rig)
     saved["gameName"] = "Example"
     saved["type"] = {"STACK": deepcopy(DEFAULT_CONFIG)}
-    saved["stackPrizeProgram"] = {
+    saved["rewardProgram"] = {
         "version": 3, "storefrontUrl": "", "deliveryChannel": "wallet",
         "catalog": [{"id": "pizza", "source": "stand", "name": "Pizza",
                      "stockTotal": 100, "limit": None, "imageKey": None}],
         "rules": [{"id": "done", "condition": "completed",
                    "groups": [{"allocations": [{"prizeId": "pizza", "quantity": 1}]}]}],
     }
-    saved["stackPrizeStock"] = {"pizza": {"total": 100, "remaining": 97}}
+    saved["rewardStock"] = {"pizza": {"total": 100, "remaining": 97}}
     rig.Table("games").put_item(Item=saved)
-    monkeypatch.setattr(game, "games_table", rig.Table("games"))
-    monkeypatch.setattr(game, "dynamodb", rig)
+    monkeypatch.setattr(resources, "games_table", rig.Table("games"))
+    monkeypatch.setattr(resources, "dynamodb", rig)
     return rig
 
 
@@ -44,7 +46,7 @@ def test_revision_is_stable_for_dynamo_numbers():
 
 def test_partial_rules_preserve_catalog_stock_channel_players_and_awards(configured):
     before = meta(configured)
-    old_program = before["stackPrizeProgram"]
+    old_program = before["rewardProgram"]
     response = request(configured, {}, "GET")
     revision = json.loads(response["body"])["programRevision"]
     changed = deepcopy(old_program["rules"])
@@ -53,8 +55,8 @@ def test_partial_rules_preserve_catalog_stock_channel_players_and_awards(configu
     result = request(configured, {"action": "rules", "expectedRevision": revision, "rules": changed})
     assert result["statusCode"] == 200, result
     after = meta(configured)
-    assert after["stackPrizeProgram"] == {**old_program, "rules": changed}
-    assert after["stackPrizeStock"] == before["stackPrizeStock"]
+    assert after["rewardProgram"] == {**old_program, "rules": changed}
+    assert after["rewardStock"] == before["rewardStock"]
     assert configured.Table("prizes").get_item(Key={"gameId": "ABC123", "id": "award_example"})["Item"]["state"] == "available"
     assert configured.Table("players").get_item(Key={"gameId": "ABC123", "playerId": 1})["Item"]["username"] == "Player"
     assert json.loads(result["body"])["programRevision"] != revision
@@ -63,52 +65,52 @@ def test_partial_rules_preserve_catalog_stock_channel_players_and_awards(configu
 @pytest.mark.parametrize("consumed", [0, 3])
 def test_removing_last_rule_releases_only_unconsumed_reservation(configured, consumed):
     saved = meta(configured)
-    saved["stackPrizeStock"]["pizza"]["remaining"] = 100 - consumed
+    saved["rewardStock"]["pizza"]["remaining"] = 100 - consumed
     configured.Table("games").put_item(Item=saved)
     award = {"gameId": "ABC123", "id": "award_existing", "state": "available"}
     configured.Table("prizes").put_item(Item=award)
     result = request(configured, {
         "action": "rules", "rules": [],
-        "expectedRevision": reward_conditions.revision(saved["stackPrizeProgram"]),
+        "expectedRevision": reward_conditions.revision(saved["rewardProgram"]),
     })
     assert result["statusCode"] == 200, result
-    assert meta(configured)["stackPrizeProgram"]["catalog"][0]["stockTotal"] == consumed
-    assert meta(configured)["stackPrizeStock"]["pizza"] == {"total": consumed, "remaining": 0}
+    assert meta(configured)["rewardProgram"]["catalog"][0]["stockTotal"] == consumed
+    assert meta(configured)["rewardStock"]["pizza"] == {"total": consumed, "remaining": 0}
     assert configured.Table("prizes").get_item(Key={"gameId": "ABC123", "id": "award_existing"})["Item"] == award
     assert json.loads(result["body"])["program"]["catalog"][0]["stockTotal"] == consumed
 
 
 def test_removing_one_rule_keeps_reservation_when_another_rule_uses_prize(configured):
     saved = meta(configured)
-    saved["stackPrizeProgram"]["rules"].append({
-        **deepcopy(saved["stackPrizeProgram"]["rules"][0]), "id": "another", "condition": "raffle",
+    saved["rewardProgram"]["rules"].append({
+        **deepcopy(saved["rewardProgram"]["rules"][0]), "id": "another", "condition": "raffle",
     })
     configured.Table("games").put_item(Item=saved)
     result = request(configured, {
-        "action": "rules", "rules": saved["stackPrizeProgram"]["rules"][1:],
-        "expectedRevision": reward_conditions.revision(saved["stackPrizeProgram"]),
+        "action": "rules", "rules": saved["rewardProgram"]["rules"][1:],
+        "expectedRevision": reward_conditions.revision(saved["rewardProgram"]),
     })
     assert result["statusCode"] == 200, result
-    assert meta(configured)["stackPrizeProgram"]["catalog"][0]["stockTotal"] == 100
-    assert meta(configured)["stackPrizeStock"] == saved["stackPrizeStock"]
+    assert meta(configured)["rewardProgram"]["catalog"][0]["stockTotal"] == 100
+    assert meta(configured)["rewardStock"] == saved["rewardStock"]
 
 
 def test_saving_rules_also_reconciles_previously_orphaned_reservations(configured):
     saved = meta(configured)
-    saved["stackPrizeProgram"]["rules"] = []
+    saved["rewardProgram"]["rules"] = []
     configured.Table("games").put_item(Item=saved)
     result = request(configured, {
         "action": "rules", "rules": [],
-        "expectedRevision": reward_conditions.revision(saved["stackPrizeProgram"]),
+        "expectedRevision": reward_conditions.revision(saved["rewardProgram"]),
     })
     assert result["statusCode"] == 200, result
-    assert meta(configured)["stackPrizeProgram"]["catalog"][0]["stockTotal"] == 3
-    assert meta(configured)["stackPrizeStock"]["pizza"] == {"total": 3, "remaining": 0}
+    assert meta(configured)["rewardProgram"]["catalog"][0]["stockTotal"] == 3
+    assert meta(configured)["rewardStock"]["pizza"] == {"total": 3, "remaining": 0}
 
 
 def test_removing_kivly_prize_releases_its_reservation_without_touching_awards(configured, monkeypatch):
     saved = meta(configured)
-    saved["stackPrizeProgram"]["catalog"][0] = {
+    saved["rewardProgram"]["catalog"][0] = {
         "id": "pizza", "source": "kivly", "name": "Pizza", "stockTotal": 100,
         "locationId": "club", "rewardId": "reward",
     }
@@ -121,15 +123,15 @@ def test_removing_kivly_prize_releases_its_reservation_without_touching_awards(c
     client.list_rewards.return_value = [{"id": "reward", "name": "Pizza"}]
     monkeypatch.setattr(prizes.registration, "_client", lambda *_: client)
     award = {"gameId": "ABC123", "id": "award_kivly", "state": "confirmed",
-             "prize": deepcopy(saved["stackPrizeProgram"]["catalog"][0])}
+             "prize": deepcopy(saved["rewardProgram"]["catalog"][0])}
     configured.Table("prizes").put_item(Item=award)
     result = request(configured, {
         "action": "rules", "rules": [],
-        "expectedRevision": reward_conditions.revision(saved["stackPrizeProgram"]),
+        "expectedRevision": reward_conditions.revision(saved["rewardProgram"]),
     })
     assert result["statusCode"] == 200, result
-    assert meta(configured)["stackPrizeProgram"]["catalog"][0]["stockTotal"] == 3
-    assert meta(configured)["stackPrizeStock"]["pizza"] == {"total": 3, "remaining": 0}
+    assert meta(configured)["rewardProgram"]["catalog"][0]["stockTotal"] == 3
+    assert meta(configured)["rewardStock"]["pizza"] == {"total": 3, "remaining": 0}
     assert configured.Table("prizes").get_item(Key={"gameId": "ABC123", "id": "award_kivly"})["Item"] == award
 
 
@@ -141,20 +143,20 @@ def test_removing_kivly_prize_releases_its_reservation_without_touching_awards(c
 def test_partial_rules_reject_stale_or_extra_fields(configured, extra, expected):
     before = meta(configured)
     result = request(configured, {
-        "action": "rules", "expectedRevision": reward_conditions.revision(before["stackPrizeProgram"]),
-        "rules": before["stackPrizeProgram"]["rules"], **extra,
+        "action": "rules", "expectedRevision": reward_conditions.revision(before["rewardProgram"]),
+        "rules": before["rewardProgram"]["rules"], **extra,
     })
     assert result["statusCode"] == expected
     assert meta(configured) == before
 
 
 @pytest.mark.parametrize("updates", [
-    {"isActive": False}, {"isActive": False, "stackPrizeState": "closing"}, {"archivedAt": "2026-11-04"},
+    {"isActive": False}, {"isActive": False, "rewardState": "closing"}, {"archivedAt": "2026-11-04"},
 ])
 def test_partial_rules_reject_inactive_closing_and_archived(configured, updates):
     saved = {**meta(configured), **updates}
     configured.Table("games").put_item(Item=saved)
-    result = request(configured, {"action": "rules", "expectedRevision": reward_conditions.revision(saved["stackPrizeProgram"]),
+    result = request(configured, {"action": "rules", "expectedRevision": reward_conditions.revision(saved["rewardProgram"]),
                                   "rules": []})
     assert result["statusCode"] == 409
     assert meta(configured) == saved
@@ -166,16 +168,16 @@ def test_partial_rules_are_owner_only(configured):
 
 def test_catalog_edit_ignores_stale_rules(configured):
     saved = meta(configured)
-    saved["stackPrizeProgram"]["rules"][0]["id"] = "latest"
+    saved["rewardProgram"]["rules"][0]["id"] = "latest"
     configured.Table("games").put_item(Item=saved)
-    stale = deepcopy(saved["stackPrizeProgram"])
+    stale = deepcopy(saved["rewardProgram"])
     stale["rules"] = []
     stale["catalog"][0]["name"] = "Updated pizza"
     result = request(configured, {"action": "catalog", "program": stale})
     assert result["statusCode"] == 200, result
-    assert meta(configured)["stackPrizeProgram"]["rules"] == saved["stackPrizeProgram"]["rules"]
-    assert meta(configured)["stackPrizeProgram"]["catalog"][0]["name"] == "Updated pizza"
-    assert meta(configured)["stackPrizeStock"]["pizza"]["remaining"] == 97
+    assert meta(configured)["rewardProgram"]["rules"] == saved["rewardProgram"]["rules"]
+    assert meta(configured)["rewardProgram"]["catalog"][0]["name"] == "Updated pizza"
+    assert meta(configured)["rewardStock"]["pizza"]["remaining"] == 97
 
 
 def test_rules_reject_deactivation_between_read_and_transaction(configured, monkeypatch):
@@ -188,9 +190,9 @@ def test_rules_reject_deactivation_between_read_and_transaction(configured, monk
 
     monkeypatch.setattr(prizes, "transact", close_then_write)
     result = request(configured, {"action": "rules", "rules": [],
-                                  "expectedRevision": reward_conditions.revision(saved["stackPrizeProgram"])})
+                                  "expectedRevision": reward_conditions.revision(saved["rewardProgram"])})
     assert result["statusCode"] == 409
-    assert meta(configured)["stackPrizeProgram"] == saved["stackPrizeProgram"]
+    assert meta(configured)["rewardProgram"] == saved["rewardProgram"]
 
 
 def native_meta(dynamo):
@@ -204,7 +206,7 @@ def native_meta(dynamo):
 
 def test_native_top_only_preserves_other_prize_fields(configured):
     saved = native_meta(configured)
-    result = game._handle_put(operator_event({"gameId": "ABC123", "rewardConditions": {
+    result = event_update.update(operator_event({"gameId": "ABC123", "rewardConditions": {
         "rankingTopX": 7, "expectedRevision": reward_conditions.revision(saved["prizeCatalog"]),
     }}))
     assert result["statusCode"] == 200, result
@@ -237,12 +239,12 @@ def test_native_top_rejects_catalog_race_without_revision_increment(configured):
 
 def test_native_catalog_save_preserves_current_ranking_top(configured, monkeypatch):
     saved = native_meta(configured)
-    monkeypatch.setattr(game, "_get_game", lambda _: meta(configured))
-    monkeypatch.setattr(game, "_get_user", lambda _: {})
-    monkeypatch.setattr(game, "_is_user_pro", lambda _: True)
+    monkeypatch.setattr(resources, "get_game", lambda _: meta(configured))
+    monkeypatch.setattr(resources, "get_user", lambda _: {})
+    monkeypatch.setattr(resources, "is_user_pro", lambda _: True)
     catalog = deepcopy(saved["prizeCatalog"])
     catalog["ranking"].update(topX=1, name="New medal")
-    result = game._handle_put(operator_event({"gameId": "ABC123", "prizeCatalog": catalog,
+    result = event_update.update(operator_event({"gameId": "ABC123", "prizeCatalog": catalog,
                                              "preserveRewardConditions": True}))
     assert result["statusCode"] == 200, result
     assert meta(configured)["prizeCatalog"]["ranking"]["topX"] == 3
@@ -261,7 +263,7 @@ def test_legacy_implicit_active_events_can_edit_conditions(configured, game_type
         assert meta(configured)["prizeCatalog"]["ranking"]["topX"] == 5
     else:
         result = request(configured, {"action": "rules", "rules": [],
-                                      "expectedRevision": reward_conditions.revision(saved["stackPrizeProgram"])})
+                                      "expectedRevision": reward_conditions.revision(saved["rewardProgram"])})
         assert result["statusCode"] == 200, result
 
 
@@ -269,7 +271,7 @@ def test_legacy_implicit_active_events_can_edit_conditions(configured, game_type
 def test_owned_configuration_snapshot_supports_legacy_inactive_games(configured, active):
     saved = {**meta(configured), "isActive": active}
     configured.Table("games").put_item(Item=saved)
-    result = game._handle_get(operator_event({}, gameId="ABC123", configuration="true"))
+    result = event_read.get(operator_event({}, gameId="ABC123", configuration="true"))
     assert result["statusCode"] == 200, result
     body = json.loads(result["body"])
     assert body["game"]["gameId"] == "ABC123"

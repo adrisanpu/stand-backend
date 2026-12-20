@@ -8,18 +8,13 @@ from unittest.mock import patch
 
 import pytest
 
-from stand_common import basket
-from stand_common import game_lifecycle, stack_prizes
+from stand_common.games.basket import rules as basket
+from stand_common import game_lifecycle, rewards as stack_prizes
 from tests.email_fake import FakeDynamoError
 from tests.stack_prize_fake import Condition, PrizeDynamo
 
 ROOT = Path(__file__).parent.parent
-SCORE_DIR = ROOT / "src" / "stand_prod_game_score"
-if str(SCORE_DIR) not in sys.path:
-    sys.path.insert(0, str(SCORE_DIR))
-spec = importlib.util.spec_from_file_location("basket_score", SCORE_DIR / "games" / "basket.py")
-score_api = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(score_api)
+from stand_common.games.basket import scoring as score_api
 
 
 def test_v1_known_reachable_shot_scores():
@@ -171,7 +166,7 @@ def _shared_prize_program(*, stock=3):
 def _shared_prize_rig(monkeypatch, *, stock=3):
     for key, value in {
         "GAMES_TABLE": "games", "GAMEPLAYER_TABLE": "players",
-        "STACK_PRIZES_TABLE": "prizes",
+        "AWARDS_TABLE": "prizes",
     }.items():
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("PRIZE_INVENTORY_TABLE", raising=False)
@@ -179,9 +174,9 @@ def _shared_prize_rig(monkeypatch, *, stock=3):
     program = _shared_prize_program(stock=stock)
     game = {
         "gameId": "ABC123", "ownerUserId": "owner", "gameType": "BASKET",
-        "isActive": True, "stackPrizeState": "open",
-        "stackPrizeProgram": program,
-        "stackPrizeStock": stack_prizes.initial_stock(program),
+        "isActive": True, "rewardState": "open",
+        "rewardProgram": program,
+        "rewardStock": stack_prizes.initial_stock(program),
         "type": {"BASKET": basket.BASKET_CONFIG.copy()},
     }
     player = {
@@ -235,7 +230,7 @@ def test_score_start_finish_grants_all_basket_rules_and_canje(monkeypatch):
     assert len([row for row in stack_prizes.records(rig, "ABC123")
                 if row.get("id", "").startswith("award_")]) == 2
     assert rig.Table("games").get_item(Key={"gameId": "ABC123"})["Item"][
-        "stackPrizeStock"]["score-prize"]["remaining"] == 2
+        "rewardStock"]["score-prize"]["remaining"] == 2
 
     award = next(row for row in stack_prizes.records(rig, "ABC123")
                  if row.get("id", "").startswith("award_"))
@@ -274,7 +269,7 @@ def test_missing_basket_stock_is_recorded_and_grant_retry_is_idempotent(monkeypa
     allocations = [row for row in records if row.get("kind") == "allocation"]
     assert allocations and all(row["state"] == "out_of_stock" for row in allocations)
     assert rig.Table("games").get_item(Key={"gameId": "ABC123"})["Item"][
-        "stackPrizeStock"]["score-prize"]["remaining"] == 0
+        "rewardStock"]["score-prize"]["remaining"] == 0
 
 
 def test_basket_late_finish_is_valid_until_precise_deadline_then_close_expires_pending(monkeypatch):
@@ -331,7 +326,7 @@ def test_assignment_exposes_attempt_snapshot_and_derived_status():
 
 
 def test_shared_prize_program_guard_rejects_non_basket_sources_and_conditions():
-    from stand_common import stack_prizes
+    from stand_common import rewards as stack_prizes
     stand = {"version": 3, "catalog": [{"id": "p", "source": "stand"}], "rules": []}
     stack_prizes._validate_basket_program(stand)
     with pytest.raises(stack_prizes.PrizeError):

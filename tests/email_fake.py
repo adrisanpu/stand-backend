@@ -2,11 +2,12 @@
 from copy import deepcopy
 from threading import RLock
 
+from botocore.exceptions import ClientError
 
-class FakeDynamoError(Exception):
+
+class FakeDynamoError(ClientError):
     def __init__(self, code, reasons=None):
-        super().__init__(code)
-        self.response = {"Error": {"Code": code}}
+        super().__init__({"Error": {"Code": code, "Message": code}}, "Test")
         if reasons is not None:
             self.response["CancellationReasons"] = reasons
 
@@ -25,6 +26,12 @@ class FakeDynamo:
     def Table(self, name):
         return self.tables.setdefault(name, FakeTable(self, name))
 
+    def batch_get_item(self, RequestItems):
+        return {"Responses": {
+            name: [row for key in request["Keys"] if (row := self.Table(name).get_item(Key=key).get("Item"))]
+            for name, request in RequestItems.items()
+        }}
+
     def seed(self, table_name, item):
         table = self.Table(table_name)
         with self.lock:
@@ -38,6 +45,8 @@ class FakeDynamo:
     def _key(table_name, item):
         if "clientId" in item and "recordKey" in item:
             return item["clientId"], item["recordKey"]
+        if "gameId" in item and "key" in item:
+            return item["gameId"], item["key"]
         if "id" in item:
             return (item["id"],)
         if "gameId" in item and "playerId" in item:
@@ -66,6 +75,16 @@ class FakeTable:
 
     def query(self, **kwargs):
         key_condition = kwargs.get("KeyConditionExpression")
+        if isinstance(key_condition, str) and "#key BETWEEN" in key_condition:
+            values = kwargs["ExpressionAttributeValues"]
+            with self.dynamo.lock:
+                keys = sorted(key for game, key in self.items
+                              if game == values[":game"] and values[":first"] <= key <= values[":last"])
+            rows = [{"key": key} for key in keys[:kwargs["Limit"]]]
+            page = {"Items": rows}
+            if len(rows) < len(keys):
+                page["LastEvaluatedKey"] = {"gameId": values[":game"], **rows[-1]}
+            return page
         game_id = getattr(getattr(key_condition, "values", None), "gameId", None)
         if game_id is None and getattr(key_condition, "field", None) == "gameId":
             game_id = getattr(key_condition, "value", None)
@@ -149,14 +168,29 @@ class FakeTable:
             return True
         exists = item is not None
         item = item or {}
-        if condition == "attribute_not_exists(validationCodesInitialized)":
-            return "validationCodesInitialized" not in item
+        if condition == "attribute_not_exists(gameId)":
+            return not exists
+        if "lastPlayerId = :previous" in condition:
+            return (item.get("lastPlayerId", 0) == values[":previous"]
+                    and item.get("playersCount", 0) < values[":max"])
+        if "maxPlayers = :max" in condition:
+            return (exists and item.get("isActive", True) and item.get("lifecycleState", "active") == "active"
+                    and not any(field in item for field in ("archivedAt", "deletionStartedAt", "deletedAt"))
+                    and item.get("maxPlayers", 9999) == values[":max"])
+        if condition == "playerId = :removedPlayerId":
+            return item.get("playerId") == values[":removedPlayerId"]
+        if "playersCount = :previousCount" in condition:
+            return (item.get("playersCount") == values[":previousCount"]
+                    and item.get("validatedCount") == values[":previousValidated"])
+        if "attribute_exists(gameId) AND attribute_exists(playerId)" in condition:
+            return exists and all(item.get(field) == values.get(f":{field}")
+                                  for field in ("validated", "validationCode"))
+        if "attribute_not_exists(validated) OR validated =" in condition:
+            return exists and not item.get("validated", False)
         if condition == "attribute_exists(gameId) AND attribute_not_exists(archivedAt) AND attribute_not_exists(deletedAt)":
             return exists and "archivedAt" not in item and "deletedAt" not in item
-        if condition == "attribute_exists(gameId) AND attribute_not_exists(#codes.#code)":
-            return exists and names["#code"] not in item.get("validationCodes", {})
-        if condition == "attribute_exists(#codes.#code)":
-            return names["#code"] in item.get("validationCodes", {})
+        if condition == "attribute_exists(gameId)":
+            return exists
         if "lastSentAt" in condition:
             return "lastSentAt" not in item or item["lastSentAt"] <= values[":before"]
         if "#count" in condition:
@@ -218,20 +252,17 @@ class FakeTable:
 
     @staticmethod
     def _apply_update(item, expression, values, names):
-        if expression.startswith("SET validationCodes = :codes"):
-            item["validationCodes"] = deepcopy(values[":codes"])
-            item["validationCodesInitialized"] = values[":ready"]
-            item.setdefault("validationCodeCounter", values[":zero"])
-            item.setdefault("validationCodeOffset", values[":offset"])
+        if expression.startswith("SET playersCount = :playersCount"):
+            item.update(playersCount=values[":playersCount"], validatedCount=values[":validatedCount"])
             return
-        if expression == "SET validationCodeCounter = validationCodeCounter + :one":
-            item["validationCodeCounter"] += values[":one"]
+        if "ADD validatedCount :count" in expression:
+            item["validatedCount"] += values[":count"]
+            item["lastValidatedAt"] = values[":now"]
             return
-        if expression == "SET #codes.#code = :used":
-            item["validationCodes"][names["#code"]] = values[":used"]
-            return
-        if expression == "REMOVE #codes.#code":
-            item["validationCodes"].pop(names["#code"], None)
+        if "validatedAt = " in expression:
+            item.update(validated=True, validatedAt=values.get(":t", values.get(":now")))
+            if ":state" in values:
+                item["mobilePlay"] = values[":state"]
             return
         if "ADD participationCount :one" in expression:
             item["ownerUserId"] = values[":owner"]
@@ -258,11 +289,8 @@ class FakeTable:
         if "ADD playersCount :one" in expression:
             item["playersCount"] = int(item.get("playersCount", 0)) + int(values[":one"])
             item["lastJoinAt"] = values[":now"]
-            item["updatedAt"] = values[":now"]
-            return
-        if "ADD playersCount :neg" in expression:
-            item["playersCount"] = int(item.get("playersCount", 0)) + int(values[":neg"])
-            item["updatedAt"] = values[":now"]
+            item["lastPlayerId"] = values[":pid"]
+            item.setdefault("validatedCount", values[":zero"])
             return
         if "lastSentAt = :now" in expression:
             item.update(lastSentAt=values[":now"], challengeId=values[":cid"], expiresAt=values[":ttl"])
@@ -277,19 +305,6 @@ class FakeTable:
         if "verifiedAt = if_not_exists" in expression:
             item.setdefault("verifiedAt", values[":at"])
             item["verificationMethod"] = values[":method"]
-            return
-        if "SET lastJoinAt" in expression:
-            item.update(lastJoinAt=values[":now"], updatedAt=values[":now"])
-            item["playersCount"] = int(item.get("playersCount", 0)) + int(values[":one"])
-            return
-        if "if_not_exists(playersCount, :z)" in expression:
-            item.setdefault("playersCount", values[":z"])
-            item.setdefault("validatedCount", values[":z"])
-            return
-        if "ADD playersCount :one SET lastJoinAt" in expression:
-            item["playersCount"] = int(item.get("playersCount", 0)) + int(values[":one"])
-            item["lastJoinAt"] = values[":now"]
-            item["updatedAt"] = values[":now"]
             return
         if "SET" in expression:
             attr = names.get("#state", "state")

@@ -1,6 +1,8 @@
+from decimal import Decimal
+
 from boto3.dynamodb.conditions import Key
 
-from stand_common import stack_prizes
+from stand_common import rewards as stack_prizes
 from stand_common.utils import _as_int, _get_claims, _resp, log, OPTIONAL_PARTICIPANT_FIELDS
 
 
@@ -33,6 +35,7 @@ def get_form_responses(event, game_id, games_table, gameplayer_table, dynamo):
                 questions.append({
                     "id": question_id,
                     "text": question.get("text") if isinstance(question.get("text"), str) else "",
+                    **{key: question[key] for key in ("type", "min", "max") if key in question},
                     "options": [
                         {"title": option["title"], "payload": option["payload"]}
                         for option in options
@@ -61,7 +64,9 @@ def get_form_responses(event, game_id, games_table, gameplayer_table, dynamo):
                     answers = {}
                 answers = {
                     key: value for key, value in answers.items()
-                    if isinstance(key, str) and isinstance(value, str)
+                    if isinstance(key, str) and (isinstance(value, str)
+                        or (isinstance(value, (int, Decimal)) and not isinstance(value, bool))
+                        or (isinstance(value, list) and all(isinstance(item, str) for item in value)))
                 }
                 completed_at = blob.get("quizCompletedAt") if isinstance(blob, dict) else None
                 players.append({
@@ -81,7 +86,7 @@ def get_form_responses(event, game_id, games_table, gameplayer_table, dynamo):
                 break
 
         prize_events = []
-        for award in stack_prizes.records(dynamo, game_id):
+        for award in stack_prizes.award_records(dynamo, game_id):
             if not isinstance(award.get("id"), str) or not award["id"].startswith("award_"):
                 continue
             awarded_at = award.get("createdAt")

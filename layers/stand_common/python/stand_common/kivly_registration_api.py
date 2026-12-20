@@ -3,6 +3,7 @@ import os
 import time
 
 from stand_common import kivly_registration as registration
+from stand_common.game_access import KIVLY_GAMES
 from stand_common import kivly_resolver as resolver
 from stand_common.utils import _get_claims, _iso_now, _read_json_body, _resp, log
 
@@ -22,7 +23,7 @@ def handle(event, method, dynamo):
         ).get("Item")
         if not meta or meta.get("ownerUserId") != actor:
             return _resp(403, {"ok": False, "error": "Forbidden"})
-        if (meta.get("gameType") or "").upper() != "STACK":
+        if (meta.get("gameType") or "").upper() not in KIVLY_GAMES:
             raise registration.RegistrationError("UnsupportedGameType", 400)
         table = registration._table(dynamo)
         if method == "GET":
@@ -51,7 +52,8 @@ def handle(event, method, dynamo):
                     break
             return _resp(200, {"ok": True, "requests": requests})
         body = _read_json_body(event)
-        if (not isinstance(body, dict) or set(body) != {"requestId"}
+        if (not isinstance(body, dict) or body.get("gameId", game_id) != game_id
+                or set(body) - {"gameId"} != {"requestId"}
                 or not isinstance(body["requestId"], str)
                 or not body["requestId"].startswith("registration:") or len(body["requestId"]) != 77):
             raise registration.RegistrationError("InvalidRequest", 400)
@@ -75,7 +77,7 @@ def handle(event, method, dynamo):
         resolver._reset_scan(approved)
         try:
             table.put_item(
-                Item=approved, ConditionExpression="revision = :revision AND #state = :review",
+                Item=resolver.index_registration(approved), ConditionExpression="revision = :revision AND #state = :review",
                 ExpressionAttributeNames={"#state": "state"},
                 ExpressionAttributeValues={":revision": record["revision"], ":review": "review_required"},
             )

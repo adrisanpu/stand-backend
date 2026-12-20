@@ -3,7 +3,7 @@ from copy import deepcopy
 
 import pytest
 
-from stand_common import game_lifecycle as lifecycle, stack_auto_close, stack_prizes as prizes
+from stand_common import game_lifecycle as lifecycle, auto_close as stack_auto_close, rewards as prizes
 from tests.test_game_lifecycle import awards, task as lifecycle_task
 from tests.test_reward_conditions import configured, request  # noqa: F401
 from tests.test_stack_prize_rules import (  # noqa: F401
@@ -24,7 +24,7 @@ def save(dynamo, rules, **extra):
 
 
 def final_rule(dynamo):
-    return [{**deepcopy(meta(dynamo)["stackPrizeProgram"]["rules"][0]),
+    return [{**deepcopy(meta(dynamo)["rewardProgram"]["rules"][0]),
              "id": "final_top", "condition": "top_final", "topX": 1}]
 
 
@@ -41,12 +41,12 @@ def schedule(dynamo, minutes=1):
 def test_invalid_duration_does_not_save_rules_or_enqueue(configured, clock, duration):
     response = save(configured, final_rule(configured), autoClose=duration)
     assert json.loads(response["body"])["error"] == "InvalidStackAutoClose"
-    assert meta(configured)["stackPrizeProgram"]["rules"][0]["condition"] == "completed"
+    assert meta(configured)["rewardProgram"]["rules"][0]["condition"] == "completed"
     assert prizes.records(configured, "ABC123") == []
 
 
 def test_requires_final_top_and_preserves_or_replaces_schedule(configured, clock):
-    result = save(configured, meta(configured)["stackPrizeProgram"]["rules"], autoClose={"hours": 0, "minutes": 1})
+    result = save(configured, meta(configured)["rewardProgram"]["rules"], autoClose={"hours": 0, "minutes": 1})
     assert json.loads(result["body"])["error"] == "StackAutoCloseRequiresFinalTop"
     old_revision = json.loads(request(configured, {}, "GET")["body"])["programRevision"]
     row = schedule(configured)
@@ -99,7 +99,7 @@ def test_worker_applies_deadline_and_grace_without_duplicate_awards(configured, 
     clock[0] = 1060
     with pytest.raises(prizes.PrizeError, match="StackClosing"):
         prizes.start(configured, meta(configured), player(configured), ATTEMPT)
-    assert request(configured, {"action": "catalog", "program": meta(configured)["stackPrizeProgram"]})["statusCode"] == 409
+    assert request(configured, {"action": "catalog", "program": meta(configured)["rewardProgram"]})["statusCode"] == 409
     legacy_attempt = {**legacy["type"]["STACK"]["attempt"], "status": "finished", "finishedAt": "2026-10-26T12:01:00Z"}
     prizes.finish(configured, meta(configured), legacy, legacy_attempt, 10)
     clock[0] = 1100
@@ -110,7 +110,7 @@ def test_worker_applies_deadline_and_grace_without_duplicate_awards(configured, 
     assert not meta(configured)["isActive"]
     clock[0] = 1179
     lifecycle.finish(configured, closing)
-    assert meta(configured)["stackPrizeState"] == "closing"
+    assert meta(configured)["rewardState"] == "closing"
     finish(configured, 20)
     clock[0] = 1180
     with pytest.raises(prizes.PrizeError, match="StackClosed"):

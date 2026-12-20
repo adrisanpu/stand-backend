@@ -5,13 +5,16 @@ import re
 import struct
 import zlib
 
+from stand_common.prize_models import normalize_model_id, valid_model_id
+from stand_common.game_access import RANKING_GAMES
+
 
 MAX_PRIZE_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_PNG_DECODED_BYTES = 64 * 1024 * 1024
 PRIZE_IMAGE_URL_TTL = 3600
 
-VALIDATION_PRIZE_GAMES = frozenset({"EMPAREJA2", "CUPIDO", "SEMAFORO", "L3TRAS"})
-RANKING_PRIZE_GAMES = frozenset({"T1MER", "STACK", "BASKET"})
+VALIDATION_PRIZE_GAMES = frozenset({"EMPAREJA2", "LETRAS"})
+RANKING_PRIZE_GAMES = RANKING_GAMES
 PRIZE_SLOTS = frozenset({"validation", "ranking", "raffle"})
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _PRIZE_KEY_RE = re.compile(
@@ -72,7 +75,7 @@ def validate_prize_catalog(catalog, game_type: str, raffles_enabled: bool,
     for slot, prize in catalog.items():
         if not isinstance(prize, dict):
             raise ValueError(f"prizeCatalog.{slot} must be an object.")
-        allowed_fields = {"name", "limit", "imageKey", "sharedPrizeId"}
+        allowed_fields = {"name", "limit", "imageKey", "sharedPrizeId", "modelId"}
         if slot == "ranking":
             allowed_fields.add("topX")
         if set(prize) - allowed_fields:
@@ -94,6 +97,15 @@ def validate_prize_catalog(catalog, game_type: str, raffles_enabled: bool,
         if limit is not None and (type(limit) is not int or limit < 0):
             raise ValueError(f"prizeCatalog.{slot}.limit must be a non-negative integer or null.")
         existing_prize = existing_catalog.get(slot) or {}
+        if shared_prize:
+            model_id = valid_model_id(shared_prize.get("modelId"))
+        elif "modelId" in prize:
+            try:
+                model_id = normalize_model_id(prize.get("modelId"))
+            except ValueError as exc:
+                raise ValueError(f"prizeCatalog.{slot}.modelId is not a valid prize model.") from exc
+        else:
+            model_id = valid_model_id(existing_prize.get("modelId"))
         image_key = shared_prize.get("imageKey") if shared_prize else prize.get("imageKey", existing_prize.get("imageKey"))
         key_is_committed = image_key is None or prize_image_key(owner_id, game_id, slot, image_key)
         key_is_staged = image_key is not None and staged_prize_image_key(
@@ -102,6 +114,8 @@ def validate_prize_catalog(catalog, game_type: str, raffles_enabled: bool,
         if image_key is not None and shared_prize is None and not (key_is_committed or key_is_staged):
             raise ValueError(f"prizeCatalog.{slot}.imageKey is not a valid uploaded image for this game.")
         normalized_prize = {"name": name, "limit": limit, "imageKey": image_key}
+        if model_id is not None:
+            normalized_prize["modelId"] = model_id
         if shared_prize:
             normalized_prize["sharedPrizeId"] = shared_id
         if slot == "ranking":
@@ -121,6 +135,8 @@ def validate_prize_catalog(catalog, game_type: str, raffles_enabled: bool,
                 "limit": previous.get("limit"),
                 "imageKey": previous.get("imageKey"),
             }
+            if valid_model_id(previous.get("modelId")) is not None:
+                previous_prize["modelId"] = valid_model_id(previous.get("modelId"))
             if previous.get("sharedPrizeId") is not None:
                 previous_prize["sharedPrizeId"] = previous["sharedPrizeId"]
             if normalized_prize != previous_prize or key_is_staged:
@@ -324,6 +340,7 @@ def serialize_prize_catalog(catalog, owner_id: str, game_id: str, bucket: str,
         shared_prize = shared.get(prize.get("sharedPrizeId"))
         if shared_prize:
             image_key = shared_prize.get("imageKey")
+            model_id = valid_model_id(shared_prize.get("modelId"))
             image_url = None
             if image_key:
                 if not bucket:
@@ -333,9 +350,14 @@ def serialize_prize_catalog(catalog, owner_id: str, game_id: str, bucket: str,
                     Params={"Bucket": bucket, "Key": image_key},
                     ExpiresIn=PRIZE_IMAGE_URL_TTL,
                 )
-            output[slot] = {
+            entry = {
                 **prize, "name": shared_prize["name"], "imageKey": image_key, "imageUrl": image_url,
             }
+            if model_id is not None:
+                entry["modelId"] = model_id
+            else:
+                entry.pop("modelId", None)
+            output[slot] = entry
             continue
         image_key = prize.get("imageKey")
         image_url = None
@@ -351,5 +373,11 @@ def serialize_prize_catalog(catalog, owner_id: str, game_id: str, bucket: str,
             )
             if not image_url:
                 raise RuntimeError(f"Could not create a read URL for the {slot} prize image.")
-        output[slot] = {**prize, "imageUrl": image_url}
+        entry = {**prize, "imageUrl": image_url}
+        model_id = valid_model_id(prize.get("modelId"))
+        if model_id is not None:
+            entry["modelId"] = model_id
+        else:
+            entry.pop("modelId", None)
+        output[slot] = entry
     return output

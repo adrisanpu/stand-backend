@@ -8,7 +8,7 @@ from tests.email_fake import FakeDynamoError
 
 ROOT = Path(__file__).parent.parent
 spec = importlib.util.spec_from_file_location(
-    "account_profile_lambda", ROOT / "src" / "stand_prod_user_fn_user" / "lambda_function.py",
+    "account_profile_lambda", ROOT / "src" / "account_api" / "lambda_function.py",
 )
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)

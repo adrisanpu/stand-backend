@@ -1,3 +1,4 @@
+from dataclasses import replace
 import io
 import json
 import re
@@ -8,11 +9,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from stand_common import email_verification as verification
+from stand_common import email_verification as verification, event_runtime
 from stand_common.email_verification import identity_id
 from stand_common.utils import default_participant_fields
 from tests.email_fake import FakeDynamo, FakeDynamoError
 from tests.test_public_web import assign_mod, public_mod
+
+from participant_api import overview, participants, player_api, registration_api
 
 
 SECRET = "email-verification-test-secret-long-enough"
@@ -43,22 +46,12 @@ class FakeSes:
             raise self.exception
 
 
-class FakeLambda:
-    def __init__(self):
-        self.calls = []
-
-    def invoke(self, **kwargs):
-        self.calls.append(kwargs)
-        event = json.loads(kwargs["Payload"].decode("utf-8"))
-        result = assign_mod.lambda_handler(event, None)
-        return {"Payload": io.BytesIO(json.dumps(result).encode("utf-8"))}
-
-
 @pytest.fixture
 def rig(monkeypatch):
     dynamo = FakeDynamo()
     ses = FakeSes()
-    invoke = FakeLambda()
+    invoke = MagicMock(wraps=assign_mod.enroll)
+    monkeypatch.setattr(assign_mod, "enroll", invoke)
     monkeypatch.setenv("EMAIL_VERIFICATION_TABLE", "verification")
     monkeypatch.setenv("CLIENT_INDEX_TABLE", "clients")
     monkeypatch.setenv("EMAIL_SENDER_ADDRESS", "no-reply@playstand.app")
@@ -71,37 +64,33 @@ def rig(monkeypatch):
     monkeypatch.setattr(verification, "ClientError", FakeDynamoError)
     monkeypatch.setattr(verification, "BotoCoreError", FakeDynamoError)
     monkeypatch.setattr(assign_mod, "PLAYER_TOKEN_SECRET", SECRET)
-    monkeypatch.setattr(public_mod, "PLAYER_TOKEN_SECRET", SECRET)
+    monkeypatch.setattr(participants, "PLAYER_TOKEN_SECRET", SECRET)
     monkeypatch.setattr(assign_mod, "dynamo_r", dynamo)
-    monkeypatch.setattr(public_mod, "dynamo_r", dynamo)
+    monkeypatch.setattr(participants, "dynamo_r", dynamo)
     monkeypatch.setattr(assign_mod, "games_table", dynamo.Table("games"))
     monkeypatch.setattr(assign_mod, "gp_table", dynamo.Table("players"))
-    monkeypatch.setattr(public_mod, "games_table", dynamo.Table("games"))
-    monkeypatch.setattr(public_mod, "gp_table", dynamo.Table("players"))
-    monkeypatch.setattr(assign_mod, "Key", FakeKeyExpression)
-    monkeypatch.setattr(public_mod, "Key", FakeKeyExpression)
+    monkeypatch.setattr(participants, "games_table", dynamo.Table("games"))
+    monkeypatch.setattr(participants, "gp_table", dynamo.Table("players"))
+    monkeypatch.setattr(overview.t1mer.leaderboard, "Key", FakeKeyExpression)
     monkeypatch.setattr(assign_mod, "ClientError", FakeDynamoError)
-    monkeypatch.setattr(assign_mod, "ASSIGNERS", {
-        "T1MER": lambda _event: {"type": {"T1MER": {}}},
-    })
-    monkeypatch.setattr(public_mod, "ASSIGN_LAMBDA", "assign-web")
-    monkeypatch.setattr(public_mod, "lambda_client", invoke)
-    monkeypatch.setattr(public_mod.boto3, "client", lambda service: ses if service == "ses" else MagicMock())
+    monkeypatch.setitem(assign_mod.GAMES, "T1MER", replace(assign_mod.GAMES["T1MER"], assign=lambda _event: {"type": {"T1MER": {}}}))
+
+    monkeypatch.setattr(participants.boto3, "client", lambda service: ses if service == "ses" else MagicMock())
     dynamo.seed("games", {
         "gameId": GAME_ID,
         "ownerUserId": "owner",
         "gameType": "T1MER",
         "isActive": True,
         "maxPlayers": 10,
-        "participantFields": default_participant_fields("T1MER"),
-        "playersCount": 0,
+        "participantFields": {**default_participant_fields("T1MER"),
+                              "phone": {"enabled": True, "required": True}},
     })
     return {"dynamo": dynamo, "ses": ses, "invoke": invoke}
 
 
 def api_event(path, body, ip="203.0.113.8"):
     return {
-        "rawPath": f"/v1/public/{path}",
+        "rawPath": f"/v2/public/events/{body.get('gameId', GAME_ID)}/{'sessions' if path == 'join' else path}",
         "requestContext": {"http": {"method": "POST", "sourceIp": ip}},
         "body": json.dumps(body),
     }
@@ -139,6 +128,9 @@ def seed_returning_player(rig, **overrides):
         "profilePicUrl": "https://example.test/profile.png", **overrides,
     }
     rig["dynamo"].seed("players", player)
+    rig["dynamo"].seed("verification", {
+        "id": identity_id(SECRET, player["gameId"], player["email"]), "playerId": player["playerId"],
+    })
     return player
 
 
@@ -335,7 +327,7 @@ def test_resume_delivery_failure_returns_error_not_details_or_access(rig):
     response = resume_request()
     assert response["statusCode"] == 502
     assert response_body(response)["error"] == "EmailDeliveryFailed"
-    assert rig["invoke"].calls == []
+    assert rig["invoke"].call_count == 0
 
 
 def join(rig, challenge_id, code, game_id=GAME_ID):
@@ -438,7 +430,7 @@ def test_email_registration_ignores_legacy_instagram_participant_field(rig):
         item for item in rig["dynamo"].rows("verification")
         if item.get("id", "").startswith("challenge:")
     )
-    assert challenge["registration"] == {"email": EMAIL, "username": "Player", "phone": "+34612345678"}
+    assert challenge["registration"] == {"email": EMAIL, "username": "Player"}
 
 
 def test_phone_is_bound_to_the_verified_form_not_the_final_join_body(rig):
@@ -599,12 +591,12 @@ def test_assign_rejects_forged_or_misbound_receipts_before_email_recovery(rig, t
             assign_mod, "_find_verified_player",
             lambda *_args: pytest.fail("invalid receipt reached existing-player recovery"),
         )
-        result = assign_mod.lambda_handler({
+        result = assign_mod.enroll({
             "source": "web", "game_id": game_id, "email": email,
             "username": "Player",
             "phone": "+34612345678",
             "email_verification": receipt,
-        }, None)
+        })
     finally:
         monkeypatch.undo()
     assert result["ok"] is False
@@ -619,11 +611,11 @@ def test_direct_web_assign_without_receipt_cannot_recover_existing_player(rig, m
         assign_mod, "_find_verified_player",
         lambda *_args: pytest.fail("unverified request recovered an existing player"),
     )
-    result = assign_mod.lambda_handler({
+    result = assign_mod.enroll({
         "source": "web", "game_id": GAME_ID, "email": EMAIL,
         "username": "Player",
         "phone": "+34612345678",
-    }, None)
+    })
     assert result == {"ok": False, "reason": "VerificationRequired"}
     assert rig["dynamo"].rows("players")[0]["playerId"] == 7
 
@@ -635,7 +627,7 @@ def test_public_join_does_not_accept_email_as_a_verification_bypass(rig):
     response = api_call("join", {"gameId": GAME_ID, "email": EMAIL})
     assert response["statusCode"] == 403
     assert response_body(response)["error"] == "VerificationRequired"
-    assert rig["invoke"].calls == []
+    assert rig["invoke"].call_count == 0
     assert rig["dynamo"].rows("players")[0]["playerId"] == 7
 
 
@@ -648,7 +640,7 @@ def test_legacy_optional_email_cannot_bypass_verification(rig):
     })
     assert response["statusCode"] == 403
     assert response_body(response)["error"] == "VerificationRequired"
-    assert rig["invoke"].calls == []
+    assert rig["invoke"].call_count == 0
     assert not rig["dynamo"].rows("players")
 
 
@@ -661,7 +653,7 @@ def test_verified_join_atomically_creates_player_count_and_identity(rig):
     assert result["ok"] is True
     assert result["playerToken"]
     assert "email_verification" not in result
-    invoke_payload = json.loads(rig["invoke"].calls[0]["Payload"].decode("utf-8"))
+    invoke_payload = rig["invoke"].call_args_list[0].args[0]
     assert invoke_payload["email_verification"].startswith(challenge["challengeId"] + ".")
     assert invoke_payload["email"] == EMAIL
     player = rig["dynamo"].rows("players")[0]
@@ -669,7 +661,13 @@ def test_verified_join_atomically_creates_player_count_and_identity(rig):
     assert player["verificationMethod"] == "email-code"
     assert player["verifiedAt"]
     game = rig["dynamo"].Table("games").get_item(Key={"gameId": GAME_ID})["Item"]
-    assert game["playersCount"] == 1
+    assert event_runtime.RUNTIME_FIELDS.isdisjoint(game)
+    runtime = event_runtime.read(rig["dynamo"], GAME_ID)
+    assert runtime["playersCount"] == runtime["lastPlayerId"] == 1
+    assert runtime["validatedCount"] == 0
+    assert event_runtime.players_by_code(
+        rig["dynamo"], rig["dynamo"].Table("players"), GAME_ID, player["validationCode"],
+    ) == [player]
     mapping = rig["dynamo"].Table("verification").get_item(
         Key={"id": identity_id(SECRET, GAME_ID, EMAIL)}
     )["Item"]
@@ -682,7 +680,7 @@ def test_verified_join_atomically_creates_player_count_and_identity(rig):
 
 
 @pytest.mark.parametrize("game_type", [
-    "L3TRAS", "CUPIDO", "SEMAFORO", "INFOCARDS", "IMPOSTOR",
+    "LETRAS", "IMPOSTOR",
 ])
 def test_other_web_games_allow_verified_email_join_and_recovery(rig, game_type):
     game = rig["dynamo"].Table("games").get_item(Key={"gameId": GAME_ID})["Item"]
@@ -704,26 +702,23 @@ def test_other_web_games_allow_verified_email_join_and_recovery(rig, game_type):
     assert player["email"] == EMAIL
     assert player["verificationMethod"] == "email-code"
     assert player["verifiedAt"]
-    recovered = public_mod._player_response(game, player, GAME_ID, player["playerId"], result["playerToken"])
+    recovered = player_api._player_response(game, player, GAME_ID, player["playerId"], result["playerToken"])
     assert json.loads(recovered["body"])["assignment"]
 
 
 @pytest.mark.parametrize("game_type", ["T1MER", "STACK", "EMPAREJA2"])
 def test_username_is_bound_persisted_recovered_and_used_for_display(rig, monkeypatch, game_type):
-    from stand_common import stack
+    from stand_common.games.stack import rules as stack
 
-    monkeypatch.setattr(public_mod, "Key", FakeKeyExpression)
-    monkeypatch.setattr(stack, "Key", FakeKeyExpression)
+    monkeypatch.setattr(stack.leaderboard, "Key", FakeKeyExpression)
     game = rig["dynamo"].Table("games").get_item(Key={"gameId": GAME_ID})["Item"]
     game["gameType"] = game_type
     game["participantFields"] = {
         "email": {"required": True}, "instagram": {"required": True},
-        "phone": {"required": False},
+        "phone": {"required": False, "enabled": True},
     }
     rig["dynamo"].seed("games", game)
-    monkeypatch.setattr(assign_mod, "ASSIGNERS", {
-        game_type: lambda _event: {"type": {game_type: {}}},
-    })
+    monkeypatch.setitem(assign_mod.GAMES, game_type, replace(assign_mod.GAMES[game_type], assign=lambda _event: {"type": {game_type: {}}}))
     contact = {"phone": "+34 612345678"}
     challenge = response_body(request_code(username="  Ana 🌟  ", **contact))
     record = rig["dynamo"].Table("verification").get_item(
@@ -744,11 +739,11 @@ def test_username_is_bound_persisted_recovered_and_used_for_display(rig, monkeyp
     assert "participantPhotoKey" not in player
     name_key = "participantName" if game_type == "EMPAREJA2" else "displayName"
     assert result["assignment"][name_key] == "Ana 🌟"
-    invoke_payload = json.loads(rig["invoke"].calls[0]["Payload"].decode("utf-8"))
+    invoke_payload = rig["invoke"].call_args_list[0].args[0]
     assert invoke_payload["username"] == "Ana 🌟"
     assert "instagram_username" not in invoke_payload
 
-    recovered = public_mod._handle_get_player({
+    recovered = player_api.get_player_state({
         "requestContext": {"http": {"method": "POST"}},
         "body": json.dumps({"gameId": GAME_ID, "playerToken": result["playerToken"]}),
     })
@@ -763,7 +758,7 @@ def test_username_is_bound_persisted_recovered_and_used_for_display(rig, monkeyp
             "status": "finished", "finishedAt": "2026-10-17T12:00:00Z",
         })
         rig["dynamo"].seed("players", player)
-        ranking = public_mod._t1mer_ranking(GAME_ID) if game_type == "T1MER" else (
+        ranking = overview._t1mer_ranking(GAME_ID) if game_type == "T1MER" else (
             stack.get_ranking(GAME_ID, rig["dynamo"].Table("players"))["results"]
         )
         assert ranking[0]["username"] == "Ana 🌟"
@@ -790,21 +785,19 @@ def test_new_verified_registration_recovers_existing_name_without_renaming(rig, 
     assert rig["dynamo"].rows("players")[0]["username"] == "Original"
 
 
-def test_verified_registration_recovers_legacy_player_without_requiring_stored_name(rig):
-    rig["dynamo"].seed("players", {
-        "gameId": GAME_ID, "playerId": 7, "email": EMAIL, "type": {"T1MER": {}},
-    })
+def test_verified_registration_fills_missing_legacy_name_without_new_player(rig):
+    seed_returning_player(rig, playerId=7, username="", type={"T1MER": {}})
     challenge = response_body(request_code(username="New registration name"))
     result = response_body(join(rig, challenge["challengeId"], sent_code(rig)))
     assert result["alreadyJoined"] is True
-    assert result["assignment"]["displayName"] == EMAIL.split("@", 1)[0]
-    assert "username" not in rig["dynamo"].rows("players")[0]
-    recovered = public_mod._handle_get_player({
+    assert result["assignment"]["displayName"] == "New registration name"
+    assert rig["dynamo"].rows("players")[0]["username"] == "New registration name"
+    recovered = player_api.get_player_state({
         "requestContext": {"http": {"method": "POST"}},
         "body": json.dumps({"gameId": GAME_ID, "playerToken": result["playerToken"]}),
     })
     assert recovered["statusCode"] == 200
-    assert response_body(recovered)["assignment"]["displayName"] == verification.mask_email(EMAIL)
+    assert response_body(recovered)["assignment"]["displayName"] == "New registration name"
 
 
 @pytest.mark.parametrize("username", [123, False, [], {}, "a" * 101, "Ana\x00", "Ana\x85B"])
@@ -829,26 +822,24 @@ def test_server_receipt_binds_username_against_assignment_tampering(rig, tampere
     _, receipt = verification.confirm_code(
         rig["dynamo"].Table("verification"), SECRET, GAME_ID, challenge["challengeId"], sent_code(rig),
     )
-    result = assign_mod.lambda_handler({
+    result = assign_mod.enroll({
         "source": "web", "game_id": GAME_ID, "email": EMAIL,
         "username": tampered, "email_verification": receipt, "phone": "+34612345678",
-    }, None)
+    })
     assert result == {"ok": False, "reason": "missing_username" if tampered is None else "VerificationRequired"}
     assert rig["dynamo"].rows("players") == []
 
 
 def test_same_challenge_retry_is_idempotent_and_preserves_stack_attempts_and_progress(rig, monkeypatch):
-    import stand_common.stack as stack
+    import stand_common.games.stack.rules as stack
 
     game = rig["dynamo"].Table("games").get_item(Key={"gameId": GAME_ID})["Item"]
     game["gameType"] = "STACK"
     game["participantFields"] = default_participant_fields("STACK")
     rig["dynamo"].seed("games", game)
-    monkeypatch.setattr(assign_mod, "ASSIGNERS", {
-        "STACK": lambda _event: {
+    monkeypatch.setitem(assign_mod.GAMES, "STACK", replace(assign_mod.GAMES["STACK"], assign=lambda _event: {
             "type": {"STACK": {"attempts": 0, "progress": {"level": 0, "score": 0}}},
-        },
-    })
+        }))
     monkeypatch.setattr(stack, "public_assignment", lambda *_args: {"score": 0})
     challenge = response_body(request_code(phone="+34 612345678"))
     code = sent_code(rig)
@@ -873,7 +864,7 @@ def test_same_challenge_retry_is_idempotent_and_preserves_stack_attempts_and_pro
     )["Item"]["type"]["STACK"]
     assert persisted["attempts"] == 4
     assert persisted["progress"] == {"level": 3, "score": 88}
-    assert rig["dynamo"].Table("games").get_item(Key={"gameId": GAME_ID})["Item"]["playersCount"] == 1
+    assert event_runtime.read(rig["dynamo"], GAME_ID)["playersCount"] == 1
 
 
 def test_new_challenge_recovers_existing_player_after_lost_response(rig, monkeypatch):
@@ -888,7 +879,7 @@ def test_new_challenge_recovers_existing_player_after_lost_response(rig, monkeyp
     assert recovered["statusCode"] == 200
     assert response_body(recovered)["alreadyJoined"] is True
     assert len(rig["dynamo"].rows("players")) == 1
-    assert rig["dynamo"].Table("games").get_item(Key={"gameId": GAME_ID})["Item"]["playersCount"] == 1
+    assert event_runtime.read(rig["dynamo"], GAME_ID)["playersCount"] == 1
 
 
 def test_simultaneous_confirmed_joins_create_at_most_one_player(rig):
@@ -902,12 +893,41 @@ def test_simultaneous_confirmed_joins_create_at_most_one_player(rig):
     assert all(response["statusCode"] == 200 for response in responses)
     assert sum(not response_body(response)["alreadyJoined"] for response in responses) == 1
     assert len(rig["dynamo"].rows("players")) == 1
-    assert rig["dynamo"].Table("games").get_item(Key={"gameId": GAME_ID})["Item"]["playersCount"] == 1
+    assert event_runtime.read(rig["dynamo"], GAME_ID)["playersCount"] == 1
+    assert len(rig["dynamo"].rows("runtime")) == 2
+
+
+def test_contending_verified_players_cannot_overbook_the_last_slot(rig):
+    db = rig["dynamo"]
+    db.seed("games", {**db.rows("games")[0], "maxPlayers": 1})
+    table = db.Table("verification")
+    for number in (1, 2):
+        db.seed("verification", {
+            "id": f"challenge:{number}", "verifiedAt": 1, "expiresAt": 9999999999, "attempts": 0,
+        })
+        db.seed("verification", {"id": f"recipient:{number}", "challengeId": str(number)})
+
+    def enroll(number):
+        return assign_mod._put_verified_player(
+            table, {"id": f"challenge:{number}", "recipientId": f"recipient:{number}"},
+            {"gameId": GAME_ID, "playerId": 1, "email": f"user{number}@example.com", "validationCode": 1000 + number},
+            1, "now",
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(enroll, (1, 2))) == ["created", "full"]
+    winner, = db.rows("players")
+    assert event_runtime.read(db, GAME_ID)["playersCount"] == 1
+    assert [r["key"] for r in db.rows("runtime") if "playerId" in r] == [f"CODE#{winner['validationCode']}"]
+    assert len(db.rows("verification")) == 5
 
 
 def test_capacity_failure_rolls_back_player_and_identity_transaction(rig):
     game = rig["dynamo"].Table("games").get_item(Key={"gameId": GAME_ID})["Item"]
-    game.update(maxPlayers=1, playersCount=1)
+    game.update(maxPlayers=1)
+    rig["dynamo"].seed("runtime", {
+        "gameId": GAME_ID, "key": "RUNTIME", "playersCount": 1, "validatedCount": 0, "lastPlayerId": 1,
+    })
     rig["dynamo"].seed("games", game)
     challenge = response_body(request_code())
     response = join(rig, challenge["challengeId"], sent_code(rig))
@@ -915,7 +935,8 @@ def test_capacity_failure_rolls_back_player_and_identity_transaction(rig):
     assert response["statusCode"] == 403
     assert response_body(response)["error"] == "player_limit_reached"
     assert rig["dynamo"].rows("players") == []
-    assert rig["dynamo"].Table("games").get_item(Key={"gameId": GAME_ID})["Item"]["playersCount"] == 1
+    assert event_runtime.read(rig["dynamo"], GAME_ID)["playersCount"] == 1
+    assert len(rig["dynamo"].rows("runtime")) == 1
     assert rig["dynamo"].Table("verification").get_item(
         Key={"id": identity_id(SECRET, GAME_ID, EMAIL)}
     ) == {}
@@ -938,13 +959,13 @@ def test_retry_recovers_atomic_join_if_challenge_finalization_fails(rig, monkeyp
     first = join(rig, challenge["challengeId"], code)
     assert first["statusCode"] != 200
     assert len(rig["dynamo"].rows("players")) == 1
-    assert rig["dynamo"].Table("games").get_item(Key={"gameId": GAME_ID})["Item"]["playersCount"] == 1
+    assert event_runtime.read(rig["dynamo"], GAME_ID)["playersCount"] == 1
 
     retry = join(rig, challenge["challengeId"], code)
     assert retry["statusCode"] == 200
     assert response_body(retry)["alreadyJoined"] is True
     assert len(rig["dynamo"].rows("players")) == 1
-    assert rig["dynamo"].Table("games").get_item(Key={"gameId": GAME_ID})["Item"]["playersCount"] == 1
+    assert event_runtime.read(rig["dynamo"], GAME_ID)["playersCount"] == 1
 
 
 def test_ses_failure_is_explicit_and_returns_no_challenge_or_code(rig):
@@ -953,8 +974,8 @@ def test_ses_failure_is_explicit_and_returns_no_challenge_or_code(rig):
     body = response_body(response)
 
     assert response["statusCode"] == 502
-    assert body == {"ok": False, "error": "EmailDeliveryFailed", "retryAfter": 60}
-    assert "challengeId" not in body and "code" not in body
+    assert not body["ok"] and body["error"] == "EmailDeliveryFailed" and body["retryAfter"] == 60
+    assert "challengeId" not in body and body["code"] == "EmailDeliveryFailed"
     challenge = next(row for row in rig["dynamo"].rows("verification") if row["id"].startswith("challenge:"))
     assert challenge["state"] == "failed"
     assert len([row for row in rig["dynamo"].rows("verification") if row["id"].startswith("rate:")]) == 3
@@ -963,41 +984,22 @@ def test_ses_failure_is_explicit_and_returns_no_challenge_or_code(rig):
 @pytest.mark.parametrize("signature", ["", "A" * 64, "g" * 64, "0" * 63, "\u00e9" * 64])
 def test_malformed_receipt_signatures_are_rejected_not_internal_errors(rig, signature):
     challenge = response_body(request_code())
-    result = assign_mod.lambda_handler({
+    result = assign_mod.enroll({
         "source": "web", "game_id": GAME_ID, "email": EMAIL,
         "email_verification": challenge["challengeId"] + "." + signature,
         "phone": "+34612345678",
         "username": "Player",
-    }, None)
+    })
     assert result == {"ok": False, "reason": "VerificationRequired"}
     assert rig["dynamo"].rows("players") == []
 
 
-@pytest.mark.parametrize(
-    ("raw", "function_error"),
-    [
-        ('{"ok": true}', "Unhandled"),
-        ("", None),
-        ("null", None),
-        ("[]", None),
-        ('{"ok": "true"}', None),
-        ('{"assignment": {}}', None),
-        ("not-json", None),
-    ],
-)
-def test_assignment_invocation_errors_never_return_a_success_session(rig, monkeypatch, raw, function_error):
+def test_local_enrollment_failure_cannot_return_success(rig):
     challenge = response_body(request_code())
-
-    def invoke(**_kwargs):
-        result = {"Payload": io.BytesIO(raw.encode("utf-8"))}
-        if function_error:
-            result["FunctionError"] = function_error
-        return result
-
-    monkeypatch.setattr(rig["invoke"], "invoke", invoke)
+    rig["invoke"].side_effect = RuntimeError("internal")
     response = join(rig, challenge["challengeId"], sent_code(rig))
     assert response["statusCode"] == 500
-    assert response_body(response) == {"ok": False, "error": "InternalError"}
+    assert response_body(response)["code"] == "InternalError"
     assert rig["dynamo"].rows("players") == []
 
 
@@ -1020,7 +1022,7 @@ def test_game_changes_before_registration_transaction_do_not_consume_capacity(
         return original_get(**kwargs)
 
     def change_game_before_commit(TransactItems):
-        if any(action.get("Update", {}).get("TableName") == "games" for action in TransactItems):
+        if any(action.get("ConditionCheck", {}).get("TableName") == "games" for action in TransactItems):
             with rig["dynamo"].lock:
                 if game_change == "inactive":
                     game_table.items[(GAME_ID,)]["isActive"] = False
@@ -1036,5 +1038,4 @@ def test_game_changes_before_registration_transaction_do_not_consume_capacity(
     assert any(read.get("ConsistentRead") is True for read in reads)
     assert rig["dynamo"].rows("players") == []
     assert table.get_item(Key={"id": identity_id(SECRET, GAME_ID, EMAIL)}) == {}
-    if game_change == "inactive":
-        assert original_get(Key={"gameId": GAME_ID})["Item"]["playersCount"] == 0
+    assert rig["dynamo"].rows("runtime") == []

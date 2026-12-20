@@ -5,8 +5,8 @@ Reads stand-backend/scripts/empareja2_catalog_items.json and writes each item
 to the catalog table. Each item has: catalogId, pairId (unique), pairGroupId,
 characterId (number), characterName.
 
-If you already have old empareja2 rows (e.g. PAIR#0001... or PAIR#0001#CHAR#0001...),
-run scripts/migrate_empareja2_remove_pair_rows.py first to remove PAIR rows.
+If old empareja2 rows exist (e.g. PAIR#0001... or PAIR#0001#CHAR#0001...),
+coordinate their migration before seeding; no removal script is included.
 Items with the same (catalogId, pairId) are overwritten; to do a full replace,
 delete all EMPAREJA2#CHARACTERS#v1 rows in the table before running this script.
 

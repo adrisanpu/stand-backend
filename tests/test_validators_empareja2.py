@@ -1,10 +1,9 @@
-"""Tests for stand_prod_game_validate/validators/empareja2.py"""
+"""Tests for stand_common.games.empareja2.validation"""
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent / "src" / "stand_prod_game_validate"))
 
-from validators.empareja2 import validate_empareja2
+from stand_common.games.empareja2.validation import validate_empareja2
 
 
 # ---------------------------------------------------------------------------
@@ -60,7 +59,6 @@ def _ctx(players, codes):
         "player_profile_pic_url": lambda p: (
             f"https://media.example.com/{p['participantPhotoKey']}" if p.get("participantPhotoKey") else ""
         ),
-        "inc_validated_count": None,
         "log": lambda msg, data=None: None,
     }
 

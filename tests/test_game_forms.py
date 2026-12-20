@@ -4,6 +4,9 @@ from unittest.mock import MagicMock
 import pytest
 from stand_common import game_forms as forms
 
+from operator_api import event_read, event_update, resources
+from participant_api import participants, player_api
+
 
 @pytest.fixture
 def meta():
@@ -35,6 +38,54 @@ def db(monkeypatch):
 def draft(meta):
     return {"formConfig": forms.config(meta), "questions": forms.questions(meta),
             "participantFields": meta["participantFields"], "expectedRevision": forms.revision(meta)}
+
+
+@pytest.mark.parametrize("game_type,connected,email,expected", [
+    ("T1MER", False, False, None),
+    ("T1MER", False, True, "prizeEmail"),
+    ("STACK", False, False, None),
+    ("STACK", False, True, "prizeEmail"),
+    ("STACK", True, False, "kivly"),
+    ("STACK", True, True, "kivly"),
+    ("T1MER", True, False, None),
+    ("T1MER", True, True, "prizeEmail"),
+])
+def test_form_phone_requirement_reason_matches_effective_integration(
+    db, meta, monkeypatch, game_type, connected, email, expected,
+):
+    from stand_common import kivly_registration
+    meta["gameType"] = game_type
+    meta["participantFields"]["phone"] = {"enabled": False, "required": False}
+    meta["prizeNotification"] = {"play": True, "email": email}
+    conn = {"locationId": "location", "clubSettings": {
+        "clubName": "Club", "privacyUrl": "https://club.test/privacy", "termsUrl": "https://club.test/terms",
+    }} if connected else None
+    monkeypatch.setattr(kivly_registration, "connection", lambda *_: conn)
+    result = forms.operator_shape(db, meta)
+    assert result["phoneRequiredBy"] == expected
+    assert result["participantFields"]["phone"] == {
+        "enabled": expected is not None, "required": expected is not None,
+    }
+
+
+def test_manually_required_phone_has_no_integration_reason_and_save_returns_null(db, meta):
+    request = draft(meta)
+    db.Table.return_value.update_item.return_value = {"Attributes": meta}
+    result = forms.save(db, meta, request)
+    assert result["phoneRequiredBy"] is None
+    assert result["participantFields"]["phone"] == {"enabled": True, "required": True}
+
+
+def test_form_save_returns_prize_email_phone_requirement_reason(db, meta):
+    meta["prizeNotification"] = {"play": True, "email": True}
+    request = draft(meta)
+    db.Table.return_value.update_item.return_value = {"Attributes": meta}
+    result = forms.save(db, meta, request)
+    assert result["phoneRequiredBy"] == "prizeEmail"
+    assert result["participantFields"]["phone"] == {"enabled": True, "required": True}
+    assert "phoneRequiredBy" not in db.Table.return_value.update_item.call_args.kwargs[
+        "ExpressionAttributeValues"
+    ][":fields"]
 
 
 @pytest.mark.parametrize("at", ["after_registration", "after_game", "prize", "raffle"])
@@ -87,6 +138,45 @@ def test_question_limits(meta):
     q["options"] *= 2
     with pytest.raises(forms.FormError):
         forms.normalize_questions([q], "ABC123")
+
+def test_new_types_validate_and_survive_question_roundtrip(meta):
+    single = forms.questions(meta)[0]
+    multi = {"id": "q2", "text": "Multiple", "type": "multiple", "options": [
+        {"title": str(i), "payload": f"ABC123_q2_o{i}"} for i in range(50)]}
+    rating = {"id": "q3", "text": "Rating", "type": "rating", "options": [], "min": -100, "max": 100}
+    normalized = forms.normalize_questions([single, multi, rating], "ABC123")
+    assert forms.normalize_questions([{"id": "q4", "text": "Legacy client", "options": [
+        {"title": "Yes"}, {"title": "No"}]}], "ABC123")[0]["options"][0]["payload"] == "ABC123_q4_a"
+    meta["quizOrder"] = [q["id"] for q in normalized]
+    meta["quizQuestions"] = {q["id"]: {k: v for k, v in q.items() if k != "id"} for q in normalized}
+    assert forms.questions(meta) == normalized
+    with pytest.raises(forms.FormError):
+        forms.normalize_questions([{"id": f"q{i}", "text": "Q", "options": single["options"]} for i in range(51)], "ABC123")
+    with pytest.raises(forms.FormError):
+        forms.normalize_questions([{**multi, "options": multi["options"] + [{"title": "extra", "payload": "extra"}]}], "ABC123")
+    for bad in [{"min": -101, "max": 0}, {"min": 0, "max": 0}, {"min": 0, "max": 101}, {"min": True, "max": 10}]:
+        with pytest.raises(forms.FormError):
+            forms.normalize_questions([{**rating, **bad}], "ABC123")
+
+
+
+
+def test_submit_multiple_and_rating_and_reject_invalid_values(db, meta, player):
+    meta["quizOrder"] = ["q1", "q2"]
+    meta["quizQuestions"] = {
+        "q1": {"text": "Multiple", "type": "multiple", "options": [
+            {"title": "A", "payload": "a"}, {"title": "B", "payload": "b"}]},
+        "q2": {"text": "Rating", "type": "rating", "options": [], "min": -2, "max": 2},
+    }
+    for answers in ({"q1": [], "q2": 0}, {"q1": ["a", "a"], "q2": 0},
+                    {"q1": ["x"], "q2": 0}, {"q1": ["a"], "q2": 3},
+                    {"q1": ["a"], "q2": True}, {"q1": "a", "q2": 1}):
+        with pytest.raises(forms.FormError, match="InvalidQuizAnswers"):
+            forms.submit(db, meta, player, answers, forms.revision(meta))
+    answers = {"q1": ["a", "b"], "q2": 0}
+    forms.submit(db, meta, player, answers, forms.revision(meta))
+    ops = db.meta.client.transact_write_items.call_args.kwargs["TransactItems"]
+    assert ops[1]["Update"]["ExpressionAttributeValues"][":next"]["T1MER"]["quizAnswers"] == answers
 
 
 def test_locked_checks_all_query_pages(db, meta, player):
@@ -220,7 +310,7 @@ def test_after_game_cannot_be_submitted_before_real_completion(db, meta, player)
 @pytest.mark.parametrize("game_type,blob,expected", [
     ("STACK", {"attempt": {"status": "started"}}, False),
     ("STACK", {"attempt": {"status": "finished"}}, True),
-    ("RULET4", {"result": {"index": 1}}, True),
+    ("RULETA", {"result": {"index": 1}}, True),
     ("T1MER", {"score": 0}, True),
 ])
 def test_finished_uses_authoritative_result(game_type, blob, expected):
@@ -255,13 +345,12 @@ def test_partial_historical_answers_also_lock_structure(db, meta, player):
 
 def test_pending_prize_does_not_expose_a_usable_token(meta, player, monkeypatch):
     import json
-    from tests.test_public_web import public_mod
     meta["gameType"] = "EMPAREJA2"
     meta["formConfig"]["quizMoment"] = "prize"
-    monkeypatch.setattr(public_mod.kivly_registration, "require_player", lambda *_: None)
-    monkeypatch.setattr(public_mod, "_empareja2_assignment_from_player", lambda *_: {"playerId": 1})
-    monkeypatch.setattr(public_mod, "_empareja2_prizes", lambda *_: [{"kind": "validation", "token": "secret", "delivered": False}])
-    response = public_mod._player_response(meta, player, "ABC123", 1, "session")
+    monkeypatch.setattr(participants.kivly_registration, "require_player", lambda *_: None)
+    monkeypatch.setattr(player_api, "_empareja2_assignment_from_player", lambda *_: {"playerId": 1})
+    monkeypatch.setattr(player_api, "_empareja2_prizes", lambda *_: [{"kind": "validation", "token": "secret", "delivered": False}])
+    response = player_api._player_response(meta, player, "ABC123", 1, "session")
     value = json.loads(response["body"])
     assert value["prizes"][0]["token"] is None
     assert value["quiz"]["prizePending"] is True
@@ -269,17 +358,17 @@ def test_pending_prize_does_not_expose_a_usable_token(meta, player, monkeypatch)
 
 def test_operator_form_route_persists_and_returns_confirmed_contract(db, meta, monkeypatch):
     import json
-    from tests.test_participant_fields import game, operator_event
+    from tests.test_participant_fields import operator_event
     request = draft(meta)
     request["formConfig"]["registrationTitle"] = "Welcome"
     updated = {**meta, "formConfig": request["formConfig"], "formRevision": "revision-2"}
     table = db.Table.return_value
     table.get_item.return_value = {"Item": meta}
     table.update_item.return_value = {"Attributes": updated}
-    monkeypatch.setattr(game, "dynamodb", db)
-    monkeypatch.setattr(game, "games_table", table)
-    monkeypatch.setattr(game, "_is_user_pro", lambda _: True)
-    result = game._handle_put(operator_event({"gameId": "ABC123", "form": request}))
+    monkeypatch.setattr(resources, "dynamodb", db)
+    monkeypatch.setattr(resources, "games_table", table)
+    monkeypatch.setattr(resources, "is_user_pro", lambda _: True)
+    result = event_update.update(operator_event({"gameId": "ABC123", "form": request}))
     assert result["statusCode"] == 200
     value = json.loads(result["body"])
     assert value["formConfig"]["registrationTitle"] == "Welcome"
@@ -289,18 +378,18 @@ def test_operator_form_route_persists_and_returns_confirmed_contract(db, meta, m
 
 
 def test_operator_form_route_rejects_other_owner(db, meta, monkeypatch):
-    from tests.test_participant_fields import game, operator_event
+    from tests.test_participant_fields import operator_event
     table = db.Table.return_value
     table.get_item.return_value = {"Item": {**meta, "ownerUserId": "different"}}
-    monkeypatch.setattr(game, "games_table", table)
-    result = game._handle_put(operator_event({"gameId": "ABC123", "form": draft(meta)}))
+    monkeypatch.setattr(resources, "games_table", table)
+    result = event_update.update(operator_event({"gameId": "ABC123", "form": draft(meta)}))
     assert result["statusCode"] == 403
     table.update_item.assert_not_called()
 
 
 def test_operator_game_metadata_includes_shared_event_appearance(db, meta, monkeypatch):
     import json
-    from tests.test_participant_fields import game, operator_event
+    from tests.test_participant_fields import operator_event
     meta["formConfig"].update({
         "logoKey": "users/owner/logos/logo.png",
         "bannerKey": "users/owner/logos/banner.png",
@@ -308,11 +397,11 @@ def test_operator_game_metadata_includes_shared_event_appearance(db, meta, monke
     })
     table = db.Table.return_value
     table.get_item.return_value = {"Item": meta}
-    monkeypatch.setattr(game, "games_table", table)
+    monkeypatch.setattr(resources, "games_table", table)
     monkeypatch.setattr(forms, "image_url", lambda key: f"https://signed.test/{key}" if key else None)
     event = operator_event({})
     event["queryStringParameters"] = {"gameId": "ABC123"}
-    result = game._handle_get(event)
+    result = event_read.get(event)
     assert result["statusCode"] == 200
     value = json.loads(result["body"])
     assert value["formConfig"]["appearance"] == meta["formConfig"]["appearance"]
@@ -321,20 +410,20 @@ def test_operator_game_metadata_includes_shared_event_appearance(db, meta, monke
 
 
 def test_operator_form_route_rejects_quiz_change_without_plan(db, meta, monkeypatch):
-    from tests.test_participant_fields import game, operator_event
+    from tests.test_participant_fields import operator_event
     table = db.Table.return_value
     table.get_item.return_value = {"Item": meta}
-    monkeypatch.setattr(game, "games_table", table)
-    monkeypatch.setattr(game, "_is_user_pro", lambda _: False)
+    monkeypatch.setattr(resources, "games_table", table)
+    monkeypatch.setattr(resources, "is_user_pro", lambda _: False)
     request = draft(meta)
     request["formConfig"]["quizMoment"] = "prize"
-    result = game._handle_put(operator_event({"gameId": "ABC123", "form": request}))
+    result = event_update.update(operator_event({"gameId": "ABC123", "form": request}))
     assert result["statusCode"] == 403
     table.update_item.assert_not_called()
 
 
 def test_operator_without_plan_can_disable_questionnaire(db, meta, monkeypatch):
-    from tests.test_participant_fields import game, operator_event
+    from tests.test_participant_fields import operator_event
     meta["quizLockedAt"] = "now"
     table = db.Table.return_value
     table.get_item.return_value = {"Item": meta}
@@ -343,14 +432,14 @@ def test_operator_without_plan_can_disable_questionnaire(db, meta, monkeypatch):
     table.update_item.return_value = {"Attributes": {
         **meta, "formConfig": request["formConfig"], "quizPreviousMoment": "after_registration",
     }}
-    monkeypatch.setattr(game, "dynamodb", db)
-    monkeypatch.setattr(game, "games_table", table)
-    monkeypatch.setattr(game, "_is_user_pro", lambda _: False)
-    result = game._handle_put(operator_event({"gameId": "ABC123", "form": request}))
+    monkeypatch.setattr(resources, "dynamodb", db)
+    monkeypatch.setattr(resources, "games_table", table)
+    monkeypatch.setattr(resources, "is_user_pro", lambda _: False)
+    result = event_update.update(operator_event({"gameId": "ABC123", "form": request}))
     assert result["statusCode"] == 200
     assert table.update_item.call_args.kwargs["ExpressionAttributeValues"][":quizPreviousMoment"] == "after_registration"
     disabled = table.update_item.return_value["Attributes"]
     table.get_item.return_value = {"Item": disabled}
     request = draft(disabled)
     request["formConfig"]["quizMoment"] = "after_registration"
-    assert game._handle_put(operator_event({"gameId": "ABC123", "form": request}))["statusCode"] == 403
+    assert event_update.update(operator_event({"gameId": "ABC123", "form": request}))["statusCode"] == 403

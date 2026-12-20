@@ -64,9 +64,9 @@ def completion_reward(dynamo, meta, player):
         return {"status": "none"}
     if record and (record["locationId"] != conn["locationId"] or record["customerId"] != customer_id):
         raise registration.RegistrationError("KivlyConnectionChanged", 409)
-    from stand_common import stack_prizes, prize_inventory
+    from stand_common import rewards as stack_prizes, prize_inventory
     if record and prize_inventory.enabled() and not record.get("redemptionId"):
-        assigned = next((row for row in stack_prizes.records(dynamo, meta["gameId"])
+        assigned = next((row for row in stack_prizes.player_records(dynamo, meta["gameId"], player["playerId"])
                          if row.get("playerId") == player["playerId"]
                          and (row.get("prize") or {}).get("id") == "legacy_kivly"), None)
         if assigned:
@@ -83,7 +83,7 @@ def completion_reward(dynamo, meta, player):
         record = table.get_item(Key={"id": key}, ConsistentRead=True).get("Item")
         if record:
             return _result(record)
-        assigned = next((row for row in stack_prizes.records(dynamo, meta["gameId"])
+        assigned = next((row for row in stack_prizes.player_records(dynamo, meta["gameId"], player["playerId"])
                          if row.get("playerId") == player["playerId"]
                          and (row.get("prize") or {}).get("id") == "legacy_kivly"), None)
         if assigned:
