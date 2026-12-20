@@ -18,11 +18,10 @@ See [LICENSE](LICENSE). For PyCharm setup, see
 
 ## Prerequisites and safeguards
 
-- The Meta Social Technologies MCP server `devtools` requires separate setup
-  and authentication; skill metadata does not install or connect it. If the
-  server or required tools are unavailable, consult public official Meta
-  documentation directly instead and report the unavailable MCP workflow.
-  Never fabricate tool results or request tokens in chat.
+- The Meta Social Technologies MCP server `devtools` must be configured and
+  authenticated separately; skill metadata does not install or connect it.
+  If the server or required tools are unavailable, stop and explain how to
+  connect it. Never fabricate tool results or request tokens in chat.
 - The server is external. Send only public, generic documentation queries and
   the fixed skill invocation metadata; never send source code, credentials,
   personal data, customer data, confidential business information, app IDs,
@@ -37,13 +36,12 @@ See [LICENSE](LICENSE). For PyCharm setup, see
 
 ## Research workflow
 
-1. If the intended product or use case is unclear, ask the user. Check whether
-   the discovery and skill-invocation tools are available; names may vary by
-   client. Respect the prerequisites and obtain approval before MCP calls.
-2. When using MCP, call `devtools_skill_invocation` with action `start` and
-   skill name `api-integration`. Supply that skill name in subsequent calls.
-3. Use `devtools_discovery` / `search_docs`, or official public documentation
-   directly when MCP is unavailable, for generic research covering
+1. If the intended product or use case is unclear, ask the user. Verify that
+   the server exposes the discovery and skill-invocation tools; names may vary
+   by client. Respect the prerequisites and obtain approval before any call.
+2. Call `devtools_skill_invocation` with action `start` and skill name
+   `api-integration`. Supply that skill name in subsequent `devtools` calls.
+3. Use `devtools_discovery` / `search_docs` for generic, public queries covering
    product overview, authentication and token lifecycle, permissions and app
    review, requested operations, webhooks, limits, and examples or SDKs.
    Refine queries and paginate where needed; cite current official sources and
@@ -57,7 +55,7 @@ See [LICENSE](LICENSE). For PyCharm setup, see
    separate, appropriately authorized process; this skill does not send account
    identifiers or inspect account data. Other Meta skills such as app review,
    webhook setup and API health are not included with this skill.
-6. If MCP was used, call `devtools_skill_invocation` with action `end` and
-   skill name `api-integration`. Report unavailable steps or failed calls
-   explicitly; do not claim that authentication or integration works without
-   verification.
+6. On completing the workflow, call `devtools_skill_invocation` with action
+   `end` and skill name `api-integration`. Report unavailable steps or failed
+   calls explicitly; do not claim that authentication or integration works
+   without verification.
