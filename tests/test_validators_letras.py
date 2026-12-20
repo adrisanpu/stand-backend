@@ -1,12 +1,11 @@
-"""Tests for stand_prod_game_validate/validators/letras.py (single code per request)."""
+"""Tests for stand_common.games.letras.validation (single code per request)."""
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT / "layers" / "stand_common" / "python"))
-sys.path.insert(0, str(ROOT / "src" / "stand_prod_game_validate"))
 
-from validators.letras import validate_letras
+from stand_common.games.letras.validation import validate_letras
 
 
 def _player(pid, code, letter, game_type="LETRAS", quiz_required=False, quiz_completed=False, photo_key=None):
@@ -59,7 +58,6 @@ def _ctx(players, codes, game_meta=None, game_type="LETRAS"):
         "player_profile_pic_url": lambda p: (
             f"https://media.example.com/{p['participantPhotoKey']}" if p.get("participantPhotoKey") else ""
         ),
-        "inc_validated_count": None,
     }
 
 

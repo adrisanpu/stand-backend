@@ -127,7 +127,9 @@ def bind_existing_player(dynamo, player, membership):
 
 
 def require_joinable(player):
-    stack = (player.get("type") or {}).get("STACK") or {}
-    attempt = stack.get("attempt") or {}
-    if stack.get("score") is not None or (attempt and attempt.get("status") != "started"):
-        _error("KivlyAlreadyPlayed")
+    from stand_common.game_access import KIVLY_GAMES
+    for game_type in KIVLY_GAMES:
+        blob = (player.get("type") or {}).get(game_type) or {}
+        attempt = blob.get("attempt") or {}
+        if blob.get("score") is not None or (attempt and attempt.get("status") != "started"):
+            _error("KivlyAlreadyPlayed")

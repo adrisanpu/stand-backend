@@ -7,7 +7,7 @@ from tests.test_email_verification import (
 )
 
 
-@pytest.mark.parametrize("game_type", ["T1MER", "STACK", "EMPAREJA2", "RULETA", "SEMAFORO", "LETRAS", "IMPOSTOR"])
+@pytest.mark.parametrize("game_type", ["T1MER", "STACK", "EMPAREJA2", "RULETA", "LETRAS", "IMPOSTOR"])
 def test_disabled_phone_is_respected_without_integration(game_type):
     meta = {"gameType": game_type, "participantFields": {"phone": {"enabled": False, "required": False}}}
     assert web_participant_fields(game_type, meta["participantFields"])["phone"] == {"enabled": False, "required": False}

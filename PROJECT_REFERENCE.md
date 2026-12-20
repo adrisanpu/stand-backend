@@ -17,9 +17,7 @@ that a dev or production stack has been updated.
 ## Editable Home and mobile gameplay
 
 The stand renders only a Home canvas; gameplay runs through participant-token
-endpoints on phones. LETRAS gathers codes on one phone; SEMAFORO and CUPIDO validate
-from one participant's phone; SEMAFORO's cross quiz alternates turns there.
-CUPIDO remains development-only.
+endpoints on phones. LETRAS gathers codes on one phone.
 `POST /public/player` with `action: "play"` uses revision/request IDs for retries;
 the server owns timing, validation, results, rewards, and private-answer evaluation.
 
@@ -99,7 +97,7 @@ Deploy config is in `samconfig.toml`:
 
 Region: `us-east-1`. Full dev setup: **[docs/DEV_ENVIRONMENT.md](docs/DEV_ENVIRONMENT.md)**.
 
-## Participant schema and dev migration
+## Participant schema
 
 Game participants use `verificationMethod` (currently `email-code`) and
 `verifiedAt` (an ISO timestamp). These describe identity verification, not game
@@ -136,28 +134,12 @@ The contact phone and membership phone are intentionally separate. Membership
 updates preserve recovery metadata and use optimistic concurrency. Reward email
 requires an `email-code` verification method, timestamp and valid email address.
 
-`scripts/migrate_gameplayer_schema.py` migrates only
-`stand-dev-gameplayer-table` in account `781283585341`, region `us-east-1`.
-It defaults to a paginated, read-only preflight:
-
-```bash
-python scripts/migrate_gameplayer_schema.py --profile stand-deploy-cli
-python scripts/migrate_gameplayer_schema.py --profile stand-deploy-cli --apply
-```
-
-There is **no legacy runtime fallback**. Before `--apply`, create and verify an
-on-demand DynamoDB backup and pause participant operations and asynchronous
-Kivly/prize workers. Deploy the new dev backend and migrate while they remain
-paused. Each item update atomically renames verification fields, merges Kivly
-metadata, removes obsolete attributes and checks their previously read values.
-Conflicting formats or values stop the migration; a partially applied run can be
-rerun after resolving the cause. The final consistent scan compares all records
-with their expected migrated values without logging participant data.
-
-Resume operations only after deployment and migration verification succeed.
-Keep the backup until the cutover is accepted. Rollback requires coordinating
-old code with old-schema data, not merely redeploying old code. Production is
-excluded: a future production deployment needs its own coordinated migration.
+There is **no legacy runtime fallback** for the old participant schema. The
+one-time dev migration script is no longer included, and its removal does not
+confirm that any environment was migrated. Migrating old data requires a
+separately reviewed procedure, backups and coordination of participant
+operations and asynchronous workers. Production needs its own coordinated
+migration; rollback requires coordinating old code with old-schema data.
 
 ## RULETA hard cutover and panel-prize reservations
 
@@ -184,18 +166,9 @@ alias for `RULET4`):
 
 ### Data migration (`RULET4` -> `RULETA`)
 
-`scripts/migrate_rulet4_to_ruleta.py` performs the one-time cutover of game
-records (`gameType` and `type.RULET4` -> `type.RULETA`), active-game roulette
-spin resets (preserving closed games and all non-roulette games), and any
-user/plan access lists referencing `RULET4`. It defaults to a read-only dry run:
-
-```bash
-# Dry-run inspection (no writes)
-python scripts/migrate_rulet4_to_ruleta.py --games-table stand-dev-game-table --players-table stand-dev-gameplayer-table --region us-east-1 --profile stand-deploy-cli
-
-# Apply during a coordinated maintenance window after DynamoDB backup
-python scripts/migrate_rulet4_to_ruleta.py --games-table stand-dev-game-table --players-table stand-dev-gameplayer-table --region us-east-1 --profile stand-deploy-cli --apply
-```
+The former one-time cutover script is no longer included. Its removal does not
+confirm that any environment was migrated. Existing `RULET4` data may require
+a separately reviewed migration and backup before using it with this backend.
 
 ## Structure
 
@@ -263,7 +236,6 @@ answers are non-empty arrays of distinct option payloads, and rating answers
 are integers within the question's `min` and `max`. Ratings have no options,
 and bounds must be integers between -100 and 100 with min less than max.
 There are technical limits of 50 questions and 50 options per choice question.
-SEMAFORO accepts only single-choice questions. Deploy the shared layer and
 affected functions before the frontend so newly saved types and answers work.
 Question/moment changes are rejected after any answers exist; presentation
 changes do not reset answers. Identical retries are idempotent.
@@ -316,7 +288,7 @@ and SAM route/environment changes together.
 
 ## Data model: game-table `type` column
 
-The game table (`stand-prod-game-table` in prod, `stand-dev-game-table` in dev) uses a generic **`type`** attribute (DynamoDB Map) for game-type-specific configuration, mirroring the pattern used in **stand-prod-gameplayer-table**. This avoids adding a new top-level column for each new game type.
+The v2 events and players tables (`stand-{env}-events-v2` and `stand-{env}-players-v2`) use a generic **`type`** attribute (DynamoDB Map) for game-type-specific configuration. This avoids adding a new top-level column for each new game type.
 
 - **Structure:** `type.<GAME_TYPE>` where `GAME_TYPE` is the same value as `gameType` in uppercase (e.g. `EMPAREJA2`).
 - **Usage:** Use the helpers from `stand_common.utils`: `get_game_type_blob(game_item, "EMPAREJA2")` to read and `set_game_type_blob(games_table, game_id, "EMPAREJA2", {...}, updated_at=...)` to write. New game types that need type-specific blobs should follow the same pattern and reuse the `type` column instead of defining new top-level attributes.
@@ -919,7 +891,7 @@ Authenticated `PUT /v1/game` accepts a `prizeCatalog` replacement:
 ```
 
 Catalog slots are optional and omitted slots are not configured. Validation is
-available for EMPAREJA2, CUPIDO, SEMAFORO and LETRAS; ranking for T1MER and
+available for EMPAREJA2 and LETRAS; ranking for T1MER and
 STACK; raffle prizes retain the existing paid-plan availability. `name` is a
 non-empty string (up to 200 characters), `limit` is a non-negative integer or
 `null`, and ranking `topX` is an integer from 1 to 100. `imageKey` may be

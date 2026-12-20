@@ -3,7 +3,7 @@ from email.parser import BytesParser
 
 import pytest
 
-from stand_common import prize_models, prizes, reward_email, shared_prizes, stack_prizes
+from stand_common import prize_models, prizes, reward_email, shared_prizes, rewards as stack_prizes
 from tests.test_shared_prizes import MemoryTable
 
 
@@ -42,7 +42,7 @@ def test_shared_prizes_validate_and_synchronize_model_id():
         "prizeCatalog": {"ranking": {
             "sharedPrizeId": "p1", "name": "Old", "imageKey": "prizes/owner/old.png", "limit": 5,
         }},
-        "stackPrizeProgram": {"catalog": [{
+        "rewardProgram": {"catalog": [{
             "id": "cat1", "source": "stand", "sharedPrizeId": "p1",
             "name": "Old", "imageKey": "prizes/owner/old.png", "stockTotal": 10,
         }]},
@@ -50,13 +50,13 @@ def test_shared_prizes_validate_and_synchronize_model_id():
 
     shared_prizes.synchronize(games, "owner", validated)
     assert games.items["ABC123"]["prizeCatalog"]["ranking"]["modelId"] == "chupito"
-    assert games.items["ABC123"]["stackPrizeProgram"]["catalog"][0]["modelId"] == "chupito"
+    assert games.items["ABC123"]["rewardProgram"]["catalog"][0]["modelId"] == "chupito"
 
     shared_prizes.synchronize(games, "owner", [
         {"id": "p1", "name": "Chupito casa", "imageKey": "prizes/owner/old.png"},
     ])
     assert "modelId" not in games.items["ABC123"]["prizeCatalog"]["ranking"]
-    assert "modelId" not in games.items["ABC123"]["stackPrizeProgram"]["catalog"][0]
+    assert "modelId" not in games.items["ABC123"]["rewardProgram"]["catalog"][0]
 
 
 def test_native_and_stack_catalogs_validate_and_propagate_model_id():
@@ -102,7 +102,7 @@ def test_native_and_stack_catalogs_validate_and_propagate_model_id():
     assert program["catalog"][0]["modelId"] == "camiseta"
     assert program["catalog"][1]["modelId"] == "entrada"
 
-    promo = stack_prizes.promotional_rules({"stackPrizeProgram": program})
+    promo = stack_prizes.promotional_rules({"rewardProgram": program})
     assert [p["modelId"] for p in promo[0]["prizes"]] == ["camiseta", "entrada"]
 
 

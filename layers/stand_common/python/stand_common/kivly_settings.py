@@ -8,9 +8,10 @@ import boto3
 from botocore.exceptions import ClientError
 
 from stand_common import kivly_registration as registration
+from stand_common.game_access import KIVLY_GAMES
 from stand_common.kivly import KivlyClient
 from stand_common.kivly_rewards import configured_reward
-from stand_common import stack_prizes
+from stand_common import rewards as stack_prizes
 from stand_common.utils import _get_claims, _read_json_body, _resp, log
 
 
@@ -190,7 +191,7 @@ def handle_game(event, method, dynamo, games, *, catalog=False):
         meta = games.get_item(Key={"gameId": body["gameId"]}, ConsistentRead=True).get("Item")
         if not meta or meta.get("ownerUserId") != owner:
             return _resp(403, {"ok": False, "error": "Forbidden"})
-        if (meta.get("gameType") or "").upper() != "STACK":
+        if (meta.get("gameType") or "").upper() not in KIVLY_GAMES:
             return _resp(400, {"ok": False, "error": "UnsupportedGameType"})
 
         conn = registration.connection(dynamo, owner)

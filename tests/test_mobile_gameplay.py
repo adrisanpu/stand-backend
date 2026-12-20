@@ -3,9 +3,12 @@ import json
 from unittest.mock import MagicMock
 
 import pytest
-from stand_common import game_forms, mobile_gameplay as mobile, stack_prizes
-from tests.test_public_web import public_mod, SECRET
+from stand_common import game_forms, rewards as stack_prizes
+from stand_common.games.letras import commands as mobile
+from tests.test_public_web import SECRET
 from stand_common.utils import issue_player_token
+
+from participant_api import gameplay, outcomes, participants, player_api
 
 
 @pytest.fixture
@@ -22,11 +25,11 @@ def game(monkeypatch):
 def world(monkeypatch, game):
     rows = {i: {"gameId": game["gameId"], "playerId": i, "username": f"Player {i}",
                 "validationCode": 1000 + i, "type": {
-                    "LETRAS": {"letter": "A"}, "SEMAFORO": {"quizCompleted": True, "quizAnswers": {"q2": "a"}},
+                    "LETRAS": {"letter": "A"},
                 }} for i in range(1, 4)}
     db = MagicMock()
     db.Table.return_value.get_item.side_effect = lambda Key, **_: {"Item": copy.deepcopy(rows[Key["playerId"]])}
-    monkeypatch.setattr(mobile, "_players_by_code", lambda table, gid, code: [
+    monkeypatch.setattr(mobile.event_runtime, "players_by_code", lambda dynamo, table, gid, code: [
         copy.deepcopy(p) for p in rows.values() if str(p["validationCode"]) == str(code)])
     transactions = []
     def persist(dynamo, meta, player, old, state, validated):
@@ -149,99 +152,18 @@ def test_closed_games_cannot_accept_actions(game, world, change):
     assert error.value.code == "GameInactive"
 
 
-def quiz_game(game):
-    game.update(gameType="SEMAFORO", quizOrder=["q1", "q2"],
-                quizQuestions={"q1": {"text": "Status", "options": [{"title": "Green", "payload": "green"}]},
-                               "q2": {"text": "Coffee?", "options": [
-                                   {"title": "Yes", "payload": "a"}, {"title": "No", "payload": "b"}]}})
-
-
-def test_cross_quiz_hides_answers_alternates_and_checks_on_server(game, world):
-    quiz_game(game)
-    move(game, world, "pair", code="1002")
-    public = mobile.assignment(game, world[0][1])
-    assert public["play"]["turn"] == {"guesser": "Player 1", "target": "Player 2", "ready": False}
-    assert "expected" not in json.dumps(public)
-    assert "quizAnswers" not in json.dumps(public)
-    assert "question" not in public["play"]["turn"]
-    move(game, world, "ready")
-    assert mobile.assignment(game, world[0][1])["play"]["turn"]["question"]["text"] == "Coffee?"
-    move(game, world, "answer", answer="a")
-    state = mobile.assignment(game, world[0][1])["play"]
-    assert state["lastCorrect"] and state["strikes"] == 0
-    assert state["turn"]["guesser"] == "Player 2"
-    move(game, world, "ready")
-    move(game, world, "answer", answer="b")
-    assert world[0][1]["mobilePlay"]["phase"] == "finished"
-    assert world[0][1]["mobilePlay"]["strikes"] == 1
-
-
-def test_expired_cross_quiz_answer_is_wrong_and_resume_keeps_deadline(game, world, monkeypatch):
-    quiz_game(game)
-    move(game, world, "pair", code="1002")
-    move(game, world, "ready")
-    assert mobile.assignment(game, world[0][1])["play"]["expiresAt"] == 105000
-    monkeypatch.setattr(mobile, "now_ms", lambda: 105000)
-    move(game, world, "answer", answer="a")
-    assert world[0][1]["mobilePlay"]["strikes"] == 1
-    assert not world[0][1]["mobilePlay"]["lastCorrect"]
-
-
-def test_cross_quiz_three_strikes_ends_without_extra_turn(game, world, monkeypatch):
-    quiz_game(game)
-    game["quizOrder"] += ["q3", "q4"]
-    for qid in ("q3", "q4"):
-        game["quizQuestions"][qid] = copy.deepcopy(game["quizQuestions"]["q2"])
-        for row in world[0].values():
-            row["type"]["SEMAFORO"]["quizAnswers"][qid] = "a"
-    move(game, world, "pair", code="1002")
-    for _ in range(3):
-        move(game, world, "ready")
-        move(game, world, "answer", answer="b")
-    assert world[0][1]["mobilePlay"]["result"] == "lost"
-    assert world[0][1]["mobilePlay"]["phase"] == "finished"
-    with pytest.raises(mobile.PlayError):
-        move(game, world, "ready")
-
-
-def test_partner_pending_quiz_is_rejected_before_pair_write(game, world):
-    quiz_game(game)
-    game["formConfig"] = {**game_forms.DEFAULT, "quizMoment": "after_registration"}
-    world[0][2]["type"]["SEMAFORO"]["quizCompleted"] = False
-    with pytest.raises(game_forms.FormError):
-        move(game, world, "pair", code="1002")
-    assert not world[2]
-
-
-def test_after_game_questionnaire_does_not_deadlock_pair_validation(game, world):
-    quiz_game(game)
-    game["formConfig"] = {**game_forms.DEFAULT, "quizMoment": "after_game"}
-    for participant in world[0].values():
-        participant["type"]["SEMAFORO"]["quizAnswers"] = {}
-        participant["type"]["SEMAFORO"]["quizCompleted"] = False
-    move(game, world, "pair", code="1002")
-    assert world[0][1]["mobilePlay"]["phase"] == "finished"
-
-
-def test_cupido_pair_is_distinct_and_has_no_unimplemented_matching_claim(game, world):
-    game["gameType"] = "CUPIDO"
-    with pytest.raises(mobile.PlayError) as error:
-        move(game, world, "pair", code="1001")
-    assert error.value.code == "SameCode"
-    move(game, world, "pair", code="1002")
-    assert world[0][1]["mobilePlay"]["result"] == "won"
-
-
 def test_transaction_guards_active_game_state_owner_and_all_player_validation(game, monkeypatch):
     db = MagicMock()
     monkeypatch.setattr(stack_prizes, "transact", MagicMock())
     own = {"playerId": 1, "mobilePlay": {"revision": 1, "phase": "idle"}}
     mobile._persist(db, game, own, own["mobilePlay"], {"revision": 2}, [own, {"playerId": 2}])
     ops = stack_prizes.transact.call_args.args[1]
-    assert len(ops) == 3
+    assert len(ops) == 4
     assert "isActive" in ops[0]["Update"]["ConditionExpression"]
     assert "deletedAt" in ops[0]["Update"]["ConditionExpression"]
-    assert ops[0]["Update"]["ExpressionAttributeValues"][":count"] == 2
+    assert "validatedCount" not in ops[0]["Update"]["UpdateExpression"]
+    assert ops[3]["Update"]["TableName"] == "runtime"
+    assert ops[3]["Update"]["ExpressionAttributeValues"][":count"] == 2
     assert "mobilePlay = :previous" in ops[1]["Update"]["ConditionExpression"]
     assert "validated = :no" in ops[1]["Update"]["ConditionExpression"]
     assert "validated = :no" in ops[2]["Update"]["ConditionExpression"]
@@ -258,8 +180,8 @@ def test_transaction_conflict_is_retryable(game, monkeypatch):
 def test_public_play_requires_own_game_token(game, monkeypatch, token_game):
     token = issue_player_token(token_game, 1, SECRET) if token_game else "invalid"
     action = MagicMock()
-    monkeypatch.setattr(public_mod.mobile_gameplay, "act", action)
-    response = public_mod._handle_get_player({"httpMethod": "POST", "body": json.dumps({
+    monkeypatch.setattr(gameplay.mobile_gameplay, "act", action)
+    response = player_api.get_player_state({"httpMethod": "POST", "body": json.dumps({
         "gameId": "ABC123", "playerToken": token, "action": "play",
     })})
     assert response["statusCode"] == 403
@@ -268,10 +190,10 @@ def test_public_play_requires_own_game_token(game, monkeypatch, token_game):
 
 def test_public_play_executes_and_rereads_safe_assignment(game, world, monkeypatch):
     token = issue_player_token("ABC123", 1, SECRET)
-    monkeypatch.setattr(public_mod, "_get_game", lambda *_: game)
-    monkeypatch.setattr(public_mod, "_get_player", lambda *_: world[0][1])
-    monkeypatch.setattr(public_mod, "dynamo_r", world[1])
-    response = public_mod._handle_get_player({"httpMethod": "POST", "body": json.dumps({
+    monkeypatch.setattr(participants, "get_game", lambda *_: game)
+    monkeypatch.setattr(participants, "get_player", lambda *_: world[0][1])
+    monkeypatch.setattr(participants, "dynamo_r", world[1])
+    response = player_api.get_player_state({"httpMethod": "POST", "body": json.dumps({
         "gameId": "ABC123", "playerToken": token, "action": "play",
         "move": "code", "code": "1001", "requestId": "request-1", "revision": 0,
     })})
@@ -285,26 +207,26 @@ def test_public_play_executes_and_rereads_safe_assignment(game, world, monkeypat
 
 def test_letras_prize_outcome_states():
     meta_no_prizes = {"gameId": "ABC123", "gameType": "LETRAS", "isActive": True}
-    assert public_mod._letras_prize_outcome(meta_no_prizes, {"validated": True}, [], [], lambda: False) == "not_applicable"
+    assert outcomes.letras_prize_outcome(meta_no_prizes, {"validated": True}, [], [], lambda: False) == "not_applicable"
 
     meta_val = {
         "gameId": "ABC123", "gameType": "LETRAS", "isActive": True,
         "prizeCatalog": {"validation": {"name": "Camiseta", "limit": 5}},
     }
-    assert public_mod._letras_prize_outcome(meta_val, {"validated": True}, [{"id": "award_1"}], [], lambda: False) == "won"
-    assert public_mod._letras_prize_outcome(meta_val, {"validated": True}, [], [{"slot": "validation"}], lambda: False) == "lost"
-    assert public_mod._letras_prize_outcome(meta_val, {"validated": False}, [], [], lambda: False) == "pending"
+    assert outcomes.letras_prize_outcome(meta_val, {"validated": True}, [{"id": "award_1"}], [], lambda: False) == "won"
+    assert outcomes.letras_prize_outcome(meta_val, {"validated": True}, [], [{"slot": "validation"}], lambda: False) == "lost"
+    assert outcomes.letras_prize_outcome(meta_val, {"validated": False}, [], [], lambda: False) == "pending"
 
     meta_closed = {
         **meta_val, "isActive": False, "lifecycleState": "inactive",
         "closeCycle": 1, "nativeSettledCycle": 1,
     }
-    assert public_mod._letras_prize_outcome(meta_closed, {"validated": False}, [], [], lambda: False) == "lost"
-    assert public_mod._letras_prize_outcome(meta_closed, {"validated": False}, [], [], lambda: True) == "pending"
+    assert outcomes.letras_prize_outcome(meta_closed, {"validated": False}, [], [], lambda: False) == "lost"
+    assert outcomes.letras_prize_outcome(meta_closed, {"validated": False}, [], [], lambda: True) == "pending"
 
 
 def test_letras_public_config_defaults_and_colors():
-    from stand_common.letras_word import letras_public_config, DEFAULT_LETRAS_PRIMARY_COLOR, DEFAULT_LETRAS_ACCENT_COLOR
+    from stand_common.games.letras.word import letras_public_config, DEFAULT_LETRAS_PRIMARY_COLOR, DEFAULT_LETRAS_ACCENT_COLOR
 
     cfg = letras_public_config({"type": {"LETRAS": {"objectiveWord": "gol", "primaryColor": "#12ab34", "accentColor": "#ff9900"}}})
     assert cfg == {"objectiveWord": "GOL", "primaryColor": "#12AB34", "accentColor": "#FF9900"}

@@ -4,11 +4,13 @@ import importlib.util
 from pathlib import Path
 from unittest.mock import patch
 
-from stand_common import game_lifecycle as lifecycle, stack_prizes as prizes
+from stand_common import game_lifecycle as lifecycle, rewards as prizes
 from tests.test_stack_prize_rules import rig, meta, PLAYER
 from tests.test_game_players import response_body
 
-_PUBLIC_PATH = Path(__file__).parent.parent / "src" / "stand_prod_game_fn_public" / "lambda_function.py"
+from participant_api import participants
+
+_PUBLIC_PATH = Path(__file__).parent.parent / "src" / "participant_api" / "lambda_function.py"
 _spec = importlib.util.spec_from_file_location("public_lambda_t1mer_outcome", _PUBLIC_PATH)
 assert _spec and _spec.loader
 pub = importlib.util.module_from_spec(_spec)
@@ -18,9 +20,9 @@ _spec.loader.exec_module(pub)
 def _setup_t1mer(rig, prize_catalog=None, players=None):
     saved = meta(rig)
     saved["gameType"] = "T1MER"
-    saved.pop("stackPrizeProgram", None)
-    saved.pop("stackPrizeState", None)
-    saved.pop("stackPrizeStock", None)
+    saved.pop("rewardProgram", None)
+    saved.pop("rewardState", None)
+    saved.pop("rewardStock", None)
     if prize_catalog is not None:
         saved["prizeCatalog"] = prize_catalog
     else:
@@ -43,14 +45,13 @@ def _t1mer_player(pid, score_ms, timer_s, updated_at="2026-10-26T12:00:00Z"):
 def _call_get_player(rig, player_id, monkeypatch):
     from stand_common.utils import issue_player_token
 
-    monkeypatch.setattr(pub, "dynamo_r", rig)
-    monkeypatch.setattr(pub, "games_table", rig.Table("games"))
-    monkeypatch.setattr(pub, "gp_table", rig.Table("players"))
-    token = issue_player_token("ABC123", player_id, pub.PLAYER_TOKEN_SECRET)
+    monkeypatch.setattr(participants, "dynamo_r", rig)
+    monkeypatch.setattr(participants, "games_table", rig.Table("games"))
+    monkeypatch.setattr(participants, "gp_table", rig.Table("players"))
+    token = issue_player_token("ABC123", player_id, participants.PLAYER_TOKEN_SECRET)
     resp = pub.lambda_handler({
-        "rawPath": "/v1/public/player",
-        "requestContext": {"http": {"method": "POST"}},
-        "body": f'{{"gameId": "ABC123", "playerToken": "{token}"}}',
+        "rawPath": "/v2/public/events/ABC123/me", "httpMethod": "GET",
+        "headers": {"authorization": "Bearer " + token},
     }, None)
     return resp["statusCode"], response_body(resp)
 
@@ -83,7 +84,7 @@ def test_t1mer_outcome_pending_while_active_and_closing_then_won_or_lost(rig, mo
     assert b2["prizeOutcome"] == "pending"
 
     # Settle cleanly -> #1 won, #2 lost
-    task = next(r for r in prizes.records(rig, "ABC123") if r.get("kind") == "lifecycle" and r.get("work") == "pending")
+    task = next(r for r in prizes.tasks(rig, "ABC123") if r.get("work") == "lifecycle")
     lifecycle.finish(rig, task)
     assert meta(rig)["lifecycleState"] == "inactive"
     assert meta(rig)["nativeSettledCycle"] == meta(rig)["closeCycle"]
@@ -126,7 +127,7 @@ def test_t1mer_outcome_stays_pending_with_raffle_until_archived(rig, monkeypatch
         players=[_t1mer_player(1, 50, 10.05), _t1mer_player(2, 400, 10.4)],
     )
     lifecycle.change_active(rig, meta(rig), False)
-    task = next(r for r in prizes.records(rig, "ABC123") if r.get("kind") == "lifecycle" and r.get("work") == "pending")
+    task = next(r for r in prizes.tasks(rig, "ABC123") if r.get("work") == "lifecycle")
     lifecycle.finish(rig, task)
     _, b2 = _call_get_player(rig, 2, monkeypatch)
     assert b2["prizeOutcome"] == "pending"

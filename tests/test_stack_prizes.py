@@ -6,7 +6,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from stand_common.utils import issue_prize_token, verify_prize_token
-from tests.test_public_web import SECRET, public_mod, _redeem_event
+from tests.test_public_web import SECRET, _redeem_event
+
+from participant_api import outcomes, participants, player_api, reward_api
 
 
 META = {
@@ -30,7 +32,7 @@ class ClientError(Exception):
 
 @pytest.fixture(autouse=True)
 def client_error_type(monkeypatch):
-    monkeypatch.setattr(public_mod, "ClientError", ClientError)
+    monkeypatch.setattr(reward_api, "ClientError", ClientError)
     monkeypatch.setenv("GAMES_TABLE", "games")
     monkeypatch.setenv("GAMEPLAYER_TABLE", "players")
 
@@ -48,7 +50,7 @@ def client_error_type(monkeypatch):
     (1, {}, False),
 ])
 def test_eligibility_requires_rank_within_top_and_available_prize(rank, prize, eligible):
-    assert public_mod._stack_ranking_prize_eligible(
+    assert outcomes.stack_ranking_prize_eligible(
         {"prizeCatalog": {"ranking": prize}}, rank,
     ) is eligible
 
@@ -56,8 +58,8 @@ def test_eligibility_requires_rank_within_top_and_available_prize(rank, prize, e
 def test_get_player_issues_ranking_token_from_confirmed_rank():
     table = MagicMock()
     table.query.return_value = {"Items": [PLAYER]}
-    with patch.object(public_mod, "gp_table", table):
-        response = public_mod._player_response(META, PLAYER, "ABC123", 1, "session")
+    with patch.object(participants, "gp_table", table):
+        response = player_api._player_response(META, PLAYER, "ABC123", 1, "session")
     payload = json.loads(response["body"])
     assert payload["assignment"]["rank"] == 1
     prize = payload["prizes"][0]
@@ -71,31 +73,31 @@ def test_get_player_issues_ranking_token_from_confirmed_rank():
 def test_unfinished_player_does_not_receive_claim():
     player = deepcopy(PLAYER)
     player["type"]["STACK"] = {"attempt": {**PLAYER["type"]["STACK"]["attempt"], "status": "started"}}
-    with patch.object(public_mod, "gp_table", MagicMock()):
-        response = public_mod._player_response(META, player, "ABC123", 1, "session")
+    with patch.object(participants, "gp_table", MagicMock()):
+        response = player_api._player_response(META, player, "ABC123", 1, "session")
     assert json.loads(response["body"])["prizes"] == []
 
 
 def test_delivered_claim_is_retained_even_after_rank_changes():
     player = deepcopy(PLAYER)
     player["type"]["STACK"]["rankingPrizeDelivered"] = True
-    prizes = public_mod._stack_prizes(META, player, 10)
+    prizes = player_api._stack_prizes(META, player, 10)
     assert prizes[0]["kind"] == "ranking"
     assert prizes[0]["delivered"] is True
 
 
 def redeem(player=PLAYER, meta=META, rank=1, kind="k", table=None):
     table = table if table is not None else MagicMock()
-    with patch.object(public_mod, "_get_game", return_value=meta), \
-         patch.object(public_mod, "_get_player", return_value=player), \
-         patch.object(public_mod, "gp_table", table), \
-         patch.object(public_mod, "stack_ranking", return_value={
+    with patch.object(participants, "get_game", return_value=meta), \
+         patch.object(participants, "get_player", return_value=player), \
+         patch.object(participants, "gp_table", table), \
+         patch.object(reward_api, "stack_ranking", return_value={
              "results": [{"playerId": 1, "rank": rank}] if rank is not None else [],
          }), \
-         patch.object(public_mod.stack_prizes, "transact", side_effect=lambda _, operations: table.update_item(**{
+         patch.object(reward_api.stack_prizes, "transact", side_effect=lambda _, operations: table.update_item(**{
              key: value for key, value in operations[1]["Update"].items() if key != "TableName"
          })):
-        response = public_mod._handle_redeem(_redeem_event(
+        response = reward_api.redeem(_redeem_event(
             issue_prize_token("ABC123", 1, kind, SECRET),
         ))
     return response, table
@@ -114,7 +116,7 @@ def test_validator_redeems_ranking_prize_atomically():
 
 def test_validator_returns_redeemed_prize_with_fresh_image():
     prize = {"name": "Consola", "limit": 3, "topX": 5, "imageUrl": "https://media.example/prize"}
-    with patch.object(public_mod, "_public_prize_catalog", return_value={"ranking": prize}) as catalog:
+    with patch.object(participants, "public_prize_catalog", return_value={"ranking": prize}) as catalog:
         response, _ = redeem()
     assert response["statusCode"] == 200
     assert json.loads(response["body"])["prize"] == prize

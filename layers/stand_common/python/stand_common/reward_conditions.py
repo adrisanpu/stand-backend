@@ -2,7 +2,7 @@
 import hashlib
 import json
 
-from stand_common import stack_prizes as prizes
+from stand_common import rewards as prizes
 from stand_common.utils import _json_sanitize
 
 

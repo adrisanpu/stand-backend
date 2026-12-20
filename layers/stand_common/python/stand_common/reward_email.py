@@ -10,7 +10,7 @@ from stand_common.utils import is_valid_email, is_valid_phone
 
 
 def _wallet_link(value):
-    from stand_common.stack_prizes import PrizeError, storefront
+    from stand_common.rewards import PrizeError, storefront
 
     try:
         parsed = urlsplit(value)
@@ -117,6 +117,18 @@ def _reward_email_html(
     )
 
 
+def qr_png(value: str) -> bytes:
+    import qrcode
+    from qrcode.image.pure import PyPNGImage
+
+    image = BytesIO()
+    qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=10, border=4)
+    qr.add_data(value, optimize=0)
+    qr.make(fit=True)
+    qr.make_image(image_factory=PyPNGImage).save(image)
+    return image.getvalue()
+
+
 def build_message(
     sender, recipient, name, prize, phone, *,
     club_name=None, wallet_url=None, logo_png=None,
@@ -139,14 +151,6 @@ def build_message(
         or logo_png[12:16] != b"IHDR"
     ):
         raise ValueError("InvalidRewardEmailLogo")
-    import qrcode
-    from qrcode.image.pure import PyPNGImage
-
-    image = BytesIO()
-    qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=10, border=4)
-    qr.add_data(phone, optimize=0)
-    qr.make(fit=True)
-    qr.make_image(image_factory=PyPNGImage).save(image)
     title = prize["name"]
     message = EmailMessage(policy=SMTP)
     message["From"] = sender
@@ -225,7 +229,7 @@ def build_message(
             filename="stand-prize.png", disposition="inline",
         )
     message.get_payload()[1].add_related(
-        image.getvalue(), maintype="image", subtype="png", cid="<reward-qr>",
+        qr_png(phone), maintype="image", subtype="png", cid="<reward-qr>",
         filename="kivly-qr.png", disposition="inline",
     )
     return message.as_bytes()
@@ -291,17 +295,7 @@ def build_reward_message(
         f"{instructions}\n\n"
         + "".join(f"{label}: {url}\n" for label, url in links)
     )
-    qr_image = None
-    if qr_value:
-        import qrcode
-        from qrcode.image.pure import PyPNGImage
-
-        image = BytesIO()
-        qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=10, border=4)
-        qr.add_data(qr_value, optimize=0)
-        qr.make(fit=True)
-        qr.make_image(image_factory=PyPNGImage).save(image)
-        qr_image = image.getvalue()
+    qr_image = qr_png(qr_value) if qr_value else None
     message.add_alternative(
         _reward_email_html(
             name, title, logo=logo_png is not None, prize_image=prize_image_png is not None,

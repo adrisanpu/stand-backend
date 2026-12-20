@@ -27,7 +27,7 @@ jobs:
         run: pytest tests/ -q
 
   deploy-dev:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev' && vars.STAND_V2_READY == 'true'
     runs-on: ubuntu-latest
     permissions:
       id-token: write

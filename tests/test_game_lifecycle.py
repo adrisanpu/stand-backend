@@ -4,16 +4,19 @@ from unittest.mock import patch
 
 import pytest
 
-from stand_common import game_lifecycle as lifecycle, stack_prizes as prizes
+from stand_common import game_lifecycle as lifecycle, rewards as prizes
 from tests.test_stack_prize_rules import (
     rig, meta, player, finish, ATTEMPT, PLAYER, process_grants,
 )
 from tests.test_game_players import game, event, response_body
 
+from operator_api import event_read, event_update, events, resources, roster
+from participant_api import participants, player_api, reward_api
+
 
 def task(dynamo):
     return next(row for row in prizes.records(dynamo, "ABC123") if row.get("kind") == "lifecycle"
-                and row.get("work") == "pending")
+                and row.get("work") == "lifecycle")
 
 
 def awards(dynamo):
@@ -21,13 +24,12 @@ def awards(dynamo):
 
 
 @pytest.mark.parametrize("game_type", [
-    "EMPAREJA2", "T1MER", "RULETA", "LETRAS", "CUPIDO",
-    "SEMAFORO", "IMPOSTOR",
+    "EMPAREJA2", "T1MER", "RULETA", "LETRAS", "IMPOSTOR",
 ])
 def test_common_lifecycle_preserves_players_and_never_draws_raffles(rig, game_type):
     saved = meta(rig)
     saved["gameType"] = game_type
-    saved.pop("stackPrizeProgram")
+    saved.pop("rewardProgram")
     rig.Table("games").put_item(Item=saved)
     original = player(rig)
     closing = lifecycle.change_active(rig, saved, False)
@@ -53,22 +55,22 @@ def test_stack_waits_for_attempts_and_allocation_before_reactivation(rig, monkey
     lifecycle.change_active(rig, meta(rig), False)
     closing_task = task(rig)
     lifecycle.finish(rig, closing_task)
-    assert meta(rig)["stackPrizeState"] == "closing"
+    assert meta(rig)["rewardState"] == "closing"
     with pytest.raises(prizes.PrizeError, match="StackClosing"):
         prizes.start(rig, meta(rig), player(rig), ATTEMPT)
     finish(rig)
     lifecycle.finish(rig, closing_task)
-    assert meta(rig)["stackPrizeState"] == "closed"
+    assert meta(rig)["rewardState"] == "closed"
     assert meta(rig)["lifecycleState"] == "closing"
     with pytest.raises(prizes.PrizeError, match="GameClosing"):
         lifecycle.change_active(rig, meta(rig), True)
     process_grants(rig, monkeypatch)
     lifecycle.finish(rig, closing_task)
     assert meta(rig)["lifecycleState"] == "inactive"
-    snapshot, stock = player(rig), deepcopy(meta(rig)["stackPrizeStock"])
+    snapshot, stock = player(rig), deepcopy(meta(rig)["rewardStock"])
     lifecycle.change_active(rig, meta(rig), True)
-    assert meta(rig)["stackPrizeState"] == "open"
-    assert player(rig) == snapshot and meta(rig)["stackPrizeStock"] == stock
+    assert meta(rig)["rewardState"] == "open"
+    assert player(rig) == snapshot and meta(rig)["rewardStock"] == stock
     with pytest.raises(prizes.PrizeError):
         prizes.start(rig, meta(rig), player(rig), ATTEMPT)
     previous = {row["id"] for row in awards(rig)}
@@ -124,11 +126,11 @@ def test_archiving_during_close_stops_started_attempts_and_prize_calculation(rig
     assert archived["archivedAt"]
     assert archived["isActive"] is False
     assert archived["lifecycleState"] == "inactive"
-    assert archived["stackPrizeState"] == "closed"
+    assert archived["rewardState"] == "closed"
     assert player(rig)["type"]["STACK"]["attempt"]["status"] == "started"
     lifecycle.finish(rig, closing_task)
     assert not awards(rig)
-    assert not any(row.get("kind") == "lifecycle" and row.get("work") == "pending"
+    assert not any(row.get("kind") == "lifecycle" and row.get("work") == "lifecycle"
                    for row in prizes.records(rig, "ABC123"))
 
 
@@ -179,7 +181,7 @@ def test_native_validation_and_manual_raffle_preserve_collected_prizes(rig):
 
 @pytest.mark.parametrize("game_type", [
     "EMPAREJA2", "T1MER", "STACK", "RULETA", "LETRAS",
-    "CUPIDO", "SEMAFORO", "IMPOSTOR",
+    "IMPOSTOR",
 ])
 def test_native_confirmed_award_is_durable_and_obeys_configured_limit(rig, monkeypatch, game_type):
     from unittest.mock import MagicMock
@@ -195,7 +197,8 @@ def test_native_confirmed_award_is_durable_and_obeys_configured_limit(rig, monke
     transaction = MagicMock()
     queued = MagicMock(return_value=True)
     monkeypatch.setattr(lifecycle.prizes, "table", lambda _dynamo: table)
-    monkeypatch.setattr(lifecycle.prizes, "records", lambda _dynamo, _game_id: [])
+    monkeypatch.setattr(lifecycle.prizes, "player_records", lambda *_: [])
+    monkeypatch.setattr(lifecycle.prizes, "award_records", lambda *_: [])
     monkeypatch.setattr(lifecycle.prizes, "transact", transaction)
     monkeypatch.setattr(lifecycle.prizes, "enqueue", queued)
 
@@ -211,7 +214,7 @@ def test_native_confirmed_award_is_durable_and_obeys_configured_limit(rig, monke
     assert "#claim < :limit" in update["ConditionExpression"]
     queued.assert_called_once_with(award)
 
-    monkeypatch.setattr(lifecycle.prizes, "records", lambda _dynamo, _game_id: [
+    monkeypatch.setattr(lifecycle.prizes, "award_records", lambda _dynamo, _game_id: [
         {"prize": award["prize"]},
     ])
     transaction.reset_mock()
@@ -222,11 +225,11 @@ def test_native_confirmed_award_is_durable_and_obeys_configured_limit(rig, monke
 
 
 def test_owner_api_requires_inactive_before_archive_and_checks_owner(rig):
-    with patch.object(game, "games_table", rig.Table("games")), patch.object(game, "dynamodb", rig):
-        assert game._handle_delete(event("DELETE", "/v1/game", {"gameId": "ABC123"}))["statusCode"] == 409
-        assert game._handle_delete(event("DELETE", "/v1/game", {"gameId": "ABC123"}, owner="other"))["statusCode"] == 404
-        response = game._handle_put(event("PUT", "/v1/game", {"gameId": "ABC123", "isActive": False}))
-        assert response["statusCode"] == 200
+    with patch.object(resources, "games_table", rig.Table("games")), patch.object(resources, "dynamodb", rig):
+        assert events.delete(event("DELETE", "/v2/events", {"gameId": "ABC123"}))["statusCode"] == 409
+        assert events.delete(event("DELETE", "/v2/events", {"gameId": "ABC123"}, owner="other"))["statusCode"] == 404
+        response = event_update.update(event("PUT", "/v2/events", {"gameId": "ABC123", "isActive": False}))
+        assert response["statusCode"] == 202
         assert response_body(response)["game"]["lifecycleState"] == "closing"
 
 
@@ -248,10 +251,11 @@ def test_archived_events_are_excluded_from_all_owner_list_pages():
         {"Items": [{"gameId": "A", "archivedAt": "2026-01-01"}], "LastEvaluatedKey": {"gameId": "A"}},
         {"Items": [{"gameId": "B", "gameName": "Visible", "gameType": "T1MER"}]},
     ]
-    with patch.object(game, "games_table", table):
-        response = game._handle_get(event("GET", "/v1/game"))
+    with patch.object(resources, "games_table", table):
+        response = event_read.get(event("GET", "/v2/events"))
+        response = event_read.get(event("GET", "/v2/events", query={"cursor": response_body(response)["nextCursor"]}))
     assert response_body(response)["count"] == 1
-    assert [row["gameId"] for row in response_body(response)["games"]] == ["B"]
+    assert [row["gameId"] for row in response_body(response)["items"]] == ["B"]
 
 
 def test_legacy_inactive_event_can_be_archived_immediately(rig):
@@ -269,7 +273,7 @@ def test_legacy_inactive_event_can_be_archived_immediately(rig):
 def test_legacy_kivly_rewards_never_replay_confirmed_or_uncertain_writes(rig, monkeypatch, old_state, expected):
     monkeypatch.setenv("KIVLY_REGISTRATION_TABLE", "registrations")
     saved = meta(rig)
-    saved.pop("stackPrizeProgram")
+    saved.pop("rewardProgram")
     saved["kivlyReward"] = {"id": "r1", "name": "Coffee", "locationId": "loc"}
     rig.Table("games").put_item(Item=saved)
     first = player(rig)
@@ -293,7 +297,7 @@ def test_legacy_kivly_rewards_never_replay_confirmed_or_uncertain_writes(rig, mo
 
 def test_native_awards_remain_readable_and_redeemable_after_archive(rig, monkeypatch):
     import json
-    from tests.test_public_web import public_mod, SECRET, _redeem_event
+    from tests.test_public_web import SECRET, _redeem_event
     from stand_common.utils import issue_prize_token
     saved = meta(rig)
     saved.update(gameType="T1MER", prizeCatalog={"ranking": {"name": "Medal", "topX": 1, "limit": 1}})
@@ -304,18 +308,18 @@ def test_native_awards_remain_readable_and_redeemable_after_archive(rig, monkeyp
     lifecycle.change_active(rig, meta(rig), False)
     lifecycle.finish(rig, task(rig))
     lifecycle.archive(rig, meta(rig))
-    monkeypatch.setattr(public_mod, "dynamo_r", rig)
-    monkeypatch.setattr(public_mod, "gp_table", rig.Table("players"))
-    monkeypatch.setattr(public_mod, "_get_game", lambda _: meta(rig))
-    monkeypatch.setattr(public_mod, "_get_player", lambda *_: player(rig))
-    result = public_mod._player_response(meta(rig), player(rig), "ABC123", 1, "session")
+    monkeypatch.setattr(participants, "dynamo_r", rig)
+    monkeypatch.setattr(participants, "gp_table", rig.Table("players"))
+    monkeypatch.setattr(participants, "get_game", lambda _: meta(rig))
+    monkeypatch.setattr(participants, "get_player", lambda *_: player(rig))
+    result = player_api._player_response(meta(rig), player(rig), "ABC123", 1, "session")
     assert result["statusCode"] == 200
     assert json.loads(result["body"])["nativePrizes"][0]["name"] == "Medal"
     token = issue_prize_token("ABC123", 1, "a", SECRET, award_id=awards(rig)[0]["id"])
-    result = public_mod._handle_redeem(_redeem_event(token))
+    result = reward_api.redeem(_redeem_event(token))
     assert result["statusCode"] == 200
     assert json.loads(result["body"])["delivered"] is True
-    assert public_mod._handle_redeem(_redeem_event(token))["statusCode"] == 409
+    assert reward_api.redeem(_redeem_event(token))["statusCode"] == 409
 
 
 def test_native_close_cannot_overwrite_reactivation_after_a_concurrent_worker_finishes(rig, monkeypatch):
@@ -328,7 +332,7 @@ def test_native_close_cannot_overwrite_reactivation_after_a_concurrent_worker_fi
     def concurrent_finish_and_reactivate(*_):
         updated = meta(rig)
         updated.update(isActive=True, lifecycleState="active",
-                       stackPrizeRevision=updated["stackPrizeRevision"] + 2)
+                       rewardRevision=updated["rewardRevision"] + 2)
         rig.Table("games").put_item(Item=updated)
 
     monkeypatch.setattr(lifecycle, "settle_native", concurrent_finish_and_reactivate)
@@ -345,13 +349,13 @@ def test_stack_close_cannot_finalize_a_reopened_cycle(rig, monkeypatch):
         transact(dynamo, operations)
         if any(op.get("Put", {}).get("Item", {}).get("closure") for op in operations):
             updated = meta(rig)
-            updated.update(isActive=True, lifecycleState="active", stackPrizeState="open",
-                           stackPrizeRevision=updated["stackPrizeRevision"] + 2)
+            updated.update(isActive=True, lifecycleState="active", rewardState="open",
+                           rewardRevision=updated["rewardRevision"] + 2)
             rig.Table("games").put_item(Item=updated)
 
     monkeypatch.setattr(prizes, "transact", concurrent_finish_and_reactivate)
     prizes.close(rig, meta(rig), [])
-    assert meta(rig)["isActive"] is True and meta(rig)["stackPrizeState"] == "open"
+    assert meta(rig)["isActive"] is True and meta(rig)["rewardState"] == "open"
 
 
 def test_closure_jobs_cover_every_finished_player_not_only_top_100(rig):
@@ -369,13 +373,15 @@ def test_closure_jobs_cover_every_finished_player_not_only_top_100(rig):
     assert len({winner["playerId"] for row in tasks for winner in row["winners"]}) == 201
 
 
-def test_owner_close_api_rejects_excluding_started_attempts(rig):
+@pytest.mark.parametrize("excluded", [[], [1]])
+def test_rewards_cannot_close_or_exclude_started_attempts(rig, excluded):
     import json
-    from stand_common import stack_prize_api
-    request = event("POST", "/v1/game/stack/prizes", {"gameId": "ABC123", "excludePlayerIds": [1]})
+    from stand_common import reward_api as stack_prize_api
+    request = event("POST", "/v2/events/ABC123/rewards", {"gameId": "ABC123", "excludePlayerIds": excluded})
     result = stack_prize_api.handle(request, "POST", rig, lambda _: True, lambda _: b"")
-    assert result["statusCode"] == 409
-    assert json.loads(result["body"])["error"] == "PendingAttemptsMustFinish"
+    assert result["statusCode"] == 400
+    assert json.loads(result["body"])["error"] == "InvalidAction"
+    assert meta(rig)["isActive"]
 
 
 def test_native_close_uses_the_reward_configuration_snapshotted_when_requested(rig):
@@ -395,7 +401,7 @@ def test_native_close_uses_the_reward_configuration_snapshotted_when_requested(r
 
 
 def test_legacy_qr_cannot_bypass_native_stock_after_closure(rig, monkeypatch):
-    from tests.test_public_web import public_mod, SECRET, _redeem_event
+    from tests.test_public_web import SECRET, _redeem_event
     from stand_common.utils import issue_prize_token
     saved = meta(rig)
     saved.update(gameType="EMPAREJA2", prizeCatalog={"validation": {"name": "Disabled", "limit": 0}})
@@ -405,11 +411,11 @@ def test_legacy_qr_cannot_bypass_native_stock_after_closure(rig, monkeypatch):
     rig.Table("players").put_item(Item=first)
     lifecycle.change_active(rig, meta(rig), False)
     lifecycle.finish(rig, task(rig))
-    monkeypatch.setattr(public_mod, "dynamo_r", rig)
-    monkeypatch.setattr(public_mod, "gp_table", rig.Table("players"))
-    monkeypatch.setattr(public_mod, "_get_game", lambda _: meta(rig))
-    monkeypatch.setattr(public_mod, "_get_player", lambda *_: player(rig))
-    result = public_mod._handle_redeem(_redeem_event(issue_prize_token("ABC123", 1, "v", SECRET)))
+    monkeypatch.setattr(participants, "dynamo_r", rig)
+    monkeypatch.setattr(participants, "gp_table", rig.Table("players"))
+    monkeypatch.setattr(participants, "get_game", lambda _: meta(rig))
+    monkeypatch.setattr(participants, "get_player", lambda *_: player(rig))
+    result = reward_api.redeem(_redeem_event(issue_prize_token("ABC123", 1, "v", SECRET)))
     assert result["statusCode"] == 409
     assert awards(rig) == []
 
@@ -426,10 +432,10 @@ def _finished(player_id, score, finished_at):
 
 
 def _delete_player(rig, player_id):
-    with patch.object(game, "games_table", rig.Table("games")), patch.object(game, "gp_table", rig.Table("players")), \
-            patch.object(game, "dynamodb", rig), patch.object(game.client_index, "delete_actions", return_value=[]), \
-            patch.object(game, "GAMES_TABLE", "games"), patch.object(game, "GAMEPLAYER_TABLE", "players"):
-        return game.lambda_handler(event("DELETE", "/v1/game/players", {"gameId": "ABC123", "playerId": player_id}), None)
+    with patch.object(resources, "games_table", rig.Table("games")), patch.object(resources, "gp_table", rig.Table("players")), \
+            patch.object(resources, "dynamodb", rig), patch.object(roster.client_index, "delete_actions", return_value=[]), \
+            patch.object(resources, "GAMES_TABLE", "games"), patch.object(resources, "GAMEPLAYER_TABLE", "players"):
+        return game.lambda_handler(event("DELETE", "/v2/events/ABC123/participants", {"playerId": player_id}), None)
 
 
 def test_removed_ranking_winner_releases_stock_and_next_player_gets_the_prize(rig, monkeypatch):
@@ -438,15 +444,16 @@ def test_removed_ranking_winner_releases_stock_and_next_player_gets_the_prize(ri
     queued = []
     monkeypatch.setattr(prizes, "enqueue", queued.append)
     saved = meta(rig)
-    saved.update(stackPrizeProgram=RANKING_PROGRAM, stackPrizeStock={"pizza": {"total": 1, "remaining": 1}},
-                 lifecycleState="active", playersCount=2)
+    saved.update(rewardProgram=RANKING_PROGRAM, rewardStock={"pizza": {"total": 1, "remaining": 1}},
+                 lifecycleState="active")
+    rig.Table("runtime").put_item(Item={"gameId": "ABC123", "key": "RUNTIME", "playersCount": 2, "validatedCount": 0})
     rig.Table("games").put_item(Item=saved)
     rig.Table("players").put_item(Item=_finished(1, 10, "2026-10-26T12:01:00Z"))
     rig.Table("players").put_item(Item=_finished(2, 5, "2026-10-26T12:02:00Z"))
     worker.grant(prizes.job(meta(rig), "top_finish", [{"playerId": 1, "rank": 1, "score": 10},
                                                       {"playerId": 2, "rank": 2, "score": 5}]))
     assert [a["playerId"] for a in awards(rig)] == [1]
-    assert meta(rig)["stackPrizeStock"]["pizza"]["remaining"] == 0
+    assert meta(rig)["rewardStock"]["pizza"]["remaining"] == 0
 
     response = _delete_player(rig, 1)
 
@@ -454,26 +461,27 @@ def test_removed_ranking_winner_releases_stock_and_next_player_gets_the_prize(ri
     assert response_body(response)["releasedAwards"] == 1
     assert awards(rig) == []
     assert not [r for r in prizes.records(rig, "ABC123") if r.get("kind") == "allocation" and r["playerId"] == 1]
-    assert meta(rig)["stackPrizeStock"]["pizza"]["remaining"] == 1
-    assert meta(rig)["playersCount"] == 1
+    assert meta(rig)["rewardStock"]["pizza"]["remaining"] == 1
+    assert rig.Table("runtime").get_item(Key={"gameId": "ABC123", "key": "RUNTIME"})["Item"]["playersCount"] == 1
     job = next(row for row in queued if row.get("kind") == "grant")
     assert job["winners"] == [{"playerId": 2, "rank": 1, "score": 5}]
     worker.grant(job)
     assert [(a["playerId"], a["state"]) for a in awards(rig)] == [(2, "available")]
-    assert meta(rig)["stackPrizeStock"]["pizza"]["remaining"] == 0
+    assert meta(rig)["rewardStock"]["pizza"]["remaining"] == 0
 
 
 def test_removed_player_keeps_redeemed_prizes_and_frees_native_claims(rig):
     saved = meta(rig)
-    saved.pop("stackPrizeProgram")
-    saved.update(gameType="T1MER", lifecycleState="active", playersCount=1, nativePrizeClaim_pair=2,
+    saved.pop("rewardProgram")
+    rig.Table("runtime").put_item(Item={"gameId": "ABC123", "key": "RUNTIME", "playersCount": 1, "validatedCount": 0})
+    saved.update(gameType="T1MER", lifecycleState="active", nativePrizeClaim_pair=2,
                  prizeCatalog={"validation": {"name": "Pair", "limit": 2}})
     rig.Table("games").put_item(Item=saved)
     rig.Table("players").put_item(Item={"gameId": "ABC123", "playerId": 1, "type": {"T1MER": {}}})
     base = {"gameId": "ABC123", "playerId": 1, "ownerUserId": "owner", "ruleId": "native_validation",
             "condition": "validation", "prize": {"id": "pair", "name": "Pair", "source": "stand"}}
-    rig.Table("prizes").put_item(Item={**base, "id": "award_open", "state": "available"})
-    rig.Table("prizes").put_item(Item={**base, "id": "award_done", "state": "delivered"})
+    prizes.transact(rig, [prizes.put({**base, "id": "award_open", "state": "available"}),
+                          prizes.put({**base, "id": "award_done", "state": "delivered"})])
 
     response = _delete_player(rig, 1)
 

@@ -1,3 +1,5 @@
+from stand_common.games.stack import scoring as stack_scoring
+from stand_common.game_runtime import enrollment, scoring, validation
 """STACK CRUD, web join and public-to-dispatcher contracts, entirely offline."""
 import importlib.util
 import io
@@ -10,10 +12,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from stand_common.stack import DEFAULT_CONFIG, game_config, validate_config
+from stand_common.games.stack.rules import DEFAULT_CONFIG, game_config, validate_config
 from stand_common.utils import _json_sanitize, default_participant_fields, issue_player_token
 from tests.test_public_web import assign_mod, public_mod, SECRET, _score_event
 from tests.test_stack_score import AttemptTable, ConditionalFailure, HISTORY, ranked_player
+
+from operator_api import event_read, event_update, events, resources
+from participant_api import gameplay, overview, participants, player_api, registration_api
 
 ROOT = Path(__file__).parent.parent
 
@@ -25,9 +30,8 @@ def load(name, path):
     return module
 
 
-game = load("stack_crud", ROOT / "src" / "stand_prod_game_fn_game" / "lambda_function.py")
-sys.path.insert(0, str(ROOT / "src" / "stand_prod_game_score"))
-dispatcher = load("stack_dispatcher", ROOT / "src" / "stand_prod_game_score" / "lambda_function.py")
+game = load("stack_crud", ROOT / "src" / "operator_api" / "lambda_function.py")
+from stand_common.game_runtime import scoring as dispatcher
 META = {
     "gameId": "ABCDEF", "gameType": "STACK", "gameName": "Stack event",
     "ownerUserId": "owner", "isActive": True, "type": {"STACK": deepcopy(DEFAULT_CONFIG)},
@@ -74,12 +78,12 @@ def test_config_defaults_and_partial_merge_are_dynamodb_safe():
 
 def test_crud_create_stack_web_and_get_settings():
     table = MagicMock()
-    with patch.object(game, "games_table", table), \
-         patch.object(game, "_get_user", return_value={}), \
-         patch.object(game, "_is_user_pro", return_value=True), \
-         patch.object(game, "_new_join_code", return_value="ABCDEF"), \
-         patch.object(game, "_load_default_quiz_from_catalog", return_value=(None, None)):
-        response = game._handle_post(operator_event({"gameType": "STACK"}))
+    with patch.object(resources, "games_table", table), \
+         patch.object(resources, "get_user", return_value={}), \
+         patch.object(resources, "is_user_pro", return_value=True), \
+         patch.object(events, "_new_join_code", return_value="ABCDEF"), \
+         patch.object(events, "_load_default_quiz_from_catalog", return_value=(None, None)):
+        response = events.create(operator_event({"gameType": "STACK"}))
         assert response["statusCode"] == 201
         item = table.put_item.call_args.kwargs["Item"]
         assert item["type"]["STACK"] == DEFAULT_CONFIG
@@ -90,7 +94,7 @@ def test_crud_create_stack_web_and_get_settings():
         table.get_item.return_value = {"Item": item}
         for query in ({"gameId": "ABCDEF"}, {"gameName": "Stack event"}):
             table.query.return_value = {"Items": [item]}
-            result = game._handle_get(operator_event({}, **query))
+            result = event_read.get(operator_event({}, **query))
             assert result["statusCode"] == 200
             assert json.loads(result["body"])["game"]["type"]["STACK"] == _json_sanitize(DEFAULT_CONFIG)
             assert "settings" not in json.loads(result["body"])
@@ -98,12 +102,12 @@ def test_crud_create_stack_web_and_get_settings():
 
 def test_create_custom_config_and_reject_invalid_without_writes():
     table = MagicMock()
-    with patch.object(game, "games_table", table), \
-         patch.object(game, "_get_user", return_value={}), \
-         patch.object(game, "_is_user_pro", return_value=True), \
-         patch.object(game, "_new_join_code", return_value="ABCDEF"), \
-         patch.object(game, "_load_default_quiz_from_catalog", return_value=(None, None)):
-        result = game._handle_post(operator_event({
+    with patch.object(resources, "games_table", table), \
+         patch.object(resources, "get_user", return_value={}), \
+         patch.object(resources, "is_user_pro", return_value=True), \
+         patch.object(events, "_new_join_code", return_value="ABCDEF"), \
+         patch.object(events, "_load_default_quiz_from_catalog", return_value=(None, None)):
+        result = events.create(operator_event({
             "gameType": "STACK", "settings": {"stack": {"initialSpeed": 3}},
         }))
         assert result["statusCode"] == 201
@@ -111,7 +115,7 @@ def test_create_custom_config_and_reject_invalid_without_writes():
         table.reset_mock()
         for invalid in ({"settings": {"stack": {"initialSpeed": 8}}}, {"playMode": "master"},
                         {"joinChannel": "email"}):
-            result = game._handle_post(operator_event({"gameType": "STACK", **invalid}))
+            result = events.create(operator_event({"gameType": "STACK", **invalid}))
             assert result["statusCode"] == 400
         table.put_item.assert_not_called()
 
@@ -119,24 +123,19 @@ def test_create_custom_config_and_reject_invalid_without_writes():
 def test_put_merges_valid_settings_using_existing_blob_helper():
     table = MagicMock()
     table.get_item.return_value = {"Item": META}
-    with patch.object(game, "games_table", table):
-        result = game._handle_put(operator_event({
+    with patch.object(resources, "games_table", table):
+        result = event_update.update(operator_event({
             "gameId": "ABCDEF", "settings": {"stack": {"initialSpeed": 3}},
         }))
     assert result["statusCode"] == 200
-    assert table.update_item.call_count == 2
+    table.update_item.assert_called_once()
     write = table.update_item.call_args.kwargs
-    assert write["ExpressionAttributeValues"][":payload"] == {
-        **DEFAULT_CONFIG, "initialSpeed": Decimal("3"),
-    }
-    for call in table.update_item.call_args_list:
-        assert call.kwargs["ConditionExpression"] == (
-            "attribute_exists(gameId) AND attribute_not_exists(archivedAt) "
-            "AND attribute_not_exists(deletedAt) AND (attribute_exists(gameId) AND ownerUserId = :owner "
-            "AND attribute_not_exists(archivedAt) AND attribute_not_exists(deletedAt) AND isActive = :configActive)"
-        )
-        assert call.kwargs["ExpressionAttributeValues"][":owner"] == "owner"
-        assert call.kwargs["ExpressionAttributeValues"][":configActive"] is True
+    assert write["ExpressionAttributeValues"][":config"] == {**DEFAULT_CONFIG, "initialSpeed": Decimal("3")}
+    for guard in ("ownerUserId = :owner", "attribute_not_exists(archivedAt)", "attribute_not_exists(deletedAt)",
+                  "isActive = :configActive", "attribute_not_exists(configRevision)", "#type.#game = :previous"):
+        assert guard in write["ConditionExpression"]
+    assert write["ExpressionAttributeValues"][":owner"] == "owner"
+    assert write["ExpressionAttributeValues"][":configActive"] is True
 
 
 @pytest.mark.parametrize("meta,updates,status", [
@@ -150,23 +149,21 @@ def test_put_merges_valid_settings_using_existing_blob_helper():
 def test_put_rejects_before_any_write(meta, updates, status):
     table = MagicMock()
     table.get_item.return_value = {"Item": meta}
-    with patch.object(game, "games_table", table):
-        assert game._handle_put(operator_event({"gameId": "ABCDEF", **updates}))["statusCode"] == status
+    with patch.object(resources, "games_table", table):
+        assert event_update.update(operator_event({"gameId": "ABCDEF", **updates}))["statusCode"] == status
     table.update_item.assert_not_called()
 
 
 def test_web_join_creates_identity_but_no_attempt_and_dedup_recovers(verified_web_assignment):
     captured = {}
 
-    def put(player):
+    def put(_table, _record, player, _max, _now):
         captured.update(deepcopy(player))
+        return "created"
 
     with patch.object(assign_mod, "_get_game_meta", return_value=META), \
-         patch.object(assign_mod, "_find_existing_player_by_email", return_value=None), \
-         patch.object(assign_mod, "_put_player", side_effect=put), \
-         patch.object(assign_mod, "_reserve_player_slot", return_value=True), \
-         patch.object(assign_mod, "_ensure_game_counters"), \
-         patch.object(assign_mod, "_get_last_player_id", return_value=0), \
+         patch.object(assign_mod, "_find_verified_player", return_value=None), \
+         patch.object(assign_mod, "_put_verified_player", side_effect=put), \
          patch.object(assign_mod, "PLAYER_TOKEN_SECRET", SECRET):
         result = assign_mod._handle_web_assign({
             "game_id": "ABCDEF", "email": "ana@example.com", "source": "web",
@@ -185,8 +182,8 @@ def test_web_join_creates_identity_but_no_attempt_and_dedup_recovers(verified_we
         "configVersion": "1", "configSnapshot": deepcopy(DEFAULT_CONFIG),
     }
     with patch.object(assign_mod, "_get_game_meta", return_value=META), \
-         patch.object(assign_mod, "_find_existing_player_by_email", return_value=captured), \
-         patch.object(assign_mod, "_put_player") as put_mock:
+         patch.object(assign_mod, "_find_verified_player", return_value=captured), \
+         patch.object(assign_mod, "_put_verified_player") as put_mock:
         recovered = assign_mod._handle_web_assign({
             "game_id": "ABCDEF", "email": "ana@example.com", "username": "Different registration name",
             "phone": "+34 612345678",
@@ -200,28 +197,27 @@ def test_web_join_creates_identity_but_no_attempt_and_dedup_recovers(verified_we
 def test_public_join_forwards_stack_assignment():
     result = {"ok": True, "gameType": "STACK", "playerToken": "signed",
               "assignment": {"playerId": 7, "attempt": None}}
-    with patch.object(public_mod, "ASSIGN_LAMBDA", "assign"), \
-         patch.object(public_mod, "_get_game", return_value=META), \
-         patch.object(public_mod, "verification_table"), \
-         patch.object(public_mod, "confirm_code", return_value=({
+    with patch.object(participants, "get_game", return_value=META), \
+         patch.object(registration_api, "verification_table"), \
+         patch.object(registration_api, "confirm_code", return_value=({
              "registration": {"email": "ana@example.com", "username": "Ana"},
          }, "receipt")), \
-         patch.object(public_mod, "_invoke_assign_web", return_value=result):
-        response = public_mod._handle_join({"body": json.dumps({
+         patch.object(enrollment, "assign_web", return_value=result):
+        response = registration_api.join({"body": json.dumps({
             "gameId": "ABCDEF", "email": "ana@example.com", "consent": True,
         })})
     assert response["statusCode"] == 200
     assert json.loads(response["body"])["assignment"] == result["assignment"]
 
 
-@patch.object(public_mod, "_client_appearance", return_value={})
+@patch.object(overview, "_client_appearance", return_value={})
 def test_public_game_preview_returns_stack_config_without_writing(_branding):
     table = MagicMock()
     table.get_item.return_value = {"Item": META}
     gp = MagicMock()
     gp.query.return_value = {"Items": []}
-    with patch.object(public_mod, "games_table", table), patch.object(public_mod, "gp_table", gp):
-        response = public_mod._handle_get_game({"queryStringParameters": {"gameId": "ABCDEF"}})
+    with patch.object(participants, "games_table", table), patch.object(participants, "gp_table", gp):
+        response = overview.get_game_info({"queryStringParameters": {"gameId": "ABCDEF"}})
     result = json.loads(response["body"])
     assert result["stackConfig"] == _json_sanitize(DEFAULT_CONFIG)
     assert result["ranking"] == []
@@ -238,8 +234,8 @@ def test_missing_persisted_config_is_rejected_without_silent_defaults(field):
     meta = {**META, "type": {"STACK": incomplete}}
     with pytest.raises(ValueError):
         game_config(meta)
-    with patch.object(public_mod, "_get_game", return_value=meta):
-        response = public_mod._handle_get_game({"queryStringParameters": {"gameId": "ABCDEF"}})
+    with patch.object(participants, "get_game", return_value=meta):
+        response = overview.get_game_info({"queryStringParameters": {"gameId": "ABCDEF"}})
     assert response["statusCode"] == 400
     assert json.loads(response["body"])["error"] == "InvalidStackConfig"
 
@@ -247,27 +243,21 @@ def test_missing_persisted_config_is_rejected_without_silent_defaults(field):
 def test_public_score_dispatcher_and_recover_end_to_end_offline(monkeypatch, verified_web_assignment):
     table = AttemptTable()
     table.player.update(email="ana@example.com", username="Ana", phone="+34 612345678")
-    monkeypatch.setattr(dispatcher.stack, "ClientError", ConditionalFailure)
+    monkeypatch.setattr(stack_scoring, "ClientError", ConditionalFailure)
     token = issue_player_token("ABCDEF", 7, SECRET)
     mock_games = MagicMock()
     mock_games.get_item.return_value = {"Item": META}
 
-    def invoke(**kwargs):
-        event = json.loads(kwargs["Payload"].decode())
-        response = dispatcher.lambda_handler(event, None)
-        return {"Payload": io.BytesIO(json.dumps(response).encode())}
-
-    client = MagicMock()
-    client.invoke.side_effect = invoke
-    with patch.object(public_mod, "SCORE_LAMBDA", "score"), \
-         patch.object(dispatcher, "PLAYER_TOKEN_SECRET", SECRET), \
-         patch.object(public_mod, "games_table", mock_games), \
-         patch.object(public_mod, "gp_table", table), \
-         patch.object(public_mod, "lambda_client", client), \
+    with patch.object(participants, "games_table", mock_games), \
+         patch.object(participants, "gp_table", table), \
          patch.object(dispatcher, "games_table", mock_games), \
          patch.object(dispatcher, "gp_table", table):
         body = {"gameId": "ABCDEF", "playerToken": token, "action": "start", "attemptId": "request-1"}
-        response = public_mod.lambda_handler(_score_event(body), None)
+        response = public_mod.lambda_handler({
+            "rawPath": "/v2/public/events/ABCDEF/me/attempts", "httpMethod": "POST",
+            "headers": {"authorization": "Bearer " + token},
+            "body": json.dumps({k: v for k, v in body.items() if k != "playerToken"}),
+        }, None)
         assert response["statusCode"] == 200
         assert json.loads(response["body"]) == {
             "ok": True, "gameId": "ABCDEF", "playerId": 7, "attemptId": "request-1",
@@ -275,11 +265,11 @@ def test_public_score_dispatcher_and_recover_end_to_end_offline(monkeypatch, ver
             "startedAt": table.player["type"]["STACK"]["attempt"]["startedAt"],
             "configSnapshot": _json_sanitize(DEFAULT_CONFIG),
         }
-        assert public_mod._handle_score(_score_event(body)) == response
-        assert public_mod._handle_score(_score_event({**body, "attemptId": "request-2"}))["statusCode"] == 409
-        assert public_mod._handle_score(_score_event({**body, "action": "finish", "placements": []}))["statusCode"] == 400
+        assert gameplay.score(_score_event(body)) == response
+        assert gameplay.score(_score_event({**body, "attemptId": "request-2"}))["statusCode"] == 409
+        assert gameplay.score(_score_event({**body, "action": "finish", "placements": []}))["statusCode"] == 400
         before = deepcopy(table.player)
-        recovered = public_mod._handle_get_player({
+        recovered = player_api.get_player_state({
             "queryStringParameters": {"gameId": "ABCDEF", "playerToken": token},
         })
         assert json.loads(recovered["body"])["assignment"]["attempt"]["status"] == "started"
@@ -288,24 +278,22 @@ def test_public_score_dispatcher_and_recover_end_to_end_offline(monkeypatch, ver
         assert "score" not in table.player["type"]["STACK"]
         table.player["type"]["STACK"]["attempt"]["startedAt"] = "2026-01-01T00:00:00Z"
         finish_body = {**body, "action": "finish", "placements": HISTORY}
-        completed = public_mod._handle_score(_score_event(finish_body))
+        completed = gameplay.score(_score_event(finish_body))
         assert completed["statusCode"] == 200
         result = json.loads(completed["body"])
         assert result["score"] == 1 and result["rank"] == 1 and result["status"] == "finished"
-        assert public_mod._handle_score(_score_event(finish_body)) == completed
-        assert public_mod._handle_score(_score_event(body)) == completed
-        forwarded = json.loads(json.loads(client.invoke.call_args.kwargs["Payload"])["body"])
-        assert forwarded["playerId"] == 7 and "playerToken" not in forwarded
-        recovered = json.loads(public_mod._handle_get_player({
+        assert gameplay.score(_score_event(finish_body)) == completed
+        assert gameplay.score(_score_event(body)) == completed
+        recovered = json.loads(player_api.get_player_state({
             "queryStringParameters": {"gameId": "ABCDEF", "playerToken": token},
         })["body"])["assignment"]
         assert recovered["score"] == 1 and recovered["rank"] == 1
         assert recovered["attempt"]["status"] == "finished"
         assert recovered["attempt"]["finishedAt"] == result["finishedAt"]
         with patch.object(assign_mod, "_get_game_meta", return_value=META), \
-             patch.object(assign_mod, "_find_existing_player_by_email", return_value=table.player), \
+             patch.object(assign_mod, "_find_verified_player", return_value=table.player), \
              patch.object(assign_mod, "gp_table", table), \
-             patch.object(assign_mod, "_put_player") as put:
+             patch.object(assign_mod, "_put_verified_player") as put:
             rejoin = assign_mod._handle_web_assign({
                 "game_id": "ABCDEF", "email": "ana@example.com", "username": "Ana", "phone": "+34 612345678",
             })
@@ -325,33 +313,15 @@ def test_public_score_dispatcher_and_recover_end_to_end_offline(monkeypatch, ver
 ])
 def test_public_start_rejects_invalid_context_without_invoking(change, meta, player, error, status):
     token = issue_player_token("ABCDEF", 7, SECRET)
-    with patch.object(public_mod, "SCORE_LAMBDA", "score"), \
-         patch.object(public_mod, "_get_game", return_value=meta), \
-         patch.object(public_mod, "_get_player", return_value=player), \
-         patch.object(public_mod, "_invoke_score_payload") as invoke:
-        result = public_mod._handle_score(_score_event({
+    with patch.object(participants, "get_game", return_value=meta), \
+         patch.object(participants, "get_player", return_value=player), \
+         patch.object(scoring, "submit") as invoke:
+        result = gameplay.score(_score_event({
             "gameId": "ABCDEF", "playerToken": token, "action": "start", "attemptId": "request-1", **change,
         }))
     assert result["statusCode"] == status
     assert json.loads(result["body"])["error"] == error
     invoke.assert_not_called()
-
-
-def test_t1mer_score_invoke_preserves_payload_without_action():
-    client = MagicMock()
-    client.invoke.return_value = {
-        "Payload": io.BytesIO(json.dumps({
-            "statusCode": 200, "body": json.dumps({"ok": True, "rank": 1, "score": 50}),
-        }).encode()),
-    }
-    with patch.object(public_mod, "lambda_client", client), \
-         patch.object(public_mod, "SCORE_LAMBDA", "score"):
-        result = public_mod._invoke_score_store("ABCDEF", 7, "10.050", 50, "signed-token")
-    assert result == {"ok": True, "rank": 1, "score": 50}
-    event = json.loads(client.invoke.call_args.kwargs["Payload"])
-    assert json.loads(event["body"]) == {
-        "gameId": "ABCDEF", "playerId": 7, "timer": "10.050", "score": 50,
-    }
 
 
 def test_t1mer_dispatcher_keeps_score_and_ranking_handlers():
@@ -363,11 +333,11 @@ def test_t1mer_dispatcher_keeps_score_and_ranking_handlers():
          patch.object(dispatcher, "gp_table", gp), \
          patch.object(dispatcher.t1mer, "store_score", return_value={"ok": True, "rank": 1}) as store, \
          patch.object(dispatcher.t1mer, "get_ranking", return_value={"ok": True, "results": []}) as ranking, \
-         patch.object(dispatcher.stack, "store_score") as stack_store:
-        result = dispatcher._handle_post(operator_event(payload))
+         patch.object(stack_scoring, "store_score") as stack_store:
+        result = dispatcher.operator(operator_event(payload))
         assert result["statusCode"] == 200
         assert store.call_args.kwargs["payload"] == payload
-        result = dispatcher._handle_get(operator_event({}, gameId="ABCDEF"))
+        result = dispatcher.ranking(operator_event({}, gameId="ABCDEF"))
         assert result["statusCode"] == 200
         assert ranking.call_args.kwargs["game_type_upper"] == "T1MER"
         stack_store.assert_not_called()
@@ -383,15 +353,15 @@ def test_stack_empty_ranking_queries_without_inventing_scores():
          patch.object(dispatcher.t1mer, "get_ranking") as timer_ranking:
         event = operator_event({}, gameId="ABCDEF")
         event["requestContext"]["http"] = {"method": "GET"}
-        response = dispatcher.lambda_handler(event, None)
+        response = dispatcher.ranking(event)
     assert response["statusCode"] == 200
-    assert json.loads(response["body"]) == {"ok": True, "results": []}
+    assert json.loads(response["body"]) == {"ok": True, "results": [], "provisional": True}
     gp.query.assert_called_once()
     gp.update_item.assert_not_called()
     timer_ranking.assert_not_called()
 
 
-@patch.object(public_mod, "_client_appearance", return_value={})
+@patch.object(overview, "_client_appearance", return_value={})
 def test_public_and_operator_ranking_share_order_and_schema(_branding):
     games = MagicMock()
     games.get_item.return_value = {"Item": META}
@@ -399,12 +369,12 @@ def test_public_and_operator_ranking_share_order_and_schema(_branding):
     gp.query.return_value = {"Items": [
         ranked_player(2, 4), ranked_player(1, 9, username="winner"),
     ]}
-    with patch.object(public_mod, "games_table", games), patch.object(public_mod, "gp_table", gp), \
+    with patch.object(participants, "games_table", games), patch.object(participants, "gp_table", gp), \
          patch.object(dispatcher, "games_table", games), patch.object(dispatcher, "gp_table", gp):
-        public = json.loads(public_mod._handle_get_game({
+        public = json.loads(overview.get_game_info({
             "queryStringParameters": {"gameId": "ABCDEF"},
         })["body"])
-        operator = json.loads(dispatcher._handle_get(operator_event({}, gameId="ABCDEF"))["body"])
+        operator = json.loads(dispatcher.ranking(operator_event({}, gameId="ABCDEF"))["body"])
     assert public["ranking"] == operator["results"]
     assert [entry["playerId"] for entry in operator["results"]] == [1, 2]
 
@@ -412,11 +382,10 @@ def test_public_and_operator_ranking_share_order_and_schema(_branding):
 @pytest.mark.parametrize("extra", [{"score": 100}, {"playerId": 9}, {"timer": 1}, {"configSnapshot": {}}])
 def test_public_finish_strict_envelope_does_not_invoke(extra):
     token = issue_player_token("ABCDEF", 7, SECRET)
-    with patch.object(public_mod, "SCORE_LAMBDA", "score"), \
-         patch.object(public_mod, "_get_game", return_value=META), \
-         patch.object(public_mod, "_get_player", return_value={"playerId": 7}), \
-         patch.object(public_mod, "_invoke_score_payload") as invoke:
-        result = public_mod._handle_score(_score_event({
+    with patch.object(participants, "get_game", return_value=META), \
+         patch.object(participants, "get_player", return_value={"playerId": 7}), \
+         patch.object(scoring, "submit") as invoke:
+        result = gameplay.score(_score_event({
             "gameId": "ABCDEF", "playerToken": token, "action": "finish",
             "attemptId": "request-1", "placements": HISTORY, **extra,
         }))

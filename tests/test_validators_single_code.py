@@ -1,10 +1,9 @@
-"""Tests for stand_prod_game_validate/validators/generic.py (single-code: T1MER, RULETA)."""
+"""Tests for stand_common.game_runtime.single_code (single-code: T1MER, RULETA)."""
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent / "src" / "stand_prod_game_validate"))
 
-from validators.generic import validate_generic
+from stand_common.game_runtime.single_code import validate_generic
 
 
 # ---------------------------------------------------------------------------
@@ -67,7 +66,6 @@ def _ctx(players, codes, game_type="T1MER"):
         "player_profile_pic_url": lambda p: (
             f"https://media.example.com/{p['participantPhotoKey']}" if p.get("participantPhotoKey") else ""
         ),
-        "inc_validated_count": None,
     }
 
 
@@ -132,11 +130,18 @@ def test_t1mer_double_validation_blocked():
     assert result["reason"] == "already_validated"
 
 
-def test_t1mer_inc_validated_count_called():
+def test_t1mer_only_commits_validation_once():
     calls = []
     p = _player(1, 1234, game_type="T1MER")
     ctx = _ctx([p], ["1234"], game_type="T1MER")
-    ctx["inc_validated_count"] = lambda gid, n: calls.append(n)
+    commit = ctx["set_validated"]
+    def validate(gid, pid):
+        changed = commit(gid, pid)
+        if changed:
+            calls.append(pid)
+        return changed
+    ctx["set_validated"] = validate
+    validate_generic(ctx)
     validate_generic(ctx)
     assert calls == [1]
 

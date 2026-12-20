@@ -2,7 +2,7 @@ from decimal import Decimal
 
 from boto3.dynamodb.conditions import Key
 
-from stand_common import stack_prizes
+from stand_common import rewards as stack_prizes
 from stand_common.utils import _as_int, _get_claims, _resp, log, OPTIONAL_PARTICIPANT_FIELDS
 
 
@@ -86,7 +86,7 @@ def get_form_responses(event, game_id, games_table, gameplayer_table, dynamo):
                 break
 
         prize_events = []
-        for award in stack_prizes.records(dynamo, game_id):
+        for award in stack_prizes.award_records(dynamo, game_id):
             if not isinstance(award.get("id"), str) or not award["id"].startswith("award_"):
                 continue
             awarded_at = award.get("createdAt")

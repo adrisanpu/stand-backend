@@ -7,11 +7,10 @@ import pytest
 
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT / "layers" / "stand_common" / "python"))
-sys.path.insert(0, str(ROOT / "src" / "stand_prod_game_fn_assign"))
 
-from assigners.generic import assign_generic
-from assigners import empareja2
-from assigners.letras import assign_letras
+from stand_common.game_runtime.initialization import assign_generic
+from stand_common.games.empareja2 import assignment as empareja2
+from stand_common.games.letras.assignment import assign_letras
 
 # Common fields expected in type[gameType] (no extra fields per type).
 COMMON_FIELDS = (
@@ -32,7 +31,7 @@ def _ctx(game_type="T1MER", player_id=42):
 
 
 # ---------------------------------------------------------------------------
-# Generic assigner – T1MER, RULETA, SEMAFORO
+# Generic assigner – T1MER, RULETA
 # ---------------------------------------------------------------------------
 
 class TestAssignGenericT1mer:
@@ -53,36 +52,6 @@ class TestAssignGenericRuleta:
         for field in COMMON_FIELDS:
             assert field in t, f"Missing field: {field}"
         assert len(t) == len(COMMON_FIELDS)
-
-
-class TestAssignGenericSemaforo:
-    def test_patch_has_only_common_fields(self):
-        ctx = _ctx("SEMAFORO")
-        patch = assign_generic(ctx)
-        t = patch["type"]["SEMAFORO"]
-        for field in COMMON_FIELDS:
-            assert field in t, f"Missing field: {field}"
-        assert len(t) == len(COMMON_FIELDS)
-
-
-# ---------------------------------------------------------------------------
-# Generic assigner – tipo no configurado
-# ---------------------------------------------------------------------------
-
-class TestAssignGenericUnknownType:
-    def test_type_key_matches_game_type(self):
-        ctx = _ctx("CUPIDO")
-        ctx["gameType"] = "CUPIDO"
-        patch = assign_generic(ctx)
-        assert "CUPIDO" in patch["type"]
-        for field in COMMON_FIELDS:
-            assert field in patch["type"]["CUPIDO"], f"Missing field: {field}"
-
-    def test_raffle_eligible_true(self):
-        ctx = _ctx("CUPIDO")
-        ctx["gameType"] = "CUPIDO"
-        patch = assign_generic(ctx)
-        assert patch["type"]["CUPIDO"]["raffleEligible"] is True
 
 
 # ---------------------------------------------------------------------------

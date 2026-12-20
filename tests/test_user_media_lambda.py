@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 
 ROOT = Path(__file__).parent.parent
-LAMBDA_PATH = ROOT / "src" / "stand_prod_user_fn_media" / "lambda_function.py"
+LAMBDA_PATH = ROOT / "src" / "media_api" / "lambda_function.py"
 
 spec = importlib.util.spec_from_file_location("user_media_lambda", LAMBDA_PATH)
 mod = importlib.util.module_from_spec(spec)

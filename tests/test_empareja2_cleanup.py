@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 
 from stand_common.empareja2_contributions import CatalogError
 
-path = Path(__file__).parent.parent / "src" / "stand_empareja2_cleanup" / "lambda_function.py"
+path = Path(__file__).parent.parent / "src" / "catalog_maintenance" / "lambda_function.py"
 spec = importlib.util.spec_from_file_location("empareja2_cleanup", path)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)

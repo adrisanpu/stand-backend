@@ -7,7 +7,7 @@ import time
 import uuid
 
 from botocore.exceptions import ClientError
-from stand_common import empareja2_catalog
+from stand_common.games.empareja2 import catalog as empareja2_catalog
 from stand_common.prizes import MAX_PRIZE_IMAGE_BYTES, validate_png
 from stand_common.utils import _iso_now, log
 

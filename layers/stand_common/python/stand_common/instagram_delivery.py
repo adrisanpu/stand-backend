@@ -1,0 +1,123 @@
+"""Process explicit STACK prize requests in the existing delivery worker."""
+import os
+import secrets
+import time
+
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError
+
+from stand_common import game_forms, instagram, rewards as stack_prizes
+from stand_common.reward_email import qr_png
+from stand_common.utils import issue_prize_token, log
+
+
+def _send_prompt(dynamo, game, job):
+    prompt = secrets.token_urlsafe(24)
+    instagram._verification_table(dynamo).put_item(Item={
+        "id": "ig_prompt#" + prompt, "ref": job["ref"], "igsid": job["igsid"],
+        "igAccountId": job["igAccountId"], "awardIds": job["awardIds"], "expiresAt": job["expiresAt"],
+    })
+    instagram.send_message(dynamo, game, job["igsid"], {
+        "text": ("Respuesta automática · Tu premio está reservado. Toca el nombre del chat, "
+                 f"sigue a @{game['instagram']['username']} y vuelve aquí. "
+                 "Si necesitas ayuda, habla con el equipo del evento."),
+        "quick_replies": [{"content_type": "text", "title": "Ya sigo", "payload": "stand_follow:" + prompt}],
+    })
+
+
+def _qr_url(job, award_id):
+    token = issue_prize_token(job["gameId"], job["playerId"], "a", os.environ["PLAYER_TOKEN_SECRET"],
+                              award_id=award_id)
+    s3 = boto3.client("s3")
+    obj = {"Bucket": os.environ["USER_MEDIA_BUCKET"], "Key": f"instagram-qr/{secrets.token_hex(24)}.png"}
+    s3.put_object(**obj, Body=qr_png(token), ContentType="image/png", CacheControl="private, no-store")
+    return s3.generate_presigned_url("get_object", Params=obj, ExpiresIn=300)
+
+
+def _send_qr(dynamo, game, job, award_id):
+    table = stack_prizes.table(dynamo)
+    key = {"gameId": job["gameId"], "id": award_id}
+    award = table.get_item(Key=key, ConsistentRead=True).get("Item", {})
+    if (award.get("instagramDmJob") != job["id"] or award.get("state") != "available"
+            or award.get("instagramDmState") != "pending"):
+        return
+    url = _qr_url(job, award_id)
+    # Do not retry a send that Meta may have accepted before a timeout.
+    try:
+        table.update_item(
+            Key=key, UpdateExpression="SET instagramDmState = :unknown",
+            ConditionExpression="instagramDmJob = :job AND instagramDmState = :pending AND #s = :available",
+            ExpressionAttributeNames={"#s": "state"},
+            ExpressionAttributeValues={":job": job["id"], ":pending": "pending",
+                                       ":available": "available", ":unknown": "uncertain"},
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return
+        raise
+    try:
+        instagram.send_message(dynamo, game, job["igsid"], {
+            "text": (f"🎉 ¡Enhorabuena! Tu premio: {award['prize']['name']}\n\n"
+                     "Para recogerlo, muestra el siguiente código QR al personal del evento."),
+        })
+    except (instagram.InstagramError, BotoCoreError, ClientError) as exc:
+        log("instagram_prize_message_failed", {"gameId": job["gameId"], "code": getattr(exc, "code", type(exc).__name__)})
+    try:
+        instagram.send_message(dynamo, game, job["igsid"], {
+            "attachment": {"type": "image", "payload": {"url": url}},
+        })
+        state = "accepted"
+    except instagram.InstagramError as exc:
+        state = "uncertain" if isinstance(exc, instagram.InstagramTransientError) else "failed"
+        log("instagram_qr_send_failed", {"gameId": job["gameId"], "code": exc.code, "state": state})
+    table.update_item(
+        Key=key, UpdateExpression="SET instagramDmState = :state",
+        ConditionExpression="instagramDmJob = :job",
+        ExpressionAttributeValues={":job": job["id"], ":state": state},
+    )
+
+
+def _process(dynamo, job):
+    game = instagram._games_table(dynamo).get_item(
+        Key={"gameId": job["gameId"]}, ConsistentRead=True,
+    ).get("Item", {})
+    player = instagram._players_table(dynamo).get_item(
+        Key={"gameId": job["gameId"], "playerId": job["playerId"]}, ConsistentRead=True,
+    ).get("Item", {})
+    linked = player.get("instagram") or {}
+    if (not instagram.dm_enabled(game) or job["expiresAt"] <= time.time()
+            or any(game.get(k) for k in ("archivedAt", "deletionStartedAt", "deletedAt"))
+            or (game.get("instagram") or {}).get("igAccountId") != job["igAccountId"]
+            or linked.get("ref") != job["ref"] or linked.get("igsid") != job["igsid"]
+            or linked.get("followStatus") == "conflict" or game_forms.pending(game, player, "prize")):
+        return "blocked"
+    check = stack_prizes.release_instagram_awards(dynamo, game, player, dm_job=job)
+    if check and not check["eligible"]:
+        if check["status"] == "not_following":
+            try:
+                _send_prompt(dynamo, game, job)
+            except instagram.InstagramError as exc:
+                log("instagram_prompt_send_failed", {"gameId": job["gameId"], "code": exc.code})
+                return "prompt_unconfirmed"
+        return check["status"]
+    # A retry can resume after release, without granting or reserving another unit.
+    for award_id in job["awardIds"]:
+        _send_qr(dynamo, game, job, award_id)
+    return "processed"
+
+
+def process(dynamo, job):
+    attempt = int(job["attempts"])
+    try:
+        result = _process(dynamo, job) if attempt <= 3 else "attempts_exhausted"
+    except (instagram.InstagramError, BotoCoreError, ClientError, stack_prizes.PrizeError) as exc:
+        result = getattr(exc, "code", type(exc).__name__)
+        log("instagram_claim_error", {"gameId": job["gameId"], "code": result, "attempt": attempt})
+        if attempt < 3 and (not isinstance(exc, instagram.InstagramError)
+                            or isinstance(exc, instagram.InstagramTransientError)):
+            stack_prizes.task_checkpoint(dynamo, job, due_at=int(time.time()) + 60, error=result)
+            return
+    stack_prizes.task_checkpoint(
+        dynamo, job, changes={"claimResult": result}, remove=("ref", "igsid"),
+    )
+    log("instagram_claim_finished", {"gameId": job["gameId"], "result": result})

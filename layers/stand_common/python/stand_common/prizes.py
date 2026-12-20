@@ -6,14 +6,15 @@ import struct
 import zlib
 
 from stand_common.prize_models import normalize_model_id, valid_model_id
+from stand_common.game_access import RANKING_GAMES
 
 
 MAX_PRIZE_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_PNG_DECODED_BYTES = 64 * 1024 * 1024
 PRIZE_IMAGE_URL_TTL = 3600
 
-VALIDATION_PRIZE_GAMES = frozenset({"EMPAREJA2", "CUPIDO", "SEMAFORO", "LETRAS"})
-RANKING_PRIZE_GAMES = frozenset({"T1MER", "STACK", "BASKET", "DRIVE"})
+VALIDATION_PRIZE_GAMES = frozenset({"EMPAREJA2", "LETRAS"})
+RANKING_PRIZE_GAMES = RANKING_GAMES
 PRIZE_SLOTS = frozenset({"validation", "ranking", "raffle"})
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _PRIZE_KEY_RE = re.compile(

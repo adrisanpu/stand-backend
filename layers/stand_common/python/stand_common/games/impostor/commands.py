@@ -1,0 +1,206 @@
+import os
+from stand_common import game_forms
+import random
+
+import boto3
+from botocore.exceptions import ClientError
+from boto3.dynamodb.conditions import Key
+
+from stand_common.utils import (
+    _iso_now, _resp, get_game_type_blob, set_game_type_blob,
+)
+
+GAMES_TABLE = os.environ.get("GAMES_TABLE", "stand-prod-events-v2")
+GAMEPLAYER_TABLE = os.environ.get("GAMEPLAYER_TABLE", "stand-prod-players-v2")
+USER_MEDIA_BUCKET = os.environ.get("USER_MEDIA_BUCKET", "")
+
+dynamo_r = boto3.resource("dynamodb")
+s3 = boto3.client("s3")
+games_table = dynamo_r.Table(GAMES_TABLE)
+gp_table = dynamo_r.Table(GAMEPLAYER_TABLE)
+
+DEFAULT_WORDS = ["playa", "montana", "pizza", "cine", "futbol", "musica"]
+
+
+def _player_profile_pic_url(player: dict) -> str | None:
+    photo_key = player.get("participantPhotoKey")
+    if not photo_key or not USER_MEDIA_BUCKET:
+        return None
+    return s3.generate_presigned_url(
+        "get_object", Params={"Bucket": USER_MEDIA_BUCKET, "Key": photo_key}, ExpiresIn=3600,
+    )
+
+
+def _player_username(player: dict) -> str | None:
+    username = player.get("username")
+    return username.strip() if isinstance(username, str) and username.strip() else None
+
+
+def _get_game(game_id: str):
+    return (games_table.get_item(Key={"gameId": game_id}, ConsistentRead=True) or {}).get("Item")
+
+
+def _query_players(game_id: str):
+    items = []
+    last = None
+    while True:
+        kwargs = {"KeyConditionExpression": Key("gameId").eq(game_id)}
+        if last:
+            kwargs["ExclusiveStartKey"] = last
+        resp = gp_table.query(**kwargs)
+        items.extend(resp.get("Items") or [])
+        last = resp.get("LastEvaluatedKey")
+        if not last:
+            break
+    return items
+
+
+def _get_state_payload(game_id: str):
+    game = _get_game(game_id)
+    if not game:
+        return None
+    blob = get_game_type_blob(game, "IMPOSTOR")
+    players = _query_players(game_id)
+    out_players = []
+    for p in players:
+        if not p.get("validated", False):
+            continue
+        out_players.append(
+            {
+                "playerId": int(p.get("playerId")),
+                "username": _player_username(p),
+                "profilePicUrl": _player_profile_pic_url(p),
+            }
+        )
+    out_players.sort(key=lambda p: p["playerId"])
+    return {
+        "ok": True,
+        "gameId": game_id,
+        "maxPlayers": game.get("maxPlayers"),
+        "phase": blob.get("phase", "lobby"),
+        "round": blob.get("round", 0),
+        "wordRoundTurnIndex": blob.get("wordRoundTurnIndex", 0),
+        "players": out_players,
+        "impostorPlayerId": blob.get("impostorPlayerId"),
+        "selectedWord": blob.get("selectedWord"),
+        "votes": blob.get("votes"),
+        "winner": blob.get("winner"),
+    }
+
+
+def _handle_start_round(game_id: str):
+    game = _get_game(game_id)
+    if not game:
+        return _resp(404, {"ok": False, "error": "GameNotFound"})
+
+    players = [p for p in _query_players(game_id) if p.get("validated", False)
+               and not game_forms.pending(game, p, "after_registration")]
+    if len(players) < 3:
+        return _resp(400, {"ok": False, "error": "NeedAtLeast3ValidatedPlayers"})
+
+    blob = get_game_type_blob(game, "IMPOSTOR")
+    words = blob.get("words") if isinstance(blob.get("words"), list) else DEFAULT_WORDS
+    selected_word = random.choice(words) if words else random.choice(DEFAULT_WORDS)
+    impostor = random.choice(players)
+    order = [int(p["playerId"]) for p in players]
+    random.shuffle(order)
+
+    new_blob = {
+        **blob,
+        "phase": "word_round",
+        "round": int(blob.get("round", 0)) + 1,
+        "wordRoundTurnIndex": 0,
+        "selectedWord": selected_word,
+        "impostorPlayerId": int(impostor["playerId"]),
+        "turnOrder": order,
+        "votesByPlayer": {},
+        "votes": {},
+        "winner": None,
+        "startedAt": _iso_now(),
+    }
+    set_game_type_blob(games_table, game_id, "IMPOSTOR", new_blob, updated_at=_iso_now())
+    return _resp(200, {"ok": True, "started": True})
+
+
+def _handle_submit_vote(game_id: str, body: dict):
+    voter_player_id = body.get("voterPlayerId")
+    target_player_id = body.get("targetPlayerId")
+    if voter_player_id is None or target_player_id is None:
+        return _resp(400, {"ok": False, "error": "Missing voterPlayerId or targetPlayerId"})
+    try:
+        voter_player_id = int(voter_player_id)
+        target_player_id = int(target_player_id)
+    except Exception:
+        return _resp(400, {"ok": False, "error": "Invalid player ids"})
+
+    game = _get_game(game_id)
+    if not game:
+        return _resp(404, {"ok": False, "error": "GameNotFound"})
+    blob = get_game_type_blob(game, "IMPOSTOR")
+    votes_by_player = dict(blob.get("votesByPlayer") or {})
+    votes_by_player[str(voter_player_id)] = target_player_id
+    blob["votesByPlayer"] = votes_by_player
+    blob["phase"] = "voting"
+    set_game_type_blob(games_table, game_id, "IMPOSTOR", blob, updated_at=_iso_now())
+    return _resp(200, {"ok": True, "voted": True, "votesCount": len(votes_by_player)})
+
+
+def _handle_advance_turn(game_id: str):
+    game = _get_game(game_id)
+    if not game:
+        return _resp(404, {"ok": False, "error": "GameNotFound"})
+    blob = get_game_type_blob(game, "IMPOSTOR")
+    turn_order = blob.get("turnOrder") or []
+    idx = int(blob.get("wordRoundTurnIndex", 0))
+    if idx + 1 >= len(turn_order):
+        blob["phase"] = "voting"
+    else:
+        blob["phase"] = "word_round"
+        blob["wordRoundTurnIndex"] = idx + 1
+    set_game_type_blob(games_table, game_id, "IMPOSTOR", blob, updated_at=_iso_now())
+    return _resp(200, {"ok": True})
+
+
+def _handle_finish_voting(game_id: str):
+    game = _get_game(game_id)
+    if not game:
+        return _resp(404, {"ok": False, "error": "GameNotFound"})
+    blob = get_game_type_blob(game, "IMPOSTOR")
+    votes_by_player = blob.get("votesByPlayer") or {}
+    tally = {}
+    for _, target in votes_by_player.items():
+        key = int(target)
+        tally[key] = int(tally.get(key, 0)) + 1
+    voted_impostor = None
+    if tally:
+        voted_impostor = max(tally, key=lambda k: tally[k])
+    real_impostor = blob.get("impostorPlayerId")
+    winner = "crew" if voted_impostor is not None and int(voted_impostor) == int(real_impostor) else "impostor"
+    blob["votes"] = tally
+    blob["winner"] = winner
+    blob["phase"] = "result"
+    set_game_type_blob(games_table, game_id, "IMPOSTOR", blob, updated_at=_iso_now())
+    return _resp(200, {"ok": True, "winner": winner, "votes": tally})
+
+
+
+def execute(meta, action, body):
+    game_id = meta["gameId"]
+    if action == "state":
+        return _resp(200, _get_state_payload(game_id))
+    if not meta.get("isActive", True):
+        return _resp(409, {"error": "GameInactive"})
+    if action == "start_round":
+        return _handle_start_round(game_id)
+    if action == "submit_vote":
+        return _handle_submit_vote(game_id, body)
+    if action == "advance_turn":
+        return _handle_advance_turn(game_id)
+    if action == "start_voting":
+        blob = get_game_type_blob(meta, "IMPOSTOR")
+        blob["phase"] = "voting"
+        set_game_type_blob(games_table, game_id, "IMPOSTOR", blob, updated_at=_iso_now())
+        return _resp(200, {"ok": True})
+    if action == "finish_voting":
+        return _handle_finish_voting(game_id)
+    return _resp(400, {"error": "UnsupportedAction"})

@@ -3,7 +3,7 @@ from copy import deepcopy
 
 import pytest
 
-from stand_common import kivly_participation as participation
+from stand_common import event_runtime, kivly_participation as participation
 from stand_common.kivly_registration import RegistrationError
 from tests.email_fake import FakeDynamo, FakeDynamoError
 from tests.test_email_verification import (
@@ -111,7 +111,7 @@ def test_two_emails_race_for_one_customer_in_assignment_transaction(rig, monkeyp
 
     def create(number):
         record = {"id": f"challenge:{number}", "recipientId": f"recipient:{number}"}
-        candidate = player(number, email=f"user{number}@example.com")
+        candidate = player(1, email=f"user{number}@example.com", validationCode=1000 + number)
         return assign_mod._put_verified_player(table, record, candidate, 10, "now")
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -119,7 +119,7 @@ def test_two_emails_race_for_one_customer_in_assignment_transaction(rig, monkeyp
     assert sorted(results) == ["created", "identity_exists"]
     assert len(rig["dynamo"].rows("players")) == 1
     assert len(rig["dynamo"].rows("memberships")) == 1
-    assert rig["dynamo"].rows("games")[0]["playersCount"] == 1
+    assert event_runtime.read(rig["dynamo"], "ABC123")["playersCount"] == 1
 
 
 @pytest.fixture
@@ -150,7 +150,7 @@ def test_different_verified_email_reuses_same_customer_player_even_when_full(sha
     assert response_body(first)["playerToken"] == response_body(second)["playerToken"]
     assert len(shared_identity["dynamo"].rows("players")) == 1
     assert shared_identity["dynamo"].rows("players")[0]["email"] == "first@example.com"
-    assert shared_identity["dynamo"].rows("games")[0]["playersCount"] == 1
+    assert event_runtime.read(shared_identity["dynamo"], "ABC123")["playersCount"] == 1
 
 
 def test_finished_customer_cannot_reenter_using_another_email(shared_identity):
@@ -199,6 +199,8 @@ def test_legacy_adoption_and_new_player_compete_for_same_claim_atomically(rig, m
         "locationId": "location", "customerId": "pending-reconciliation",
     }})
     rig["dynamo"].seed("players", original)
+    for row in event_runtime.migration_rows({"gameId": "ABC123"}, [original]):
+        rig["dynamo"].seed("runtime", row)
     verification = rig["dynamo"].Table("verification")
     rig["dynamo"].seed("verification", {
         "id": "challenge:2", "verifiedAt": 1, "expiresAt": 9999999999, "attempts": 0,
@@ -215,7 +217,7 @@ def test_legacy_adoption_and_new_player_compete_for_same_claim_atomically(rig, m
     def create():
         return assign_mod._put_verified_player(
             verification, {"id": "challenge:2", "recipientId": "recipient:2"},
-            player(2, email="second@example.com"), 10, "now",
+            player(2, email="second@example.com", validationCode=1002), 10, "now",
         )
 
     with ThreadPoolExecutor(max_workers=2) as pool:

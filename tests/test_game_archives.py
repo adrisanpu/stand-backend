@@ -4,13 +4,15 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from stand_common import game_deletion as deletion, game_lifecycle as lifecycle, stack_prizes as prizes
+from stand_common import game_deletion as deletion, game_lifecycle as lifecycle, rewards as prizes
 from stand_common.email_verification import identity_id
 from stand_common.utils import GAME_MUTABLE_CONDITION, set_game_type_blob
 from tests.email_fake import FakeDynamoError
 from tests.stack_prize_fake import Condition
 from tests.test_game_players import game, event, response_body, _sdk_transaction_payload
 from tests.test_stack_prize_rules import rig, meta, player
+
+from operator_api import event_read, resources
 
 
 class Media:
@@ -41,8 +43,8 @@ class Media:
 @pytest.fixture
 def archived(rig, monkeypatch):
     monkeypatch.setattr(deletion, "Attr", Condition)
-    monkeypatch.setattr(game, "Key", Condition)
-    monkeypatch.setattr(game, "PLAYER_TOKEN_SECRET", "test-email-verification-secret-at-least-32-bytes")
+    monkeypatch.setattr(event_read, "Key", Condition)
+    monkeypatch.setattr(resources, "PLAYER_TOKEN_SECRET", "test-email-verification-secret-at-least-32-bytes")
     for key, value in {
         "EMAIL_VERIFICATION_TABLE": "verification", "KIVLY_REGISTRATION_TABLE": "registration",
         "CLIENT_INDEX_TABLE": "client-index",
@@ -56,9 +58,20 @@ def archived(rig, monkeypatch):
 
 
 def invoke(dynamo, method, body=None, query=None, owner="owner", media=None):
-    with patch.object(game, "games_table", dynamo.Table("games")), patch.object(game, "dynamodb", dynamo), \
-            patch.object(game, "prize_s3", media or Media()):
-        return game.lambda_handler(event(method, "/v1/game", body=body, query=query, owner=owner), None)
+    with patch.object(resources, "games_table", dynamo.Table("games")), patch.object(resources, "dynamodb", dynamo), \
+            patch.object(resources, "prize_s3", media or Media()):
+        path = "/v2/events"
+        if method == "GET" and query and "gameId" in query:
+            path += "/" + query["gameId"]
+        if method == "PUT":
+            path += "/ABC123/unarchive"
+            method = "POST"
+            body = dict(body)
+            if body.get("archived") is False:
+                body.pop("archived")
+        elif method == "DELETE":
+            path += "/ABC123"
+        return game.lambda_handler(event(method, path, body=body, query=query, owner=owner), None)
 
 
 def award(dynamo, **changes):
@@ -76,11 +89,11 @@ def test_archived_filter_is_explicit_and_never_lists_deleted_codes(archived):
         "gameId": "OTHER", "ownerUserId": "owner", "gameName": "Current", "gameType": "STACK",
     })
     archived.Table("games").put_item(Item={"gameId": "DELETED", "deletedAt": "2026-01-01", "isActive": False})
-    assert [row["gameId"] for row in response_body(invoke(archived, "GET"))["games"]] == ["OTHER"]
+    assert [row["gameId"] for row in response_body(invoke(archived, "GET"))["items"]] == ["OTHER"]
     response = invoke(archived, "GET", query={"archived": "true"})
     assert response["statusCode"] == 200
-    assert [row["gameId"] for row in response_body(response)["games"]] == ["ABC123"]
-    assert response_body(response)["games"][0]["archivedAt"]
+    assert [row["gameId"] for row in response_body(response)["items"]] == ["ABC123"]
+    assert response_body(response)["items"][0]["archivedAt"]
     assert invoke(archived, "GET", query={"archived": "yes"})["statusCode"] == 400
 
 
@@ -126,7 +139,7 @@ def test_restore_and_deletion_cannot_race(archived):
         lifecycle.unarchive(archived, stale)
     result = invoke(archived, "PUT", {"gameId": "ABC123", "archived": False})
     assert response_body(result)["error"] == "GameDeletionInProgress"
-    listed = response_body(invoke(archived, "GET", query={"archived": "true"}))["games"][0]
+    listed = response_body(invoke(archived, "GET", query={"archived": "true"}))["items"][0]
     assert listed["deletionStartedAt"]
 
 
@@ -167,7 +180,7 @@ def test_permanent_deletion_cleans_only_this_events_local_data(archived):
     p = player(archived)
     p["email"] = "player@example.test"
     archived.Table("players").put_item(Item=p)
-    mapping = identity_id(game.PLAYER_TOKEN_SECRET, "ABC123", p["email"])
+    mapping = identity_id(resources.PLAYER_TOKEN_SECRET, "ABC123", p["email"])
     archived.Table("verification").put_item(Item={"id": mapping, "playerId": 1})
     archived.Table("verification").put_item(Item={"id": "challenge:a", "gameId": "ABC123"})
     archived.Table("verification").put_item(Item={"id": "rate:recipient", "count": 1})
@@ -179,7 +192,12 @@ def test_permanent_deletion_cleans_only_this_events_local_data(archived):
     archived.Table("prizes").put_item(Item={"gameId": "OTHER", "id": "award_other", "state": "available"})
     award(archived)
     media = Media()
+    for name in ("runtime", "leaderboards"):
+        for gid in ("ABC123", "OTHER"):
+            archived.Table(name).put_item(Item={"gameId": gid, "key": "row"})
     response = invoke(archived, "DELETE", {"gameId": "ABC123", "permanent": True, "confirmation": "Event"}, media=media)
+    for name in ("runtime", "leaderboards"):
+        assert list(archived.Table(name).rows) == [("OTHER", "row")]
     assert response["statusCode"] == 200
     assert response_body(response)["message"] == "Game permanently deleted successfully"
     assert prizes.players(archived, "ABC123") == [] and prizes.records(archived, "ABC123") == []
@@ -330,7 +348,7 @@ def test_missing_identity_configuration_fails_before_deletion_starts(archived):
     participant = player(archived)
     participant["email"] = "player@example.test"
     archived.Table("players").put_item(Item=participant)
-    with patch.object(game, "PLAYER_TOKEN_SECRET", "invalid"):
+    with patch.object(resources, "PLAYER_TOKEN_SECRET", "invalid"):
         response = invoke(archived, "DELETE", {
             "gameId": "ABC123", "permanent": True, "confirmation": "Event",
         })
@@ -351,8 +369,8 @@ def test_pending_legacy_write_is_deleted_even_if_reward_does_not_match(archived)
 
 
 def test_pending_coordinator_without_awards_is_deleted(archived):
-    archived.Table("prizes").put_item(Item={
-        "gameId": "ABC123", "id": "lifecycle_cycle", "kind": "lifecycle", "work": "pending",
+    prizes.task_table(archived).put_item(Item={
+        "gameId": "ABC123", "id": "lifecycle_cycle", "kind": "lifecycle", "work": "lifecycle",
     })
     response = invoke(archived, "DELETE", {
         "gameId": "ABC123", "permanent": True, "confirmation": "Event",

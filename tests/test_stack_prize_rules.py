@@ -6,10 +6,13 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from stand_common import stack_prizes as prizes
+from stand_common import rewards as prizes
 from stand_common.utils import issue_prize_token, verify_prize_token
 from tests.email_fake import FakeDynamoError
 from tests.stack_prize_fake import PrizeDynamo, Condition
+
+from operator_api import event_read, event_update, resources
+from participant_api import overview, participants, player_api
 
 LEGACY_PROGRAM = {"version": 1, "storefrontUrl": "https://example.kivly.store", "catalog": [
     {"id": "pizza", "source": "stand", "name": "Pizza", "imageKey": None, "limit": None},
@@ -22,7 +25,7 @@ LEGACY_PROGRAM = {"version": 1, "storefrontUrl": "https://example.kivly.store", 
 ]}
 PROGRAM = prizes.upgrade_program(LEGACY_PROGRAM)
 META = {"gameId": "ABC123", "ownerUserId": "owner", "gameType": "STACK", "isActive": True,
-        "stackPrizeProgram": PROGRAM, "prizeNotification": {"play": True, "email": True}}
+        "rewardProgram": PROGRAM, "prizeNotification": {"play": True, "email": True}}
 PLAYER = {"gameId": "ABC123", "playerId": 1, "username": "Player",
           "kivly": {"membership": {"locationId": "loc", "customerId": "customer"}},
           "type": {"STACK": {}}}
@@ -34,10 +37,12 @@ ATTEMPT = {"attemptId": "a1", "status": "started", "startedAt": "2026-10-26T12:0
 def rig(monkeypatch):
     for key, value in {
         "GAMES_TABLE": "games", "USERS_TABLE": "users",
-        "GAMEPLAYER_TABLE": "players", "STACK_PRIZES_TABLE": "prizes",
+        "GAMEPLAYER_TABLE": "players", "AWARDS_TABLE": "prizes",
     }.items():
         monkeypatch.setenv(key, value)
     dynamo = PrizeDynamo()
+    from stand_common import leaderboard
+    monkeypatch.setattr(leaderboard.boto3, "resource", lambda _: dynamo)
     dynamo.Table("games").put_item(Item=deepcopy(META))
     dynamo.Table("players").put_item(Item=deepcopy(PLAYER))
     monkeypatch.setattr(prizes, "ClientError", FakeDynamoError)
@@ -132,7 +137,7 @@ def v2_program(mode="all"):
 @pytest.mark.parametrize("old", [LEGACY_PROGRAM, v2_program(), v2_program("random_one")])
 def test_old_program_save_normalizes_without_rule_identity_changes(old):
     normalized = prizes.upgrade_program(old)
-    old_meta = {**META, "stackPrizeProgram": old}
+    old_meta = {**META, "rewardProgram": old}
     result = prizes.validate_program(normalized, old_meta, {"locationId": "loc"},
                                      [{"id": "r1", "name": "Coffee"}], True)
     assert result["version"] == 3
@@ -187,7 +192,7 @@ def test_or_selection_is_uniform_by_group_not_stock_or_group_size(rig, monkeypat
         {"allocations": [{"prizeId": "coffee", "quantity": 1}]},
         {"allocations": [{"prizeId": "empty", "quantity": 1}]},
     ]}]
-    game = {**meta(rig), "stackPrizeProgram": program, "stackPrizeStock": {
+    game = {**meta(rig), "rewardProgram": program, "rewardStock": {
         "pizza": {"total": 1000, "remaining": 1},
         "coffee": {"total": 1000, "remaining": 500},
         "empty": {"total": 1000, "remaining": 0},
@@ -200,10 +205,10 @@ def test_or_selection_is_uniform_by_group_not_stock_or_group_size(rig, monkeypat
         return options[0]
     monkeypatch.setattr(prizes.secrets, "choice", choose)
     prizes.allocate_rule(rig, game, PLAYER, program, program["rules"][0], "package-job")
-    first_stock = meta(rig)["stackPrizeStock"]
+    first_stock = meta(rig)["rewardStock"]
     prizes.allocate_rule(rig, game, PLAYER, program, program["rules"][0], "package-job")
     assert len(calls) == 1
-    assert first_stock == meta(rig)["stackPrizeStock"]
+    assert first_stock == meta(rig)["rewardStock"]
     assert first_stock["pizza"]["remaining"] == 0
     assert first_stock["coffee"]["remaining"] == 490
     awards = [r for r in prizes.records(rig, "ABC123") if r["id"].startswith("award_")]
@@ -218,8 +223,8 @@ def test_unavailable_groups_never_draw_or_award(rig, monkeypatch, limited, remai
     program["rules"] = [{"id": "empty", "condition": "completed", "groups": [
         {"allocations": [{"prizeId": "pizza", "quantity": 3}]},
     ]}]
-    game = {**meta(rig), "stackPrizeProgram": program,
-            "stackPrizeStock": {"pizza": {"total": 5, "remaining": remaining}}}
+    game = {**meta(rig), "rewardProgram": program,
+            "rewardStock": {"pizza": {"total": 5, "remaining": remaining}}}
     rig.Table("games").put_item(Item=game)
     choice = MagicMock()
     monkeypatch.setattr(prizes.secrets, "choice", choice)
@@ -232,23 +237,24 @@ def test_unavailable_groups_never_draw_or_award(rig, monkeypatch, limited, remai
 
 @pytest.mark.parametrize("old", [LEGACY_PROGRAM, v2_program("random_one")])
 def test_legacy_awards_survive_conversion_without_reaward(rig, old):
-    game = {**meta(rig), "stackPrizeProgram": old}
+    game = {**meta(rig), "rewardProgram": old}
     previous_awards = prizes.award_rows(game, PLAYER, old, {"completed"}, rank=1)
     for row in previous_awards:
-        rig.Table("prizes").put_item(Item=row)
+        for item in prizes.reward_data.split_reward(row)[0]:
+            rig.Table("prizes").put_item(Item=item)
     program = prizes.upgrade_program(old)
-    game.update(stackPrizeProgram=program, stackPrizeStock=prizes.initial_stock(program, previous_awards))
+    game.update(rewardProgram=program, rewardStock=prizes.initial_stock(program, previous_awards))
     rig.Table("games").put_item(Item=game)
     prizes.allocate_rule(rig, game, PLAYER, program, program["rules"][0], "new-format-job", rank=1)
     assert len([r for r in prizes.records(rig, "ABC123") if r["id"].startswith("award_")]) == len(previous_awards)
-    assert meta(rig)["stackPrizeStock"] == game["stackPrizeStock"]
+    assert meta(rig)["rewardStock"] == game["rewardStock"]
 
 
 def test_old_v2_job_still_delivers_and_retries_idempotently(rig, monkeypatch):
     worker = delivery_module(monkeypatch, rig)
     task = prizes.job(meta(rig), "completed", [{"playerId": 1, "rank": 1}])
     task["program"] = v2_program("random_one")
-    rig.Table("prizes").put_item(Item=task)
+    prizes.task_table(rig).put_item(Item=task)
     monkeypatch.setattr(prizes.secrets, "choice", lambda options: options[0])
     worker.grant(task)
     worker.grant(task)
@@ -259,7 +265,7 @@ def test_old_v2_job_still_delivers_and_retries_idempotently(rig, monkeypatch):
 def test_group_stock_revision_conflict_rolls_back_units_and_ledger(rig, monkeypatch):
     game = meta(rig)
     original_stock = prizes.initial_stock(PROGRAM)
-    game["stackPrizeStock"] = original_stock
+    game["rewardStock"] = original_stock
     rig.Table("games").put_item(Item=game)
     real_transact = prizes.transact
     def conflicting_transact(dynamo, operations):
@@ -269,13 +275,13 @@ def test_group_stock_revision_conflict_rolls_back_units_and_ledger(rig, monkeypa
     with pytest.raises(prizes.PrizeError, match="StackPrizeConflict"):
         prizes.allocate_rule(rig, game, PLAYER, PROGRAM, PROGRAM["rules"][0], "racing-job")
     assert prizes.records(rig, "ABC123") == []
-    assert meta(rig)["stackPrizeStock"] == original_stock
+    assert meta(rig)["rewardStock"] == original_stock
     monkeypatch.setattr(prizes, "transact", real_transact)
     prizes.allocate_rule(rig, meta(rig), PLAYER, PROGRAM, PROGRAM["rules"][0], "racing-job")
     prizes.allocate_rule(rig, meta(rig), PLAYER, PROGRAM, PROGRAM["rules"][0], "racing-job")
     rows = prizes.records(rig, "ABC123")
     assert len(rows) == 3
-    assert meta(rig)["stackPrizeStock"]["pizza"]["remaining"] == 999
+    assert meta(rig)["rewardStock"]["pizza"]["remaining"] == 999
 
 
 def test_kivly_prize_image_is_taken_only_from_verified_catalog_not_save_payload():
@@ -325,7 +331,7 @@ def test_kivly_prize_rejects_unverified_image_keys(key):
 
 
 def test_owner_save_promotes_kivly_upload_and_returns_fresh_image(rig, monkeypatch):
-    from stand_common import stack_prize_api
+    from stand_common import reward_api as stack_prize_api
     conn = {"locationId": "loc", "ownerId": "business"}
     client = MagicMock()
     client.list_rewards.return_value = [{"id": "r1", "name": "Coffee"}]
@@ -344,7 +350,7 @@ def test_owner_save_promotes_kivly_upload_and_returns_fresh_image(rig, monkeypat
              "body": json.dumps({"gameId": "ABC123", "program": program})}
     response = stack_prize_api.handle(event, "PUT", rig, lambda _: True, read_image)
     assert response["statusCode"] == 200, response
-    saved = meta(rig)["stackPrizeProgram"]["catalog"][1]
+    saved = meta(rig)["rewardProgram"]["catalog"][1]
     assert saved["imageKey"].startswith("games/owner/ABC123/ranking/")
     read_image.assert_called_once_with(staged)
     s3.put_object.assert_called_once_with(
@@ -386,7 +392,7 @@ def test_score_prize_is_awarded_only_when_final_score_is_within_range(rig, monke
         "groups": [{"allocations": [{"prizeId": "pizza", "quantity": 1}]}],
     }]
     game = meta(rig)
-    game["stackPrizeProgram"] = program
+    game["rewardProgram"] = program
     rig.Table("games").put_item(Item=game)
     prizes.start(rig, meta(rig), player(rig), ATTEMPT)
     finish(rig, score)
@@ -412,12 +418,12 @@ def test_retried_finish_does_not_change_score_or_grant_again(rig):
 
 def test_finish_enqueues_only_after_committing_outbox(rig, monkeypatch):
     queue = MagicMock()
-    monkeypatch.setenv("STACK_PRIZES_FUNCTION", "delivery-fn")
+    monkeypatch.setenv("REWARD_WORKER_FUNCTION", "delivery-fn")
     monkeypatch.setattr(prizes.boto3, "client", lambda service: queue)
     def sent(**message):
         key = json.loads(message["Payload"])
-        row = rig.Table("prizes").get_item(Key=key)["Item"]
-        assert row["kind"] == "grant" and row["work"] == "pending"
+        row = prizes.task_table(rig).get_item(Key=key)["Item"]
+        assert row["kind"] == "grant" and row["work"] == "grant"
         assert player(rig)["type"]["STACK"]["attempt"]["status"] == "finished"
     queue.invoke.side_effect = sent
     prizes.start(rig, meta(rig), player(rig), ATTEMPT)
@@ -442,19 +448,19 @@ def test_failed_finish_transaction_never_enqueues(rig, monkeypatch):
 def test_enqueue_failure_keeps_successful_finish_and_recoverable_job(rig, monkeypatch):
     queue, logger = MagicMock(), MagicMock()
     queue.invoke.side_effect = FakeDynamoError("ServiceUnavailable")
-    monkeypatch.setenv("STACK_PRIZES_FUNCTION", "delivery-fn")
+    monkeypatch.setenv("REWARD_WORKER_FUNCTION", "delivery-fn")
     monkeypatch.setattr(prizes.boto3, "client", lambda service: queue)
     monkeypatch.setattr(prizes, "log", logger)
     prizes.start(rig, meta(rig), player(rig), ATTEMPT)
     assert finish(rig) == 1
     task = prizes.records(rig, "ABC123")[0]
-    assert task["work"] == "pending" and task["dueAt"] == 0
+    assert task["work"] == "grant" and task["dueAt"] == 0
     logger.assert_called_once()
     worker = delivery_module(monkeypatch, rig)
     queue.invoke.side_effect = None
     worker.dispatch()
     assert queue.invoke.call_count == 2
-    assert rig.Table("prizes").get_item(Key={"gameId": task["gameId"], "id": task["id"]})["Item"]["dueAt"] > 0
+    assert prizes.task_table(rig).get_item(Key={"gameId": task["gameId"], "id": task["id"]})["Item"]["dueAt"] == 0
 
 
 def test_allocation_immediately_enqueues_committed_delivery_and_email_awards(rig, monkeypatch):
@@ -475,7 +481,7 @@ def test_allocation_immediately_enqueues_committed_delivery_and_email_awards(rig
 
 def test_enqueue_async_invokes_delivery_with_row_key_only(monkeypatch):
     queue, services = MagicMock(), []
-    monkeypatch.setenv("STACK_PRIZES_FUNCTION", "delivery-fn")
+    monkeypatch.setenv("REWARD_WORKER_FUNCTION", "delivery-fn")
     monkeypatch.setattr(prizes.boto3, "client", lambda service: services.append(service) or queue)
     row = {"gameId": "ABC123", "id": "award_1", "customerId": "customer"}
     assert prizes.enqueue(row)
@@ -486,7 +492,7 @@ def test_enqueue_async_invokes_delivery_with_row_key_only(monkeypatch):
 
 
 def test_missing_queue_configuration_is_logged(monkeypatch):
-    monkeypatch.delenv("STACK_PRIZES_FUNCTION", raising=False)
+    monkeypatch.delenv("REWARD_WORKER_FUNCTION", raising=False)
     logger = MagicMock()
     monkeypatch.setattr(prizes, "log", logger)
     assert not prizes.enqueue({"gameId": "ABC123", "id": "job_1"})
@@ -495,7 +501,7 @@ def test_missing_queue_configuration_is_logged(monkeypatch):
 
 def test_finish_without_completion_rules_does_not_enqueue(rig, monkeypatch):
     game = meta(rig)
-    game["stackPrizeProgram"]["rules"] = [PROGRAM["rules"][2]]
+    game["rewardProgram"]["rules"] = [PROGRAM["rules"][2]]
     rig.Table("games").put_item(Item=game)
     enqueue = MagicMock()
     monkeypatch.setattr(prizes, "enqueue", enqueue)
@@ -508,7 +514,7 @@ def test_finish_without_completion_rules_does_not_enqueue(rig, monkeypatch):
 def test_finish_to_delivery_runs_from_queue_without_scheduler(rig, monkeypatch):
     worker = delivery_module(monkeypatch, rig)
     queue, client = MagicMock(), MagicMock()
-    monkeypatch.setenv("STACK_PRIZES_FUNCTION", "delivery-fn")
+    monkeypatch.setenv("REWARD_WORKER_FUNCTION", "delivery-fn")
     monkeypatch.setattr(prizes.boto3, "client", lambda service: queue)
     messages = []
     queue.invoke.side_effect = lambda **message: messages.append(message["Payload"])
@@ -545,8 +551,8 @@ def test_finish_to_delivery_runs_from_queue_without_scheduler(rig, monkeypatch):
 def test_rule_snapshot_is_taken_at_start(rig, monkeypatch):
     prizes.start(rig, meta(rig), player(rig), ATTEMPT)
     changed = meta(rig)
-    changed["stackPrizeProgram"]["rules"] = []
-    changed["stackPrizeRevision"] += 1
+    changed["rewardProgram"]["rules"] = []
+    changed["rewardRevision"] += 1
     rig.Table("games").put_item(Item=changed)
     finish(rig)
     process_grants(rig, monkeypatch)
@@ -568,14 +574,14 @@ def test_close_blocks_starts_waits_then_freezes_once(rig):
     prizes.start(rig, meta(rig), player(rig), ATTEMPT)
     with pytest.raises(prizes.PrizeError, match="StackClosingStarted"):
         prizes.close(rig, meta(rig), [])
-    assert meta(rig)["stackPrizeState"] == "closing"
+    assert meta(rig)["rewardState"] == "closing"
     with pytest.raises(prizes.PrizeError, match="StackClosing"):
         prizes.start(rig, meta(rig), player(rig), ATTEMPT)
     prizes.close(rig, meta(rig), [])
-    assert meta(rig)["stackPrizeState"] == "closing"
+    assert meta(rig)["rewardState"] == "closing"
     finish(rig)
     prizes.close(rig, meta(rig), [])
-    assert meta(rig)["stackPrizeState"] == "closed"
+    assert meta(rig)["rewardState"] == "closed"
     tasks = [r for r in prizes.records(rig, "ABC123") if r.get("kind") == "grant"]
     assert len(tasks) == 2 and any(t["winners"] == [{"playerId": 1, "rank": 1, "score": 0}] for t in tasks)
     prizes.close(rig, meta(rig), [])
@@ -595,7 +601,7 @@ def test_excluded_attempt_cannot_finish_or_receive_final_awards(rig):
 
 def test_individual_qr_can_only_redeem_one_stand_award(rig, monkeypatch):
     saved = meta(rig)
-    saved["stackPrizeProgram"]["rules"][0]["groups"][0]["allocations"][0]["quantity"] = 2
+    saved["rewardProgram"]["rules"][0]["groups"][0]["allocations"][0]["quantity"] = 2
     rig.Table("games").put_item(Item=saved)
     prizes.start(rig, meta(rig), player(rig), ATTEMPT)
     finish(rig)
@@ -619,7 +625,7 @@ def test_individual_qr_can_only_redeem_one_stand_award(rig, monkeypatch):
 
 
 def delivery_module(monkeypatch, rig):
-    path = Path(__file__).parents[1] / "src" / "stand_stack_prize_delivery" / "lambda_function.py"
+    path = Path(__file__).parents[1] / "src" / "reward_worker" / "lambda_function.py"
     spec = importlib.util.spec_from_file_location("stack_delivery_tests", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -638,11 +644,11 @@ def test_worker_defers_pending_jobs_for_archived_games(rig, monkeypatch):
         ExpressionAttributeValues={":now": "2026-11-04T00:00:00Z"},
     )
     row = {
-        "gameId": "ABC123", "id": "job_archived", "kind": "grant", "work": "pending", "dueAt": 0,
+        "gameId": "ABC123", "id": "job_archived", "kind": "grant", "work": "grant", "dueAt": 0,
         "program": PROGRAM, "condition": "finish", "winners": [{"playerId": 1, "rank": 1, "score": 0}],
         "ownerUserId": "owner",
     }
-    rig.Table("prizes").put_item(Item=row)
+    prizes.task_table(rig).put_item(Item=row)
 
     result = worker.lambda_handler({"Records": [{
         "messageId": "archived-job",
@@ -651,8 +657,8 @@ def test_worker_defers_pending_jobs_for_archived_games(rig, monkeypatch):
 
     assert result == {"batchItemFailures": []}
     worker.grant.assert_not_called()
-    deferred = rig.Table("prizes").get_item(Key={"gameId": "ABC123", "id": "job_archived"})["Item"]
-    assert deferred["work"] == "pending"
+    deferred = prizes.task_table(rig).get_item(Key={"gameId": "ABC123", "id": "job_archived"})["Item"]
+    assert deferred["work"] == "grant"
     assert deferred["dueAt"] >= int(time.time()) + 299
 
 
@@ -709,7 +715,7 @@ def test_public_awards_report_pending_until_grant_job_is_processed(rig, monkeypa
 
 def test_worker_earns_once_without_browser_and_handles_multiple_identical_rewards(rig, monkeypatch):
     saved = meta(rig)
-    saved["stackPrizeProgram"]["rules"][0]["groups"][0]["allocations"][1]["quantity"] = 2
+    saved["rewardProgram"]["rules"][0]["groups"][0]["allocations"][1]["quantity"] = 2
     rig.Table("games").put_item(Item=saved)
     worker = delivery_module(monkeypatch, rig)
     prizes.start(rig, meta(rig), player(rig), ATTEMPT)
@@ -810,7 +816,7 @@ def test_interrupted_send_is_not_repeated(rig, monkeypatch):
 def test_grant_task_retry_is_idempotent(rig, monkeypatch):
     worker = delivery_module(monkeypatch, rig)
     task = prizes.job(META, "raffle", [{"playerId": 1}])
-    rig.Table("prizes").put_item(Item=task)
+    prizes.task_table(rig).put_item(Item=task)
     worker.grant(task)
     worker.grant(task)
     assert len([r for r in prizes.records(rig, "ABC123") if r["id"].startswith("award_")]) == 1
@@ -818,7 +824,7 @@ def test_grant_task_retry_is_idempotent(rig, monkeypatch):
 
 def test_v3_grant_deserialized_from_dynamodb_allocates_once(rig, monkeypatch):
     game = meta(rig)
-    game["stackPrizeProgram"] = prizes.upgrade_program(PROGRAM)
+    game["rewardProgram"] = prizes.upgrade_program(PROGRAM)
     rig.Table("games").put_item(Item=json.loads(json.dumps(game), parse_int=Decimal))
     prizes.start(rig, meta(rig), player(rig), ATTEMPT)
     finish(rig)
@@ -832,7 +838,7 @@ def test_v3_grant_deserialized_from_dynamodb_allocates_once(rig, monkeypatch):
     assert len(awards) == 2
     assert sum(r["state"] == "available" for r in awards) == 1
     assert sum(r["state"] == "queued" for r in awards) == 1
-    assert meta(rig)["stackPrizeStock"]["pizza"]["remaining"] == 999
+    assert meta(rig)["rewardStock"]["pizza"]["remaining"] == 999
 
 
 @pytest.mark.parametrize("quantity", [True, "1", 1.5, Decimal("1.5"),
@@ -854,13 +860,13 @@ def test_same_reward_is_not_duplicated_across_rules(rig, monkeypatch):
          "groups": [{"allocations": [{"prizeId": "pizza", "quantity": 3}]}]},
     ]
     game = meta(rig)
-    game["stackPrizeProgram"] = program
-    game["stackPrizeStock"] = {"pizza": {"total": 5, "remaining": 5},
+    game["rewardProgram"] = program
+    game["rewardStock"] = {"pizza": {"total": 5, "remaining": 5},
                                "coffee": {"total": 1000, "remaining": 1000}}
     rig.Table("games").put_item(Item=game)
     task = prizes.job(game, "completed", [{"playerId": 1, "rank": 1}])
     task["program"] = program
-    rig.Table("prizes").put_item(Item=task)
+    prizes.task_table(rig).put_item(Item=task)
 
     worker.grant(task)
     worker.grant(task)
@@ -868,7 +874,7 @@ def test_same_reward_is_not_duplicated_across_rules(rig, monkeypatch):
     awards = [r for r in prizes.records(rig, "ABC123") if r.get("id", "").startswith("award_")]
     assert len(awards) == 3
     assert all(r["prize"]["id"] == "pizza" for r in awards)
-    assert meta(rig)["stackPrizeStock"]["pizza"] == {"total": 5, "remaining": 2}
+    assert meta(rig)["rewardStock"]["pizza"] == {"total": 5, "remaining": 2}
     ledgers = [r for r in prizes.records(rig, "ABC123") if r.get("kind") == "allocation"]
     assert len(ledgers) == 2
     assert sorted(sum(p["quantity"] for p in row["awarded"]) for row in ledgers) == [3, 3]
@@ -883,13 +889,13 @@ def test_random_one_chooses_only_a_prize_with_stock_and_persists_result(rig, mon
                    {"allocations": [{"prizeId": "coffee", "quantity": 4}]}],
     }]
     game = meta(rig)
-    game["stackPrizeProgram"] = program
-    game["stackPrizeStock"] = {"pizza": {"total": 5, "remaining": 0},
+    game["rewardProgram"] = program
+    game["rewardStock"] = {"pizza": {"total": 5, "remaining": 0},
                                "coffee": {"total": 2, "remaining": 2}}
     rig.Table("games").put_item(Item=game)
     task = prizes.job(game, "completed", [{"playerId": 1, "rank": 1}])
     task["program"] = program
-    rig.Table("prizes").put_item(Item=task)
+    prizes.task_table(rig).put_item(Item=task)
     choices = []
     monkeypatch.setattr(prizes.secrets, "choice", lambda options: choices.append(options) or options[0])
 
@@ -899,7 +905,7 @@ def test_random_one_chooses_only_a_prize_with_stock_and_persists_result(rig, mon
     awards = [r for r in prizes.records(rig, "ABC123") if r.get("id", "").startswith("award_")]
     assert len(awards) == 2
     assert all(r["prize"]["id"] == "coffee" for r in awards)
-    assert meta(rig)["stackPrizeStock"]["coffee"]["remaining"] == 0
+    assert meta(rig)["rewardStock"]["coffee"]["remaining"] == 0
     assert len([r for r in prizes.records(rig, "ABC123") if r.get("kind") == "allocation"]) == 1
     assert len(choices) == 0
 
@@ -914,19 +920,19 @@ def test_maximum_and_rule_fits_one_dynamodb_transaction(rig, monkeypatch):
     }]}
     program["rules"][0]["groups"] *= 8
     game = meta(rig)
-    game["stackPrizeProgram"] = program
-    game["stackPrizeStock"] = {
+    game["rewardProgram"] = program
+    game["rewardStock"] = {
         p["id"]: {"total": 10, "remaining": 10} for p in catalog
     }
     rig.Table("games").put_item(Item=game)
     task = prizes.job(game, "completed", [{"playerId": 1, "rank": 1}])
     task["program"] = program
-    rig.Table("prizes").put_item(Item=task)
+    prizes.task_table(rig).put_item(Item=task)
 
     worker.grant(task)
 
     assert len([r for r in prizes.records(rig, "ABC123") if r.get("id", "").startswith("award_")]) == 80
-    assert len(rig.last_transaction) == 82
+    assert len(rig.last_transaction) == 83
     assert len(rig.last_transaction) <= 100
 
 
@@ -935,20 +941,21 @@ def test_migration_counts_existing_awards_and_old_jobs_do_not_duplicate_them(rig
     program = prizes.upgrade_program(PROGRAM)
     old_awards = prizes.award_rows(META, PLAYER, PROGRAM, {"completed", "top_finish"}, rank=1)
     for award in old_awards:
-        rig.Table("prizes").put_item(Item=award)
+        for item in prizes.reward_data.split_reward(award)[0]:
+            rig.Table("prizes").put_item(Item=item)
     game = meta(rig)
-    game["stackPrizeStock"] = prizes.initial_stock(program, old_awards)
+    game["rewardStock"] = prizes.initial_stock(program, old_awards)
     rig.Table("games").put_item(Item=game)
     task = prizes.job(game, "finish", [{"playerId": 1, "rank": 1}])
     task["program"] = program
-    rig.Table("prizes").put_item(Item=task)
+    prizes.task_table(rig).put_item(Item=task)
 
     worker.grant(task)
 
     awards = [r for r in prizes.records(rig, "ABC123") if r.get("id", "").startswith("award_")]
     assert len(awards) == len(old_awards) == 4
-    assert meta(rig)["stackPrizeStock"]["pizza"]["remaining"] == 998
-    assert meta(rig)["stackPrizeStock"]["coffee"]["remaining"] == 998
+    assert meta(rig)["rewardStock"]["pizza"]["remaining"] == 998
+    assert meta(rig)["rewardStock"]["coffee"]["remaining"] == 998
     assert len([r for r in prizes.records(rig, "ABC123") if r.get("kind") == "allocation"]) == 2
 
 
@@ -1013,14 +1020,14 @@ def test_wallet_uses_verified_membership_without_earning_a_reward(rig, monkeypat
     ({"storefrontUrl": ""}, ""),
 ])
 def test_wallet_and_program_reads_share_account_storefront_without_promoting_old_urls(rig, monkeypatch, shared, expected):
-    from stand_common import stack_prize_api
+    from stand_common import reward_api as stack_prize_api
     conn = {"locationId": "loc", "clubSettings": shared}
     monkeypatch.setattr(prizes.registration, "connection", lambda *_: conn)
     original = deepcopy(META)
-    for game in (META, {**META, "stackPrizeProgram": {**PROGRAM, "storefrontUrl": "https://other.kivly.store"}}):
+    for game in (META, {**META, "rewardProgram": {**PROGRAM, "storefrontUrl": "https://other.kivly.store"}}):
         response = stack_prize_api.response(rig, game)
         read = json.loads(response["body"])["program"]
-        origin = expected if shared else game["stackPrizeProgram"]["storefrontUrl"]
+        origin = expected if shared else game["rewardProgram"]["storefrontUrl"]
         assert read["storefrontUrl"] == origin
         wallet = prizes.wallet_link(rig, game, PLAYER)
         assert wallet == (origin + "/add-to-wallet?customer_id=customer&location_id=loc" if origin else None)
@@ -1041,7 +1048,7 @@ def test_promotional_rules_union_groups_deduplicates_and_signs_only_committed_ow
         {"allocations": [{"prizeId": "pizza", "quantity": 3}]},
         {"allocations": [{"prizeId": "pizza", "quantity": 1}, {"prizeId": "coffee", "quantity": 1}]},
     ]}]
-    rules = prizes.promotional_rules({**META, "stackPrizeProgram": program})
+    rules = prizes.promotional_rules({**META, "rewardProgram": program})
     assert rules == [{"condition": "top_final", "topX": 5, "names": ["Pizza", "Coffee"], "prizes": [
         {"id": "pizza", "name": "Pizza", "imageUrl": "signed:" + key},
         {"id": "coffee", "name": "Coffee", "imageUrl": "https://cdn.kivly.store/coffee.png"},
@@ -1059,7 +1066,7 @@ def test_score_promotions_include_the_configured_threshold():
         "scoreValue": 10, "scoreMaxValue": 20,
         "groups": [{"allocations": [{"prizeId": "pizza", "quantity": 1}]}],
     }]
-    assert prizes.promotional_rules({**META, "stackPrizeProgram": program})[0] == {
+    assert prizes.promotional_rules({**META, "rewardProgram": program})[0] == {
         "condition": "score", "scoreOperator": "between", "scoreValue": 10,
         "scoreMaxValue": 20, "names": ["Pizza"],
         "prizes": [{"id": "pizza", "name": "Pizza", "imageUrl": None}],
@@ -1068,31 +1075,30 @@ def test_score_promotions_include_the_configured_threshold():
 
 @pytest.mark.parametrize("old", [LEGACY_PROGRAM, v2_program(), PROGRAM])
 def test_owner_and_public_metadata_expose_same_normalized_promotional_rules(rig, monkeypatch, old):
-    from tests.test_stack_integration import game, operator_event
-    from tests.test_public_web import public_mod
-    from stand_common.stack import DEFAULT_CONFIG
-    saved = {**meta(rig), "stackPrizeProgram": deepcopy(old), "stackPrizeState": "closed",
+    from tests.test_stack_integration import operator_event
+    from stand_common.games.stack.rules import DEFAULT_CONFIG
+    saved = {**meta(rig), "rewardProgram": deepcopy(old), "rewardState": "closed",
              "isActive": False, "type": {"STACK": deepcopy(DEFAULT_CONFIG)}}
     rig.Table("games").put_item(Item=saved)
     monkeypatch.setattr(prizes.registration, "connection", lambda *_: {"locationId": "loc",
                         "clubSettings": {"storefrontUrl": "https://shared.kivly.store"}})
-    monkeypatch.setattr(game, "games_table", rig.Table("games"))
-    monkeypatch.setattr(game, "dynamodb", rig)
-    owner_result = game._handle_get(operator_event({}, gameId="ABC123"))
+    monkeypatch.setattr(resources, "games_table", rig.Table("games"))
+    monkeypatch.setattr(resources, "dynamodb", rig)
+    owner_result = event_read.get(operator_event({}, gameId="ABC123"))
     assert owner_result["statusCode"] == 200
     owner = json.loads(owner_result["body"])
-    assert owner["stackPrizeProgram"]["version"] == 3
-    assert owner["stackPrizeProgram"]["storefrontUrl"] == "https://shared.kivly.store"
-    assert owner["stackPrizeState"] == "closed" and owner["game"]["isActive"] is False
-    monkeypatch.setattr(public_mod, "_get_game", lambda _: saved)
-    monkeypatch.setattr(public_mod, "gp_table", rig.Table("players"))
-    monkeypatch.setattr(public_mod, "_client_appearance", lambda _: {})
-    monkeypatch.setattr(public_mod.kivly_registration, "game_settings", lambda _: {"enabled": False})
-    public_result = public_mod._handle_get_game({"queryStringParameters": {"gameId": "ABC123"}})
+    assert owner["rewardProgram"]["version"] == 3
+    assert owner["rewardProgram"]["storefrontUrl"] == "https://shared.kivly.store"
+    assert owner["rewardState"] == "closed" and owner["game"]["isActive"] is False
+    monkeypatch.setattr(participants, "get_game", lambda _: saved)
+    monkeypatch.setattr(participants, "gp_table", rig.Table("players"))
+    monkeypatch.setattr(overview, "_client_appearance", lambda _: {})
+    monkeypatch.setattr(participants.kivly_registration, "game_settings", lambda _: {"enabled": False})
+    public_result = overview.get_game_info({"queryStringParameters": {"gameId": "ABC123"}})
     assert public_result["statusCode"] == 200
     public = json.loads(public_result["body"])
-    assert owner["stackPrizeRules"] == public["stackPrizeRules"]
-    assert owner["stackPrizeRules"][0]["prizes"][0] == {"id": "pizza", "name": "Pizza", "imageUrl": None}
+    assert owner["rewardRules"] == public["rewardRules"]
+    assert owner["rewardRules"][0]["prizes"][0] == {"id": "pizza", "name": "Pizza", "imageUrl": None}
 
 
 def test_close_blocks_participation_but_allows_pending_finish(rig):
@@ -1101,38 +1107,54 @@ def test_close_blocks_participation_but_allows_pending_finish(rig):
         prizes.close(rig, meta(rig), [])
     assert meta(rig)["isActive"] is False
     prizes.close(rig, meta(rig), [])
-    assert meta(rig)["stackPrizeState"] == "closing" and meta(rig)["isActive"] is False
+    assert meta(rig)["rewardState"] == "closing" and meta(rig)["isActive"] is False
     finish(rig)
     prizes.close(rig, meta(rig), [])
-    assert meta(rig)["stackPrizeState"] == "closed" and meta(rig)["isActive"] is False
+    assert meta(rig)["rewardState"] == "closed" and meta(rig)["isActive"] is False
     assert len([r for r in prizes.records(rig, "ABC123") if r.get("condition") == "top_final"]) == 1
     prizes.close(rig, meta(rig), [])
     assert len([r for r in prizes.records(rig, "ABC123") if r.get("condition") == "top_final"]) == 1
 
 
 def test_close_api_supports_stack_without_saved_program(rig, monkeypatch):
-    from stand_common import stack_prize_api
-    monkeypatch.setattr(prizes.registration, "connection", lambda *_: None)
+    from tests.test_game_players import event, game, response_body
+    monkeypatch.setattr(resources, "games_table", rig.Table("games"))
+    monkeypatch.setattr(resources, "dynamodb", rig)
     saved = meta(rig)
-    saved.pop("stackPrizeProgram")
+    saved.pop("rewardProgram")
     rig.Table("games").put_item(Item=saved)
-    event = {"requestContext": {"authorizer": {"jwt": {"claims": {"sub": "owner"}}}},
-             "body": json.dumps({"gameId": "ABC123"})}
-    first = stack_prize_api.handle(event, "POST", rig, lambda _: True, lambda _: b"")
-    assert first["statusCode"] == 200
-    assert json.loads(first["body"])["state"] == "closing"
-    assert meta(rig)["isActive"] is False and meta(rig)["stackPrizeProgram"]["version"] == 3
-    final = stack_prize_api.handle(event, "POST", rig, lambda _: True, lambda _: b"")
-    assert final["statusCode"] == 200
-    assert json.loads(final["body"])["state"] == "closing" and meta(rig)["isActive"] is False
+    request = event("POST", "/v2/events/ABC123/close")
+    first = game.lambda_handler(request, None)
+    assert first["statusCode"] == 202
+    assert response_body(first)["status"] == "pending"
+    assert meta(rig)["isActive"] is False and meta(rig)["rewardProgram"]["version"] == 3
+    cycle = meta(rig)["closeCycle"]
+    retry = game.lambda_handler(request, None)
+    assert retry["statusCode"] == 202 and response_body(retry)["operationId"] == cycle
+    operation = game.lambda_handler(event("GET", f"/v2/events/ABC123/operations/{cycle}"), None)
+    assert operation["statusCode"] == 200 and response_body(operation)["status"] == "pending"
+
+
+def test_finish_without_top_finish_only_queries_live_top(rig, monkeypatch):
+    saved = meta(rig)
+    saved["rewardProgram"]["rules"] = [r for r in saved["rewardProgram"]["rules"] if r["condition"] != "top_finish"]
+    rig.Table("games").put_item(Item=saved)
+    prizes.start(rig, saved, player(rig), ATTEMPT)
+    players = rig.Table("players")
+    query = MagicMock(wraps=players.query)
+    monkeypatch.setattr(players, "query", query)
+    finish(rig)
+    query.assert_called_once()
+    assert query.call_args.kwargs["IndexName"] == "leaderboard"
+    assert query.call_args.kwargs["Limit"] == 10
 
 
 def test_generic_stack_deactivation_uses_common_close(rig, monkeypatch):
-    from tests.test_stack_integration import game, operator_event
-    monkeypatch.setattr(game, "games_table", rig.Table("games"))
-    monkeypatch.setattr(game, "dynamodb", rig)
-    response = game._handle_put(operator_event({"gameId": "ABC123", "isActive": False}))
-    assert response["statusCode"] == 200
+    from tests.test_stack_integration import operator_event
+    monkeypatch.setattr(resources, "games_table", rig.Table("games"))
+    monkeypatch.setattr(resources, "dynamodb", rig)
+    response = event_update.update(operator_event({"gameId": "ABC123", "isActive": False}))
+    assert response["statusCode"] == 202
     assert json.loads(response["body"])["game"]["lifecycleState"] == "closing"
     assert meta(rig)["isActive"] is False
 
@@ -1164,7 +1186,7 @@ def test_top_finish_award_survives_a_later_better_score(rig, monkeypatch):
 
 def test_final_prizes_are_delivered_by_worker_without_a_player_request(rig, monkeypatch):
     saved = meta(rig)
-    saved["stackPrizeProgram"]["rules"] = [saved["stackPrizeProgram"]["rules"][2]]
+    saved["rewardProgram"]["rules"] = [saved["rewardProgram"]["rules"][2]]
     rig.Table("games").put_item(Item=saved)
     worker = delivery_module(monkeypatch, rig)
     prizes.start(rig, meta(rig), player(rig), ATTEMPT)
@@ -1175,7 +1197,7 @@ def test_final_prizes_are_delivered_by_worker_without_a_player_request(rig, monk
     task = next(r for r in prizes.records(rig, "ABC123")
                 if r.get("kind") == "grant" and r.get("condition") == "top_final")
     worker.grant(task)
-    assert any(r.get("condition") == "top_final" and r.get("work") == "pending"
+    assert any(r.get("condition") == "top_final" and r.get("work") == "pending" and r["id"].startswith("award_")
                for r in prizes.records(rig, "ABC123"))
 
 
@@ -1192,7 +1214,7 @@ def test_finish_after_new_close_revision_rolls_back(rig):
 
 
 def test_owner_api_rejects_other_owners_and_non_stack_games(rig):
-    from stand_common.stack_prize_api import handle
+    from stand_common.reward_api import handle
     event = {"requestContext": {"authorizer": {"jwt": {"claims": {"sub": "other"}}}},
              "queryStringParameters": {"gameId": "ABC123"}}
     result = handle(event, "GET", rig, lambda _: True, lambda _: b"")
@@ -1206,7 +1228,7 @@ def test_owner_api_rejects_other_owners_and_non_stack_games(rig):
 
 
 def test_owner_api_migrates_legacy_program_and_initializes_shared_stock(rig, monkeypatch):
-    from stand_common import stack_prize_api
+    from stand_common import reward_api as stack_prize_api
     monkeypatch.setattr(stack_prize_api.registration, "connection", lambda *_: None)
     legacy = {"version": 1, "storefrontUrl": "", "catalog": [
         {"id": "pizza", "source": "stand", "name": "Pizza", "limit": None},
@@ -1220,9 +1242,9 @@ def test_owner_api_migrates_legacy_program_and_initializes_shared_stock(rig, mon
 
     assert result["statusCode"] == 200, result
     saved = meta(rig)
-    assert saved["stackPrizeProgram"]["version"] == 3
-    assert saved["stackPrizeProgram"]["rules"][0]["groups"][0]["allocations"][0]["quantity"] == 1
-    assert saved["stackPrizeStock"]["pizza"] == {"total": 1000, "remaining": 999}
+    assert saved["rewardProgram"]["version"] == 3
+    assert saved["rewardProgram"]["rules"][0]["groups"][0]["allocations"][0]["quantity"] == 1
+    assert saved["rewardStock"]["pizza"] == {"total": 1000, "remaining": 999}
 
 
 def test_legacy_adapter_preserves_limits_images_and_rule_conditions():
@@ -1264,6 +1286,7 @@ def test_worker_defers_pre_earn_failures_with_visible_error_and_recovers(rig, mo
     current = rig.Table("prizes").get_item(Key={"gameId": row["gameId"], "id": row["id"]})["Item"]
     assert current["state"] == "queued" and current["work"] == "pending"
     assert current["lastError"] == "KivlyConnectionChanged" and current["dueAt"] > 0
+    monkeypatch.setattr(worker.time, "time", lambda: current["dueAt"])
     client = MagicMock()
     client.customer_rewards.side_effect = [[], [{"id": "new", "reward_id": "r1"}]]
     client.earn_reward.return_value = {"success": True}
@@ -1278,7 +1301,7 @@ def test_worker_defers_pre_earn_failures_with_visible_error_and_recovers(rig, mo
 
 @pytest.mark.parametrize("catalog", [None, {}, "invalid"])
 def test_owner_api_rejects_malformed_program_without_internal_error(rig, monkeypatch, catalog):
-    from stand_common import stack_prize_api
+    from stand_common import reward_api as stack_prize_api
     monkeypatch.setattr(stack_prize_api.registration, "connection", lambda *_: None)
     event = {"requestContext": {"authorizer": {"jwt": {"claims": {"sub": "owner"}}}},
              "body": json.dumps({"gameId": "ABC123", "program": {**PROGRAM, "catalog": catalog}})}
@@ -1287,31 +1310,30 @@ def test_owner_api_rejects_malformed_program_without_internal_error(rig, monkeyp
 
 
 def test_closed_paused_game_metadata_and_earned_prizes_remain_accessible(rig, monkeypatch):
-    from stand_common.stack import DEFAULT_CONFIG
-    from tests.test_public_web import public_mod
+    from stand_common.games.stack.rules import DEFAULT_CONFIG
     prizes.start(rig, meta(rig), player(rig), ATTEMPT)
     finish(rig)
     process_grants(rig, monkeypatch)
-    game = {**meta(rig), "isActive": False, "stackPrizeState": "closed",
+    game = {**meta(rig), "isActive": False, "rewardState": "closed",
             "type": {"STACK": deepcopy(DEFAULT_CONFIG)}}
-    monkeypatch.setattr(public_mod, "dynamo_r", rig)
-    monkeypatch.setattr(public_mod, "gp_table", rig.Table("players"))
-    monkeypatch.setattr(public_mod, "_get_game", lambda _: game)
-    monkeypatch.setattr(public_mod, "_client_appearance", lambda _: {})
-    monkeypatch.setattr(public_mod.kivly_registration, "game_settings", lambda _: {"enabled": False})
-    monkeypatch.setattr(public_mod.kivly_registration, "connection", lambda *_: {"locationId": "loc"})
-    response = public_mod._handle_get_game({"queryStringParameters": {"gameId": "ABC123"}})
+    monkeypatch.setattr(participants, "dynamo_r", rig)
+    monkeypatch.setattr(participants, "gp_table", rig.Table("players"))
+    monkeypatch.setattr(participants, "get_game", lambda _: game)
+    monkeypatch.setattr(overview, "_client_appearance", lambda _: {})
+    monkeypatch.setattr(participants.kivly_registration, "game_settings", lambda _: {"enabled": False})
+    monkeypatch.setattr(participants.kivly_registration, "connection", lambda *_: {"locationId": "loc"})
+    response = overview.get_game_info({"queryStringParameters": {"gameId": "ABC123"}})
     assert response["statusCode"] == 200
-    assert json.loads(response["body"])["stackPrizeState"] == "closed"
-    response = public_mod._player_response(game, player(rig), "ABC123", 1, "player-token")
+    assert json.loads(response["body"])["rewardState"] == "closed"
+    response = player_api._player_response(game, player(rig), "ABC123", 1, "player-token")
     assert response["statusCode"] == 200
     result = json.loads(response["body"])
-    assert len(result["stackPrizes"]["awards"]) == 2
+    assert len(result["rewardSummary"]["awards"]) == 2
     assert result["prizes"] == []
 
 
 def test_raffle_persists_winners_and_award_jobs_without_duplicates(rig, monkeypatch):
-    path = Path(__file__).parents[1] / "src" / "stand_prod_game_fn_raffle" / "lambda_function.py"
+    path = Path(__file__).parents[1] / "src" / "draws_api" / "lambda_function.py"
     spec = importlib.util.spec_from_file_location("stack_raffle_tests", path)
     raffle = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(raffle)
@@ -1323,10 +1345,10 @@ def test_raffle_persists_winners_and_award_jobs_without_duplicates(rig, monkeypa
     rig.Table("players").put_item(Item=excluded)
     event = {"requestContext": {"authorizer": {"jwt": {"claims": {"sub": "owner"}}}},
              "body": json.dumps({"gameId": "ABC123", "numberOfWinners": 5})}
-    assert raffle.lambda_handler(event, None)["statusCode"] == 200
+    assert raffle.draw(event)["statusCode"] == 200
     assert meta(rig)["raffleWinners"][0]["playerId"] == 1
     assert len(meta(rig)["raffleWinners"]) == 1
-    assert raffle.lambda_handler(event, None)["statusCode"] == 200
+    assert raffle.draw(event)["statusCode"] == 200
     tasks = [r for r in prizes.records(rig, "ABC123") if r.get("kind") == "grant"]
     assert len(tasks) == 1 and tasks[0]["winners"] == [{"playerId": 1, "rank": 1}]
     worker = delivery_module(monkeypatch, rig)

@@ -4,7 +4,7 @@ import time
 
 from boto3.dynamodb.conditions import Attr
 
-from stand_common import client_index, game_lifecycle, stack_prizes as prizes, prize_inventory
+from stand_common import client_index, game_lifecycle, rewards as prizes, prize_inventory
 from stand_common.email_verification import VerificationError, identity_id
 from stand_common.utils import _iso_now, log
 
@@ -49,7 +49,8 @@ def permanent_delete(dynamo, meta, s3, secret):
     verification = dynamo.Table(os.environ["EMAIL_VERIFICATION_TABLE"])
     registration = dynamo.Table(os.environ["KIVLY_REGISTRATION_TABLE"])
     registration_rows = _scoped_rows(registration, game_id, check, legacy_rewards=True)
-    rows = prizes.records(dynamo, game_id)
+    rows = prizes.award_records(dynamo, game_id, include_pointers=True)
+    tasks = list(prizes.tasks(dynamo, game_id))
     if prize_inventory.enabled():
         for row in rows:
             if row.get("id", "").startswith("award_") and not row.get("inventoryMovementKey"):
@@ -118,9 +119,23 @@ def permanent_delete(dynamo, meta, s3, secret):
     for row in registration_rows:
         check()
         registration.delete_item(Key={"id": row["id"]})
+    for task in tasks:
+        check()
+        prizes.task_table(dynamo).delete_item(Key={"gameId": game_id, "id": task["id"]})
     for row in rows:
         check()
         prizes.table(dynamo).delete_item(Key={"gameId": game_id, "id": row["id"]})
+    for name in ("EVENT_RUNTIME_TABLE", "LEADERBOARD_TABLE"):
+        table = dynamo.Table(os.environ[name])
+        while True:
+            check()
+            page = table.query(KeyConditionExpression=prizes.Key("gameId").eq(game_id),
+                               ConsistentRead=True, Limit=100)
+            for row in page["Items"]:
+                check()
+                table.delete_item(Key={"gameId": game_id, "key": row["key"]})
+            if not page.get("LastEvaluatedKey"):
+                break
 
     check()
     # Reserve the join code without retaining event/player data: old signed
@@ -128,8 +143,8 @@ def permanent_delete(dynamo, meta, s3, secret):
     prizes.transact(dynamo, [{"Put": {
         "TableName": os.environ["GAMES_TABLE"],
         "Item": {"gameId": game_id, "deletedAt": _iso_now(), "isActive": False},
-        "ConditionExpression": "deletionStartedAt = :started AND stackPrizeRevision = :revision",
+        "ConditionExpression": "deletionStartedAt = :started AND rewardRevision = :revision",
         "ExpressionAttributeValues": {
-            ":started": meta["deletionStartedAt"], ":revision": meta["stackPrizeRevision"],
+            ":started": meta["deletionStartedAt"], ":revision": meta["rewardRevision"],
         },
     }}])

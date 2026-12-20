@@ -20,7 +20,7 @@ def _owner_snapshot_condition(game, fields, owner_id, values):
     values[":owner"] = owner_id
     snapshots = {
         "prizeCatalog": "updatedAt",
-        "stackPrizeProgram": "stackPrizeRevision",
+        "rewardProgram": "rewardRevision",
     }
     for field in fields:
         snapshot = snapshots[field]
@@ -65,7 +65,7 @@ def migrate(users_table, games_table, owner_id):
             for prize in (game.get("prizeCatalog") or {}).values():
                 if isinstance(prize, dict) and isinstance(prize.get("name"), str) and prize["name"]:
                     entries.append(prize)
-            program = game.get("stackPrizeProgram") or {}
+            program = game.get("rewardProgram") or {}
             for prize in program.get("catalog", []) if isinstance(program, dict) else []:
                 if isinstance(prize, dict) and prize.get("source") == "stand" and isinstance(prize.get("name"), str) and prize["name"]:
                     entries.append(prize)
@@ -116,7 +116,7 @@ def migrate(users_table, games_table, owner_id):
                 if shared_id:
                     catalog[slot] = {**prize, "sharedPrizeId": shared_id}
                     update = True
-        program = game.get("stackPrizeProgram")
+        program = game.get("rewardProgram")
         if isinstance(program, dict) and isinstance(program.get("catalog"), list):
             program = {**program, "catalog": [dict(prize) if isinstance(prize, dict) else prize
                 for prize in program["catalog"]]}
@@ -135,12 +135,12 @@ def migrate(users_table, games_table, owner_id):
                 assignments.append("prizeCatalog = :catalog")
                 values[":catalog"] = catalog
             if isinstance(program, dict):
-                assignments.append("stackPrizeProgram = :program")
+                assignments.append("rewardProgram = :program")
                 values[":program"] = program
             expression += ", ".join(assignments)
             fields = [
                 field for field, value in (
-                    ("prizeCatalog", catalog), ("stackPrizeProgram", program),
+                    ("prizeCatalog", catalog), ("rewardProgram", program),
                 ) if isinstance(value, dict)
             ]
             try:
@@ -215,7 +215,7 @@ def synchronize(games_table, owner_id, definitions):
                     else:
                         updated.pop("modelId", None)
                     next_catalog[slot] = updated
-        program = game.get("stackPrizeProgram")
+        program = game.get("rewardProgram")
         next_program = None
         if isinstance(program, dict) and isinstance(program.get("catalog"), list):
             next_program = {**program, "catalog": [dict(prize) if isinstance(prize, dict) else prize
@@ -239,7 +239,7 @@ def synchronize(games_table, owner_id, definitions):
         if next_catalog is not None and next_catalog != catalog:
             changes["prizeCatalog"] = next_catalog
         if next_program is not None and next_program != program:
-            changes["stackPrizeProgram"] = next_program
+            changes["rewardProgram"] = next_program
         if changes:
             update_expression = "SET " + ", ".join(f"{key} = :{key}" for key in changes)
             values = {f":{key}": value for key, value in changes.items()}

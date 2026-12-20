@@ -24,6 +24,7 @@ import boto3
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
+from stand_common.game_access import ATTEMPT_GAMES
 from stand_common.utils import _as_int, _get_claims, _iso_now, _parse_iso, _read_json_body, _resp, log
 
 GRAPH_VERSION = "v27.0"
@@ -223,6 +224,7 @@ def _graph_request(
     *,
     method: str = "GET",
     params: dict | None = None,
+    json_body: dict | None = None,
     access_token: str | None = None,
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> dict:
@@ -238,6 +240,9 @@ def _graph_request(
     if method.upper() == "GET":
         if query_params:
             url = f"{url}?{urllib.parse.urlencode(query_params)}"
+    elif json_body is not None:
+        data = json.dumps(json_body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
     else:
         data = urllib.parse.urlencode(query_params).encode("utf-8")
         headers["Content-Type"] = "application/x-www-form-urlencoded"
@@ -278,6 +283,19 @@ def _graph_request(
     if not isinstance(parsed, dict):
         raise InstagramTransientError("InstagramInvalidResponse", http_status=status)
     return parsed
+
+
+def send_message(dynamo, game, igsid, message):
+    conn = get_connection(dynamo, game["ownerUserId"])
+    account = game["instagram"]["igAccountId"]
+    if not conn or conn.get("status") != "connected" or conn.get("igAccountId") != account:
+        raise InstagramError("InstagramAccountDisconnected")
+    result = _graph_request(
+        f"/{account}/messages", method="POST", access_token=_read_owner_token(conn),
+        json_body={"recipient": {"id": igsid}, "message": message},
+    )
+    if not result.get("message_id"):
+        raise InstagramTransientError("InstagramSendUnconfirmed")
 
 
 def build_oauth_url(config: dict, state: str, redirect_uri: str) -> str:
@@ -473,10 +491,10 @@ def _complete_account_selection(dynamo, owner_user_id: str, conn: dict, access_t
 
 def handle_account(event: dict, method: str, dynamo):
     """Handle admin endpoints:
-    - GET /v1/instagram
-    - POST /v1/instagram/connect (action=start | action=callback)
-    - PUT /v1/instagram (select igAccountId)
-    - DELETE /v1/instagram
+    - GET /v2/instagram
+    - POST /v2/instagram/connect (action=start | action=callback)
+    - PUT /v2/instagram (select igAccountId)
+    - DELETE /v2/instagram
     """
     owner_user_id = (_get_claims(event).get("sub") or "").strip()
     if not owner_user_id:
@@ -490,13 +508,13 @@ def handle_account(event: dict, method: str, dynamo):
     ).rstrip("/")
 
     try:
-        if method == "GET" and path.endswith("/v1/instagram"):
+        if method == "GET" and path.endswith("/v2/instagram"):
             cfg = load_meta_config(required=False)
             configured = bool(cfg and cfg.get("appId") and cfg.get("appSecret") and cfg.get("configId") and cfg.get("redirectUri"))
             conn = get_connection(dynamo, owner_user_id)
             return _resp(200, {"ok": True, "connection": public_connection(conn, configured=configured)})
 
-        if method == "POST" and path.endswith("/v1/instagram/connect"):
+        if method == "POST" and path.endswith("/v2/instagram/connect"):
             body = _read_json_body(event)
             if not isinstance(body, dict):
                 return _resp(400, {"ok": False, "error": "InvalidJson"})
@@ -582,7 +600,7 @@ def handle_account(event: dict, method: str, dynamo):
             authorize_url = build_oauth_url(config, state_token, config["redirectUri"])
             return _resp(200, {"ok": True, "authorizeUrl": authorize_url})
 
-        if method == "PUT" and path.endswith("/v1/instagram"):
+        if method == "PUT" and path.endswith("/v2/instagram"):
             body = _read_json_body(event)
             if not isinstance(body, dict):
                 return _resp(400, {"ok": False, "error": "InvalidJson"})
@@ -599,7 +617,7 @@ def handle_account(event: dict, method: str, dynamo):
             saved = _complete_account_selection(dynamo, owner_user_id, conn, access_token, match)
             return _resp(200, {"ok": True, "connection": public_connection(saved, configured=True)})
 
-        if method == "DELETE" and path.endswith("/v1/instagram"):
+        if method == "DELETE" and path.endswith("/v2/instagram"):
             previous = get_connection(dynamo, owner_user_id)
             _users_table(dynamo).update_item(
                 Key={"userId": owner_user_id},
@@ -619,10 +637,16 @@ def handle_account(event: dict, method: str, dynamo):
 
 # ---------------- Event Activation & Follower Counts ----------------
 
+def dm_enabled(game):
+    test_game = os.environ.get("STACK_INSTAGRAM_DM_TEST_GAME")
+    return (game.get("gameType") in ATTEMPT_GAMES and os.environ.get("STACK_INSTAGRAM_DM_ENABLED") == "true"
+            and (not test_game or game.get("gameId") == test_game))
+
+
 def event_requires_instagram(game: dict | None) -> bool:
     if not isinstance(game, dict):
         return False
-    program = game.get("stackPrizeProgram")
+    program = game.get("rewardProgram")
     if not isinstance(program, dict):
         return False
     rules = program.get("rules")
@@ -764,7 +788,7 @@ def build_ig_me_url(username: str, ref: str) -> str:
     clean = _clean_username(username)
     if not clean:
         raise InstagramError("InstagramUsernameUnavailable", 400)
-    return f"https://ig.me/{clean}?{urllib.parse.urlencode({'ref': ref})}"
+    return f"https://ig.me/m/{clean}?{urllib.parse.urlencode({'ref': ref})}"
 
 
 def public_game_instagram(game: dict | None) -> dict | None:
@@ -801,7 +825,7 @@ def public_player_instagram(game: dict | None, player: dict | None) -> dict | No
 
 
 def create_participant_link(dynamo, game: dict, player: dict) -> dict:
-    """Create or reuse an opaque referral link `https://ig.me/<username>?ref=<ref>` for a participant."""
+    """Create or reuse an opaque referral link `https://ig.me/m/<username>?ref=<ref>` for a participant."""
     promo = public_game_instagram(game)
     if not promo:
         raise InstagramError("InstagramNotEnabledForGame", 400)
@@ -845,11 +869,25 @@ def create_participant_link(dynamo, game: dict, player: dict) -> dict:
             "igAccountId": ig_account_id,
             "followStatus": p_ig.get("followStatus") or "not_linked",
         }
-        _players_table(dynamo).update_item(
-            Key={"gameId": game_id, "playerId": player_id},
-            UpdateExpression="SET instagram = :ig",
-            ExpressionAttributeValues={":ig": next_ig},
-        )
+        try:
+            _players_table(dynamo).update_item(
+                Key={"gameId": game_id, "playerId": player_id},
+                UpdateExpression="SET instagram = :ig",
+                ConditionExpression="attribute_exists(playerId) AND " + (
+                    "instagram = :previous" if "instagram" in player else "attribute_not_exists(instagram)"),
+                ExpressionAttributeValues={":ig": next_ig, **({":previous": player["instagram"]} if "instagram" in player else {})},
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+            current = _players_table(dynamo).get_item(
+                Key={"gameId": game_id, "playerId": player_id}, ConsistentRead=True,
+            ).get("Item")
+            latest = (current or {}).get("instagram") or {}
+            if (latest.get("igAccountId") != ig_account_id or not latest.get("ref")
+                    or latest["ref"] == p_ig.get("ref")):
+                raise InstagramError("InstagramLinkChanged", 409) from exc
+            return {"ok": True, "instagram": public_player_instagram(game, current)}
         player = {**player, "instagram": next_ig}
 
     state = public_player_instagram(game, player)
@@ -988,11 +1026,11 @@ def verify_player_follow(
         raise
     except InstagramError as exc:
         now_iso = _iso_now()
-        status = "no_consent" if exc.code == "InstagramPermissionDenied" else "account_disconnected" if exc.code in ("InstagramTokenExpired", "InstagramTokenMissing") else "not_following"
+        status = "no_consent" if exc.code == "InstagramPermissionDenied" else "account_disconnected"
         next_ig = {
             **p_ig,
             "followStatus": status,
-            "isFollowing": False if status == "not_following" else None,
+            "isFollowing": None,
             "checkedAt": now_iso,
             "lastError": exc.code,
         }
@@ -1050,14 +1088,8 @@ def verify_webhook_signature(raw_body: bytes, signature_header: str | None, app_
     return hmac.compare_digest(provided, expected)
 
 
-def extract_webhook_referrals(payload: dict) -> list[dict]:
-    """Extract `{entryId, igsid, ref}` events from Instagram webhook payloads.
-
-    Supports referral fields on:
-    - messaging[].referral
-    - messaging[].message.referral
-    - messaging[].postback.referral
-    """
+def _messaging_events(payload: dict) -> list[dict]:
+    """Keep only referrals and explicit prize actions, never inbox text."""
     if not isinstance(payload, dict):
         return []
     entries = payload.get("entry")
@@ -1068,6 +1100,8 @@ def extract_webhook_referrals(payload: dict) -> list[dict]:
         if not isinstance(entry, dict):
             continue
         entry_id = _clean_id(entry.get("id"))
+        if not entry_id:
+            continue
         messaging = entry.get("messaging")
         if not isinstance(messaging, list):
             continue
@@ -1078,41 +1112,113 @@ def extract_webhook_referrals(payload: dict) -> list[dict]:
             igsid = _clean_id(sender.get("id")) if isinstance(sender, dict) else None
             if not igsid:
                 continue
+            recipient = item.get("recipient")
+            if recipient is not None and (
+                not isinstance(recipient, dict) or _clean_id(recipient.get("id")) != entry_id
+            ):
+                continue
             # Ignore echo messages sent by the business account itself.
             if isinstance(item.get("message"), dict) and item["message"].get("is_echo") is True:
                 continue
             if entry_id and igsid == entry_id:
                 continue
-            referral = (
-                item.get("referral")
-                or (item.get("message") or {}).get("referral")
-                or (item.get("postback") or {}).get("referral")
-            )
-            if not isinstance(referral, dict):
+            message = item.get("message") if isinstance(item.get("message"), dict) else {}
+            postback = item.get("postback") if isinstance(item.get("postback"), dict) else {}
+            referral = item.get("referral") or message.get("referral") or postback.get("referral")
+            ref = referral.get("ref") if isinstance(referral, dict) else None
+            if referral is not None and (not isinstance(ref, str) or not _STATE_RE.fullmatch(ref)):
                 continue
-            ref = referral.get("ref")
-            if isinstance(ref, str) and ref.strip():
-                events.append({
-                    "entryId": entry_id,
-                    "igsid": igsid,
-                    "ref": ref.strip(),
-                })
+            ev = {"entryId": entry_id, "igsid": igsid, "ref": ref}
+            if os.environ.get("STACK_INSTAGRAM_DM_ENABLED") == "true":
+                reply = message.get("quick_reply")
+                value = reply.get("payload") if isinstance(reply, dict) else None
+                retry = isinstance(value, str) and value.startswith("stand_follow:")
+                keyword = str(message.get("text") or "").strip().upper() == "PREMIO"
+                mid = message.get("mid")
+                timestamp = _as_int(item.get("timestamp"))
+                if (ref or keyword or retry) and timestamp and -30000 <= time.time() * 1000 - timestamp < 600000:
+                    ev["timestamp"] = timestamp
+                    if (keyword or retry) and isinstance(mid, str) and mid:
+                        ev["mid"] = mid
+                        if retry:
+                            ev["retry"] = value.removeprefix("stand_follow:")
+            if ref or ev.get("mid"):
+                events.append(ev)
     return events
+
+
+def _match_chat(table, ev):
+    """Instagram may send OPEN_THREAD separately, even after the message."""
+    if "timestamp" not in ev:
+        return ev
+    if "retry" in ev:
+        if not _STATE_RE.fullmatch(ev["retry"]):
+            return None
+        prompt = table.get_item(Key={"id": "ig_prompt#" + ev["retry"]}, ConsistentRead=True).get("Item")
+        if (not prompt or prompt["expiresAt"] <= time.time() or prompt["igsid"] != ev["igsid"]
+                or prompt["igAccountId"] != ev["entryId"]):
+            return None
+        return {**ev, "ref": prompt["ref"], "awardIds": prompt["awardIds"]}
+
+    key = {"id": f"ig_chat#{ev['entryId']}#{ev['igsid']}"}
+    # Save each half independently. Conditional timestamps prevent old webhook
+    # deliveries from replacing a more recent conversation.
+    for field in ("ref", "mid"):
+        if not ev.get(field):
+            continue
+        try:
+            table.update_item(
+                Key=key, UpdateExpression="SET #field = :value, #at = :at, expiresAt = :ttl",
+                ConditionExpression="attribute_not_exists(#at) OR #at <= :at",
+                ExpressionAttributeNames={"#field": field, "#at": field + "At"},
+                ExpressionAttributeValues={":value": ev[field], ":at": ev["timestamp"],
+                                           ":ttl": int(time.time()) + 600},
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+            return None
+    chat = table.get_item(Key=key, ConsistentRead=True)["Item"]
+    if (chat.get("mid") and chat.get("ref") and 0 <= chat["midAt"] - chat["refAt"] <= 600000
+            and chat["midAt"] >= time.time() * 1000 - 600000):
+        return {**ev, "ref": chat["ref"], "mid": chat["mid"], "timestamp": int(chat["midAt"])}
+    return ev if ev["ref"] and not ev.get("mid") else None
+
+
+def _queue_claim(dynamo, ev, game_id, player_id, awards):
+    from stand_common import rewards as stack_prizes
+    digest = hashlib.sha256(f"{ev['entryId']}:{ev['mid']}".encode()).hexdigest()
+    job = {
+        "gameId": game_id, "id": "ig#" + digest, "kind": "instagram_claim",
+        "playerId": player_id, "ref": ev["ref"], "igsid": ev["igsid"], "igAccountId": ev["entryId"],
+        "awardIds": awards, "expiresAt": ev["timestamp"] // 1000 + 24 * 3600,
+        "work": "instagram_claim", "dueAt": 0, "attempts": 0, "createdAt": _iso_now(),
+    }
+    try:
+        stack_prizes.task_table(dynamo).put_item(Item=job, ConditionExpression="attribute_not_exists(id)")
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+            raise
+        return
+    stack_prizes.enqueue(job)
 
 
 def process_webhook_payload(dynamo, payload: dict) -> dict:
     """Link participants from signed webhook referral events and check their follow status."""
-    referrals = extract_webhook_referrals(payload)
+    referrals = _messaging_events(payload)
     processed = 0
     matched = 0
     vtable = _verification_table(dynamo)
 
-    for ev in referrals:
+    for event in referrals:
         processed += 1
-        ref_item = vtable.get_item(Key={"id": f"ig_ref#{ev['ref']}"}).get("Item")
+        ev = _match_chat(vtable, event)
+        if not ev:
+            continue
+        ref_item = vtable.get_item(Key={"id": f"ig_ref#{ev['ref']}"}, ConsistentRead=True).get("Item")
         if not ref_item:
             continue
-        if (_as_int(ref_item.get("expiresAt")) or 0) < int(time.time()):
+        if (_as_int(ref_item.get("expiresAt")) or 0) <= int(time.time()):
             continue
 
         game_id = ref_item.get("gameId")
@@ -1129,26 +1235,31 @@ def process_webhook_payload(dynamo, payload: dict) -> dict:
         ).get("Item")
         if not game or not player:
             continue
-
-        matched += 1
-        now_iso = _iso_now()
+        game_ig = game.get("instagram") if isinstance(game.get("instagram"), dict) else {}
         p_ig = dict(player.get("instagram") or {}) if isinstance(player.get("instagram"), dict) else {}
-        claimed = _claim_igsid_for_event(dynamo, game_id, expected_ig_id, ev["igsid"], player_id)
-        if not claimed:
-            next_ig = {
-                **p_ig,
-                "ref": ev["ref"],
-                "igAccountId": expected_ig_id,
-                "igsid": ev["igsid"],
-                "linkedAt": p_ig.get("linkedAt") or now_iso,
-                "followStatus": "conflict",
-                "isFollowing": False,
-                "checkedAt": now_iso,
-                "lastError": "InstagramIdentityConflict",
-            }
-            _persist_player_instagram(dynamo, game_id, player_id, next_ig)
+        if (game_ig.get("igAccountId") != expected_ig_id or p_ig.get("ref") != ev["ref"]
+                or game.get("ownerUserId") != ref_item.get("ownerUserId")):
             continue
 
+        dm_awards = []
+        if dm_enabled(game):
+            from stand_common import rewards as stack_prizes
+            pending = [row for row in stack_prizes.player_records(dynamo, game_id, player_id)
+                       if row.get("playerId") == player_id and row.get("state") == "instagram_required"]
+            if ev.get("mid"):
+                dm_awards = [row["id"] for row in pending if row["prize"]["source"] == "stand"
+                             and ("awardIds" not in ev or row["id"] in ev["awardIds"])]
+            # A mixed allocation can still link its Kivly award through the web path.
+            if not dm_awards and not any(row["prize"]["source"] == "kivly" for row in pending):
+                continue
+        if not dm_awards and (not event.get("ref") or ev.get("retry")):
+            continue
+        if (dm_enabled(game) and p_ig.get("igsid") and p_ig["igsid"] != ev["igsid"]
+                and p_ig.get("followStatus") != "conflict"):
+            continue
+        matched += 1
+        now_iso = _iso_now()
+        claimed = _claim_igsid_for_event(dynamo, game_id, expected_ig_id, ev["igsid"], player_id)
         next_ig = {
             **p_ig,
             "ref": ev["ref"],
@@ -1156,9 +1267,34 @@ def process_webhook_payload(dynamo, payload: dict) -> dict:
             "igsid": ev["igsid"],
             "linkedAt": p_ig.get("linkedAt") or now_iso,
             "followStatus": "linked_unverified",
+            "isFollowing": None,
             "lastError": None,
         }
+        if not claimed:
+            next_ig.update(followStatus="conflict", isFollowing=False, checkedAt=now_iso,
+                           lastError="InstagramIdentityConflict")
+        if dm_awards:
+            if p_ig.get("igsid") != ev["igsid"] or not claimed:
+                try:
+                    _players_table(dynamo).update_item(
+                        Key={"gameId": game_id, "playerId": player_id},
+                        UpdateExpression="SET instagram = :next", ConditionExpression="instagram = :previous",
+                        ExpressionAttributeValues={":next": next_ig, ":previous": p_ig},
+                    )
+                except ClientError as exc:
+                    if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                        raise
+                    current = _players_table(dynamo).get_item(
+                        Key={"gameId": game_id, "playerId": player_id}, ConsistentRead=True,
+                    ).get("Item", {}).get("instagram", {})
+                    if current.get("igsid") != ev["igsid"] or current.get("ref") != ev["ref"]:
+                        continue
+            if claimed:
+                _queue_claim(dynamo, ev, game_id, player_id, dm_awards)
+            continue
         _persist_player_instagram(dynamo, game_id, player_id, next_ig)
+        if not claimed:
+            continue
         player["instagram"] = next_ig
         try:
             verify_player_follow(dynamo, game, player, force_live=True)
@@ -1245,7 +1381,7 @@ def get_event_analytics(dynamo, game: dict) -> dict:
     final = _as_int(ig_meta.get("finalFollowersCount"))
     final_status = ig_meta.get("finalFollowersStatus") or ("ok" if final is not None else "not_closed")
     is_closed = (
-        game.get("stackPrizeState") == "closed"
+        game.get("rewardState") == "closed"
         or game.get("lifecycleState") == "inactive"
         or game.get("isActive") is False
     )

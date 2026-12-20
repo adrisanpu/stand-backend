@@ -2,7 +2,7 @@ from copy import deepcopy
 
 import pytest
 
-from stand_common import shared_prizes, stack_prizes
+from stand_common import shared_prizes, rewards as stack_prizes
 
 
 class MemoryTable:
@@ -32,9 +32,9 @@ class MemoryTable:
         else:
             for field, marker in (
                 ("prizeCatalog", ":catalog"),
-                ("stackPrizeProgram", ":program"),
+                ("rewardProgram", ":program"),
                 ("prizeCatalog", ":prizeCatalog"),
-                ("stackPrizeProgram", ":stackPrizeProgram"),
+                ("rewardProgram", ":rewardProgram"),
             ):
                 if marker in values:
                     item[field] = deepcopy(values[marker])
@@ -48,7 +48,7 @@ def test_migration_merges_exact_name_and_image_pairs_and_links_existing_assignme
                 "name": "Gift", "imageKey": "games/owner/ABC123/ranking/gift.png",
                 "limit": 5, "topX": 4,
             }},
-            "stackPrizeProgram": {"catalog": [{
+            "rewardProgram": {"catalog": [{
                 "id": "stand-one", "source": "stand", "name": "Gift",
                 "imageKey": "games/owner/ABC123/ranking/gift.png", "stockTotal": 40,
             }]},
@@ -69,7 +69,7 @@ def test_migration_merges_exact_name_and_image_pairs_and_links_existing_assignme
     assert games.items["ABC123"]["prizeCatalog"]["ranking"]["sharedPrizeId"] == by_identity[
         ("Gift", "games/owner/ABC123/ranking/gift.png")
     ]
-    assert games.items["ABC123"]["stackPrizeProgram"]["catalog"][0]["sharedPrizeId"] == by_identity[
+    assert games.items["ABC123"]["rewardProgram"]["catalog"][0]["sharedPrizeId"] == by_identity[
         ("Gift", "games/owner/ABC123/ranking/gift.png")
     ]
     assert games.items["ABC123"]["prizeCatalog"]["ranking"]["limit"] == 5
@@ -80,12 +80,12 @@ def test_migration_merges_exact_name_and_image_pairs_and_links_existing_assignme
 
 def test_synchronize_propagates_shared_details_without_changing_game_stock_or_limits():
     games = MemoryTable([{
-        "gameId": "ABC123", "ownerUserId": "owner", "stackPrizeStock": {"prize-one": {"remaining": 7}},
+        "gameId": "ABC123", "ownerUserId": "owner", "rewardStock": {"prize-one": {"remaining": 7}},
         "prizeCatalog": {"ranking": {
             "sharedPrizeId": "shared-one", "name": "Old", "imageKey": "old.png",
             "limit": 3, "topX": 4,
         }},
-        "stackPrizeProgram": {"catalog": [{
+        "rewardProgram": {"catalog": [{
             "id": "prize-one", "source": "stand", "sharedPrizeId": "shared-one",
             "name": "Old", "imageKey": "old.png", "stockTotal": 12, "limit": 2,
         }]},
@@ -100,11 +100,11 @@ def test_synchronize_propagates_shared_details_without_changing_game_stock_or_li
         "sharedPrizeId": "shared-one", "name": "New", "imageKey": "prizes/owner/new.png",
         "limit": 3, "topX": 4,
     }
-    assert game["stackPrizeProgram"]["catalog"][0] == {
+    assert game["rewardProgram"]["catalog"][0] == {
         "id": "prize-one", "source": "stand", "sharedPrizeId": "shared-one",
         "name": "New", "imageKey": "prizes/owner/new.png", "stockTotal": 12, "limit": 2,
     }
-    assert game["stackPrizeStock"] == {"prize-one": {"remaining": 7}}
+    assert game["rewardStock"] == {"prize-one": {"remaining": 7}}
 
 
 def test_shared_catalog_validation_rejects_duplicate_ids_and_unknown_fields():

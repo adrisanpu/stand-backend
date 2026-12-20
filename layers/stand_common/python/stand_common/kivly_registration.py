@@ -10,6 +10,7 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from stand_common import credential_store
+from stand_common.game_access import KIVLY_GAMES
 from stand_common.kivly import KivlyClient, KivlyError
 from stand_common.utils import _iso_now, is_valid_phone, log
 
@@ -58,7 +59,7 @@ def connection(dynamo, owner):
 def account_game_settings(meta, conn):
     """Resolve the account-wide integration without persisting per-game switches."""
     disabled = {"enabled": False, "clubName": "", "privacyUrl": "", "termsUrl": ""}
-    if (meta.get("gameType") or "").upper() != "STACK":
+    if (meta.get("gameType") or "").upper() not in KIVLY_GAMES:
         return disabled
     club = conn.get("clubSettings") if conn else None
     if not club:
@@ -80,12 +81,12 @@ def account_game_settings(meta, conn):
 def apply_account_settings(dynamo, meta):
     if not meta or not meta.get("ownerUserId"):
         return meta
-    conn = connection(dynamo, meta["ownerUserId"]) if (meta.get("gameType") or "").upper() == "STACK" else None
+    conn = connection(dynamo, meta["ownerUserId"]) if (meta.get("gameType") or "").upper() in KIVLY_GAMES else None
     settings = account_game_settings(meta, conn)
     saved = meta.get("kivly") if isinstance(meta.get("kivly"), dict) else {}
     if saved:
         # Only preserve per-game runtime flags; the account-level connection and
-        # validation state must remain authoritative for STACK registrations.
+        # validation state must remain authoritative for registrations.
         extra = {key: value for key, value in saved.items() if key == "bypassValidation"}
         settings = {**settings, **extra}
     raw_fields = meta.get("participantFields")
@@ -98,7 +99,7 @@ def apply_account_settings(dynamo, meta):
 
 
 def game_settings(meta):
-    if (meta.get("gameType") or "").upper() != "STACK":
+    if (meta.get("gameType") or "").upper() not in KIVLY_GAMES:
         return {"enabled": False, "clubName": "", "privacyUrl": "", "termsUrl": "", "bypassValidation": False}
     settings = meta.get("kivly")
     if settings is None:

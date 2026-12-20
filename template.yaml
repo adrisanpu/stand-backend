@@ -3,6 +3,11 @@ Transform: AWS::Serverless-2016-10-31
 Description: STAND Backend - Fully Managed Infrastructure
 
 Parameters:
+  EnableWorkers:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Enable worker invocation and scheduled recovery only after reconciliation.
   Environment:
     Type: String
     Default: prod
@@ -69,6 +74,12 @@ Parameters:
       - parameter
     Description: Credential store used for connected Instagram account tokens
 
+  StackInstagramDmEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Enable PREMIO and QR delivery by Instagram DM for Stand prizes requiring a follow
+
   KivlyExternalWritesEnabled:
     Type: String
     Default: "true"
@@ -102,6 +113,10 @@ Parameters:
     Default: playstand.app
     Description: Existing shared SES domain identity in us-east-1 (managed outside this stack)
 
+Conditions:
+  WorkersEnabled: !Equals [!Ref EnableWorkers, "true"]
+  LegacyTablesRequired: !Equals [!Ref Environment, prod]
+
 Globals:
   Function:
     Runtime: python3.13
@@ -113,9 +128,12 @@ Globals:
     Environment:
       Variables:
         STAGE: !Ref Environment
-        GAMES_TABLE: !Ref StandProdGameTable
+        EVENT_RUNTIME_TABLE: !Ref StandRuntimeV2
+        LEADERBOARD_TABLE: !Ref StandLeaderboardsV2
+        REWARD_TASKS_TABLE: !Ref StandRewardTasksV2
+        GAMES_TABLE: !Ref StandEventsV2
         USERS_TABLE: !Ref StandProdUserTable
-        GAMEPLAYER_TABLE: !Ref StandProdGameplayerTable
+        GAMEPLAYER_TABLE: !Ref StandPlayersV2
         CATALOG_TABLE: !Ref StandProdCatalogTable
         STRIPE_SECRET_NAME: !Sub "stand/${Environment}/stripe"
         STRIPE_PARAMETER_NAME: !Sub "/stand/${Environment}/stripe"
@@ -125,18 +143,245 @@ Globals:
         META_PARAMETER_NAME: !Sub "/stand/${Environment}/meta"
         META_CREDENTIALS_STORE: !Ref MetaCredentialsStore
         INSTAGRAM_CREDENTIALS_STORE: !Ref InstagramCredentialsStore
+        STACK_INSTAGRAM_DM_ENABLED: !Ref StackInstagramDmEnabled
         EMAIL_VERIFICATION_TABLE: !Ref StandEmailVerificationTable
         PLAYER_TOKEN_SECRET: !Ref PlayerTokenSecret
-        STACK_PRIZES_TABLE: !Ref StandStackPrizesTable
+        AWARDS_TABLE: !Ref StandAwardsV2
         PRIZE_INVENTORY_TABLE: !Ref StandPrizeInventoryTable
-        KIVLY_REGISTRATION_TABLE: !Ref StandKivlyRegistrationTable
-        KIVLY_REGISTRATION_FUNCTION: !Sub "stand-${Environment}-kivly-registration"
-        STACK_PRIZES_FUNCTION: !Sub "stand-${Environment}-stack-prize-delivery"
+        KIVLY_REGISTRATION_TABLE: !Ref StandRegistrationsV2
+        KIVLY_REGISTRATION_FUNCTION: !If [WorkersEnabled, !Sub "stand-${Environment}-kivly-registration-worker", ""]
+        REWARD_WORKER_FUNCTION: !If [WorkersEnabled, !Sub "stand-${Environment}-reward-worker", ""]
         KIVLY_EXTERNAL_WRITES_ENABLED: !Ref KivlyExternalWritesEnabled
         STACK_REWARD_EMAIL_ENABLED: !Ref StackRewardEmailEnabled
 
 
 Resources:
+
+  StandEventsV2:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "stand-${Environment}-events-v2"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: gameId
+          AttributeType: S
+        - AttributeName: ownerUserId
+          AttributeType: S
+        - AttributeName: gameName
+          AttributeType: S
+      KeySchema:
+        - AttributeName: gameId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: gsi-ownerUserId
+          KeySchema:
+            - AttributeName: ownerUserId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+        - IndexName: gsi-gameName
+          KeySchema:
+            - AttributeName: gameName
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  StandPlayersV2:
+    Type: AWS::DynamoDB::Table
+    DependsOn: StandEventsV2
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "stand-${Environment}-players-v2"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: gameId
+          AttributeType: S
+        - AttributeName: playerId
+          AttributeType: N
+        - AttributeName: instagramPSID
+          AttributeType: S
+        - AttributeName: eligibleForGameId
+          AttributeType: S
+        - AttributeName: leaderboardId
+          AttributeType: S
+        - AttributeName: leaderboardKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: gameId
+          KeyType: HASH
+        - AttributeName: playerId
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: gsi-instagramPSID
+          KeySchema:
+            - AttributeName: instagramPSID
+              KeyType: HASH
+            - AttributeName: gameId
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: gsi-raffleEligible
+          KeySchema:
+            - AttributeName: eligibleForGameId
+              KeyType: HASH
+            - AttributeName: playerId
+              KeyType: RANGE
+          Projection:
+            ProjectionType: KEYS_ONLY
+        - IndexName: leaderboard
+          KeySchema:
+            - AttributeName: leaderboardId
+              KeyType: HASH
+            - AttributeName: leaderboardKey
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [type, username, participantPhotoKey, email, instagramUsername]
+
+  StandAwardsV2:
+    Type: AWS::DynamoDB::Table
+    DependsOn: StandPlayersV2
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "stand-${Environment}-awards-v2"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: gameId
+          AttributeType: S
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: work
+          AttributeType: S
+        - AttributeName: dueAt
+          AttributeType: N
+      KeySchema:
+        - AttributeName: gameId
+          KeyType: HASH
+        - AttributeName: id
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: pending-work
+          KeySchema:
+            - AttributeName: work
+              KeyType: HASH
+            - AttributeName: dueAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: KEYS_ONLY
+
+  StandRewardTasksV2:
+    Type: AWS::DynamoDB::Table
+    DependsOn: StandAwardsV2
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "stand-${Environment}-reward-tasks-v2"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: gameId
+          AttributeType: S
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: work
+          AttributeType: S
+        - AttributeName: dueAt
+          AttributeType: N
+      KeySchema:
+        - AttributeName: gameId
+          KeyType: HASH
+        - AttributeName: id
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: pending-work
+          KeySchema:
+            - AttributeName: work
+              KeyType: HASH
+            - AttributeName: dueAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: KEYS_ONLY
+
+  StandRegistrationsV2:
+    Type: AWS::DynamoDB::Table
+    DependsOn: StandRewardTasksV2
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "stand-${Environment}-registrations-v2"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: work
+          AttributeType: S
+        - AttributeName: dueAt
+          AttributeType: N
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      GlobalSecondaryIndexes:
+        - IndexName: pending-work
+          KeySchema:
+            - AttributeName: work
+              KeyType: HASH
+            - AttributeName: dueAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: KEYS_ONLY
+
+  StandRuntimeV2:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "stand-${Environment}-runtime-v2"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: gameId
+          AttributeType: S
+        - AttributeName: key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: gameId
+          KeyType: HASH
+        - AttributeName: key
+          KeyType: RANGE
+
+  StandLeaderboardsV2:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "stand-${Environment}-leaderboards-v2"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: gameId
+          AttributeType: S
+        - AttributeName: key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: gameId
+          KeyType: HASH
+        - AttributeName: key
+          KeyType: RANGE
 
   StandPrizeInventoryTable:
     Type: AWS::DynamoDB::Table
@@ -163,8 +408,8 @@ Resources:
   StandKivlyRegistrationWorker:
     Type: AWS::Serverless::Function
     Properties:
-      FunctionName: !Sub "stand-${Environment}-kivly-registration"
-      CodeUri: src/stand_kivly_registration/
+      FunctionName: !Sub "stand-${Environment}-kivly-registration-worker"
+      CodeUri: src/kivly_registration_worker/
       Handler: lambda_function.lambda_handler
       Timeout: 60
       MemorySize: 256
@@ -174,9 +419,11 @@ Resources:
         MaximumRetryAttempts: 0
       Policies:
         - DynamoDBCrudPolicy:
-            TableName: !Ref StandKivlyRegistrationTable
+            TableName: !Ref StandRegistrationsV2
         - DynamoDBReadPolicy:
-            TableName: !Ref StandProdGameTable
+            TableName: !Ref StandRuntimeV2
+        - DynamoDBReadPolicy:
+            TableName: !Ref StandEventsV2
         - DynamoDBReadPolicy:
             TableName: !Ref StandProdUserTable
         - Statement:
@@ -188,15 +435,17 @@ Resources:
               Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/stand/${Environment}/kivly/*"
             - Effect: Allow
               Action: lambda:InvokeFunction
-              Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:stand-${Environment}-kivly-registration"
+              Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:stand-${Environment}-kivly-registration-worker"
       Events:
         Recover:
           Type: Schedule
           Properties:
+            State: !If [WorkersEnabled, ENABLED, DISABLED]
             Schedule: rate(1 minute)
 
   StandStackPrizesTable:
     Type: AWS::DynamoDB::Table
+    Condition: LegacyTablesRequired
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
@@ -259,11 +508,11 @@ Resources:
           Projection:
             ProjectionType: ALL
 
-  StandStackPrizeDelivery:
+  StandRewardWorker:
     Type: AWS::Serverless::Function
     Properties:
-      FunctionName: !Sub "stand-${Environment}-stack-prize-delivery"
-      CodeUri: src/stand_stack_prize_delivery/
+      FunctionName: !Sub "stand-${Environment}-reward-worker"
+      CodeUri: src/reward_worker/
       Handler: lambda_function.lambda_handler
       Timeout: 60
       MemorySize: 256
@@ -279,19 +528,28 @@ Resources:
           PUBLIC_API_BASE_URL: !Sub "https://${GameApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
       Policies:
         - DynamoDBCrudPolicy:
-            TableName: !Ref StandStackPrizesTable
+            TableName: !Ref StandAwardsV2
+        - DynamoDBCrudPolicy:
+            TableName: !Ref StandRewardTasksV2
+        - DynamoDBCrudPolicy:
+            TableName: !Ref StandLeaderboardsV2
+        - DynamoDBReadPolicy:
+            TableName: !Ref StandRuntimeV2
         - DynamoDBCrudPolicy:
             TableName: !Ref StandPrizeInventoryTable
         - DynamoDBCrudPolicy:
-            TableName: !Ref StandProdGameTable
+            TableName: !Ref StandEventsV2
         - DynamoDBReadPolicy:
-            TableName: !Ref StandProdGameplayerTable
+            TableName: !Ref StandPlayersV2
         - DynamoDBReadPolicy:
             TableName: !Ref StandProdUserTable
         - Statement:
             - Effect: Allow
               Action: lambda:InvokeFunction
-              Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:stand-${Environment}-stack-prize-delivery"
+              Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:stand-${Environment}-reward-worker"
+            - Effect: Allow
+              Action: dynamodb:ConditionCheckItem
+              Resource: !GetAtt StandEventsV2.Arn
             - Effect: Allow
               Action:
                 - dynamodb:UpdateItem
@@ -300,8 +558,8 @@ Resources:
                 - dynamodb:ConditionCheckItem
                 - dynamodb:TransactWriteItems
               Resource:
-                - !GetAtt StandProdGameplayerTable.Arn
-                - !GetAtt StandKivlyRegistrationTable.Arn
+                - !GetAtt StandPlayersV2.Arn
+                - !GetAtt StandRegistrationsV2.Arn
                 - !GetAtt StandPrizeInventoryTable.Arn
                 - !GetAtt StandEmailVerificationTable.Arn
             - Effect: Allow
@@ -321,6 +579,9 @@ Resources:
                 StringEquals:
                   ses:FromAddress: !Ref EmailSenderAddress
             - Effect: Allow
+              Action: [s3:PutObject, s3:GetObject]
+              Resource: !Sub "${UserMediaBucket.Arn}/instagram-qr/*"
+            - Effect: Allow
               Action: s3:GetObject
               Resource:
                 - !Sub "${UserMediaBucket.Arn}/users/*/logos/*"
@@ -330,6 +591,7 @@ Resources:
         RecoverOutbox:
           Type: Schedule
           Properties:
+            State: !If [WorkersEnabled, ENABLED, DISABLED]
             Schedule: rate(1 minute)
 
 # =========================
@@ -445,36 +707,43 @@ Resources:
             Resource:
               - !Sub
                 - "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}"
-                - TableName: !Ref StandProdGameTable
+                - TableName: !Ref StandEventsV2
               - !Sub
                 - "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}/index/gsi-ownerUserId"
-                - TableName: !Ref StandProdGameTable
+                - TableName: !Ref StandEventsV2
               - !Sub
                 - "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}/index/gsi-gameName"
-                - TableName: !Ref StandProdGameTable
+                - TableName: !Ref StandEventsV2
               - !Sub
                 - "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}"
                 - TableName: !Ref StandProdUserTable
               - !Sub
                 - "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}"
-                - TableName: !Ref StandProdGameplayerTable
+                - TableName: !Ref StandPlayersV2
               - !Sub
                 - "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}/index/gsi-raffleEligible"
-                - TableName: !Ref StandProdGameplayerTable
+                - TableName: !Ref StandPlayersV2
               - !Sub
                 - "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}"
                 - TableName: !Ref StandProdCatalogTable
               - !GetAtt StandEmailVerificationTable.Arn
-              - !GetAtt StandKivlyRegistrationTable.Arn
-              - !GetAtt StandStackPrizesTable.Arn
+              - !GetAtt StandRegistrationsV2.Arn
+              - !GetAtt StandAwardsV2.Arn
               - !GetAtt StandPrizeInventoryTable.Arn
               - !GetAtt StandClientIndexTable.Arn
               - !Sub "${StandClientIndexTable.Arn}/index/owner-clients"
-              - !Sub "${StandStackPrizesTable.Arn}/index/pending-work"
+              - !Sub "${StandAwardsV2.Arn}/index/pending-work"
+              - !GetAtt StandRewardTasksV2.Arn
+              - !GetAtt StandRuntimeV2.Arn
+              - !GetAtt StandLeaderboardsV2.Arn
+              - !Sub "${StandRewardTasksV2.Arn}/index/pending-work"
+              - !Sub "${StandPlayersV2.Arn}/index/leaderboard"
           - Sid: LambdaInvoke
             Effect: Allow
             Action: lambda:InvokeFunction
-            Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:stand-${Environment}-*"
+            Resource:
+              - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:stand-${Environment}-reward-worker"
+              - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:stand-${Environment}-kivly-registration-worker"
           - Sid: S3Presign
             Effect: Allow
             Action:
@@ -530,8 +799,45 @@ Resources:
               Service: lambda.amazonaws.com
             Action: sts:AssumeRole
       ManagedPolicyArns:
-        - !Ref StandProdGameRolePolicy
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
       Policies:
+        - PolicyName: ParticipantGameplay
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:BatchGetItem, dynamodb:ConditionCheckItem]
+                Resource:
+                  - !GetAtt StandProdUserTable.Arn
+                  - !GetAtt StandProdCatalogTable.Arn
+                  - !GetAtt StandLeaderboardsV2.Arn
+                  - !Sub "${StandPlayersV2.Arn}/index/leaderboard"
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:BatchGetItem, dynamodb:UpdateItem, dynamodb:ConditionCheckItem]
+                Resource: !GetAtt StandEventsV2.Arn
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:BatchGetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:ConditionCheckItem]
+                Resource:
+                  - !GetAtt StandPlayersV2.Arn
+                  - !GetAtt StandRuntimeV2.Arn
+                  - !GetAtt StandAwardsV2.Arn
+                  - !GetAtt StandRewardTasksV2.Arn
+                  - !GetAtt StandClientIndexTable.Arn
+                  - !GetAtt StandPrizeInventoryTable.Arn
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:stand-${Environment}-reward-worker"
+                  - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:stand-${Environment}-kivly-registration-worker"
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub "${StandProdEmpareja2CharBucket.Arn}/*"
+                  - !Sub "${UserMediaBucket.Arn}/users/*/logos/*"
+                  - !Sub "${UserMediaBucket.Arn}/users/*/home-backgrounds/*"
+                  - !Sub "${UserMediaBucket.Arn}/games/*"
+                  - !Sub "${UserMediaBucket.Arn}/prizes/*"
+                  - !Sub "${UserMediaBucket.Arn}/players/*"
         - PolicyName: KivlyCompletionRewards
           PolicyDocument:
             Version: "2012-10-17"
@@ -541,7 +847,7 @@ Resources:
                   - dynamodb:GetItem
                   - dynamodb:PutItem
                   - dynamodb:UpdateItem
-                Resource: !GetAtt StandKivlyRegistrationTable.Arn
+                Resource: !GetAtt StandRegistrationsV2.Arn
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
                 Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:stand/${Environment}/kivly/*"
@@ -595,112 +901,6 @@ Resources:
                 Action: ssm:GetParameter
                 Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/stand/${Environment}/instagram/*"
 
-  StandAssignRole:
-    Type: AWS::IAM::Role
-    Properties:
-      RoleName: !Sub "stand-${Environment}-assign-role"
-      AssumeRolePolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: lambda.amazonaws.com
-            Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - !Ref StandProdGameRolePolicy
-      Policies:
-        - PolicyName: KivlyRegistration
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Effect: Allow
-                Action:
-                  - dynamodb:GetItem
-                  - dynamodb:PutItem
-                  - dynamodb:UpdateItem
-                Resource: !GetAtt StandKivlyRegistrationTable.Arn
-              - Effect: Allow
-                Action: secretsmanager:GetSecretValue
-                Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:stand/${Environment}/kivly/*"
-              - Effect: Allow
-                Action: ssm:GetParameter
-                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/stand/${Environment}/kivly/*"
-        - PolicyName: EmailVerification
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Sid: ConsumeVerification
-                Effect: Allow
-                Action:
-                  - dynamodb:GetItem
-                  - dynamodb:PutItem
-                  - dynamodb:UpdateItem
-                  - dynamodb:ConditionCheckItem
-                Resource: !GetAtt StandEmailVerificationTable.Arn
-
-# ----- Billing role (Stripe webhook + checkout + user) -----
-
-  StandProdBillingRole:
-    Type: AWS::IAM::Role
-    Properties:
-      RoleName: !Sub "stand-${Environment}-billing-role"
-      AssumeRolePolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: lambda.amazonaws.com
-            Action: sts:AssumeRole
-      Policies:
-        - PolicyName: !Sub "stand-${Environment}-billing-policy"
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Sid: CloudWatchLogs
-                Effect: Allow
-                Action:
-                  - logs:CreateLogGroup
-                  - logs:CreateLogStream
-                  - logs:PutLogEvents
-                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/*"
-              - Sid: DynamoDB
-                Effect: Allow
-                Action:
-                  - dynamodb:GetItem
-                  - dynamodb:PutItem
-                  - dynamodb:UpdateItem
-                  - dynamodb:Query
-                  - dynamodb:ConditionCheckItem
-                  - dynamodb:TransactWriteItems
-                Resource:
-                  - !Sub
-                    - "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}"
-                    - TableName: !Ref StandProdUserTable
-              - Sid: StripeEventIdempotency
-                Effect: Allow
-                Action:
-                  - dynamodb:GetItem
-                  - dynamodb:PutItem
-                  - dynamodb:TransactWriteItems
-                Resource: !Sub
-                  - "arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${TableName}"
-                  - TableName: !Ref StandProdStripeEventsTable
-              - Sid: SecretsManager
-                Effect: Allow
-                Action: secretsmanager:GetSecretValue
-                Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:stand/${Environment}/stripe*"
-              - Sid: StripeParameter
-                Effect: Allow
-                Action: ssm:GetParameter
-                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/stand/${Environment}/stripe"
-              - Sid: S3UserMedia
-                Effect: Allow
-                Action:
-                  - s3:GetObject
-                  - s3:PutObject
-                  - s3:DeleteObject
-                Resource: !Sub "arn:aws:s3:::stand-${Environment}-user-media-${AWS::AccountId}/*"
-
 # =========================
 # LAMBDA LAYERS
 # =========================
@@ -723,6 +923,7 @@ Resources:
 
   StandKivlyRegistrationTable:
     Type: AWS::DynamoDB::Table
+    Condition: LegacyTablesRequired
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
@@ -739,9 +940,13 @@ Resources:
 
   StandEmailVerificationTable:
     Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       TableName: !Sub "stand-${Environment}-email-verification-table"
       BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
       AttributeDefinitions:
         - AttributeName: id
           AttributeType: S
@@ -754,9 +959,13 @@ Resources:
 
   StandProdUserTable:
     Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       TableName: !Sub "stand-${Environment}-user-table"
       BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
       AttributeDefinitions:
         - AttributeName: userId
           AttributeType: S
@@ -766,9 +975,13 @@ Resources:
 
   StandProdStripeEventsTable:
     Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       TableName: !Sub "stand-${Environment}-stripe-event-table"
       BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
       AttributeDefinitions:
         - AttributeName: eventId
           AttributeType: S
@@ -781,9 +994,14 @@ Resources:
 
   StandProdGameTable:
     Type: AWS::DynamoDB::Table
+    Condition: LegacyTablesRequired
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       TableName: !Sub "stand-${Environment}-game-table"
       BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
       AttributeDefinitions:
         - AttributeName: gameId
           AttributeType: S
@@ -810,9 +1028,14 @@ Resources:
 
   StandProdGameplayerTable:
     Type: AWS::DynamoDB::Table
+    Condition: LegacyTablesRequired
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       TableName: !Sub "stand-${Environment}-gameplayer-table"
       BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
       AttributeDefinitions:
         - AttributeName: gameId
           AttributeType: S
@@ -847,9 +1070,13 @@ Resources:
 
   StandProdCatalogTable:
     Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       TableName: !Sub "stand-${Environment}-catalog-table"
       BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
       AttributeDefinitions:
         - AttributeName: catalogId
           AttributeType: S
@@ -882,6 +1109,10 @@ Resources:
       BucketName: !Sub "stand-${Environment}-user-media-${AWS::AccountId}"
       LifecycleConfiguration:
         Rules:
+          - Id: ExpireInstagramPrizeImages
+            Status: Enabled
+            Prefix: instagram-qr/
+            ExpirationInDays: 1
           - Id: ExpireUncommittedGamePrizeImages
             Status: Enabled
             Prefix: games/staged/
@@ -909,12 +1140,112 @@ Resources:
     Properties:
       Name: !Sub "stand-${Environment}-webhook-api"
       StageName: prod
+      DisableExecuteApiEndpoint: false
 
   GameApi:
     Type: AWS::Serverless::HttpApi
     Properties:
       Name: !Sub "stand-${Environment}-game-api"
       StageName: prod
+      DisableExecuteApiEndpoint: false
+      DefaultRouteSettings:
+        DetailedMetricsEnabled: true
+      DefinitionBody:
+        openapi: 3.0.1
+        info:
+          version: "1.0"
+          title: !Ref AWS::StackName
+        paths:
+          /v2/events/{eventId}/catalog:
+            get: &OperatorRoute
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                payloadFormatVersion: "2.0"
+                uri: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:stand-${Environment}-operator-api/invocations"
+            post: *OperatorRoute
+            put: *OperatorRoute
+          /v2/events/{eventId}/participants:
+            get: *OperatorRoute
+            delete: *OperatorRoute
+          /v2/clients:
+            get: *OperatorRoute
+          /v2/clients/{clientId}:
+            get: *OperatorRoute
+          /v2/events/{eventId}/prizes:
+            post: *OperatorRoute
+          /v2/prizes/catalog:
+            get: *OperatorRoute
+            put: *OperatorRoute
+            post: *OperatorRoute
+          /v2/prizes/inventory:
+            get: *OperatorRoute
+            post: *OperatorRoute
+          /v2/kivly:
+            get: *OperatorRoute
+            put: *OperatorRoute
+            delete: *OperatorRoute
+          /v2/instagram:
+            get: *OperatorRoute
+            put: *OperatorRoute
+            delete: *OperatorRoute
+          /v2/instagram/connect:
+            post: *OperatorRoute
+          /v2/events/{eventId}/instagram/analytics:
+            get: *OperatorRoute
+          /v2/events/{eventId}/kivly:
+            get: *OperatorRoute
+            put: *OperatorRoute
+          /v2/events/{eventId}/kivly/rewards:
+            get: *OperatorRoute
+            post: *OperatorRoute
+            put: *OperatorRoute
+          /v2/events/{eventId}/rewards:
+            get: *OperatorRoute
+            put: *OperatorRoute
+            post: *OperatorRoute
+          /v2/events/{eventId}/kivly/registrations:
+            get: *OperatorRoute
+            post: *OperatorRoute
+          /v2/events:
+            get: *OperatorRoute
+            post: *OperatorRoute
+          /v2/events/by-name:
+            get: *OperatorRoute
+          /v2/events/{eventId}:
+            get: *OperatorRoute
+            delete: *OperatorRoute
+          /v2/events/{eventId}/configuration:
+            get: *OperatorRoute
+            patch: *OperatorRoute
+          /v2/events/{eventId}/home:
+            get: *OperatorRoute
+            put: *OperatorRoute
+          /v2/events/{eventId}/form:
+            get: *OperatorRoute
+            put: *OperatorRoute
+          /v2/events/{eventId}/leaderboard:
+            get: *OperatorRoute
+          /v2/events/{eventId}/operations/{operationId}:
+            get: *OperatorRoute
+          /v2/events/{eventId}/archive:
+            post: *OperatorRoute
+          /v2/events/{eventId}/unarchive:
+            post: *OperatorRoute
+          /v2/events/{eventId}/close:
+            post: *OperatorRoute
+          /v2/events/{eventId}/reopen:
+            post: *OperatorRoute
+          /v2/events/{eventId}/play/{action}:
+            post: *OperatorRoute
+          /v2/events/{eventId}/setup-review:
+            put: *OperatorRoute
+          /v2/events/{eventId}/reward-conditions:
+            put: *OperatorRoute
+          /v2/events/{eventId}/prize-catalog:
+            put: *OperatorRoute
+          /v2/events/{eventId}/delivery:
+            put: *OperatorRoute
       Auth:
         Authorizers:
           CognitoAuthorizer:
@@ -926,21 +1257,20 @@ Resources:
         DefaultAuthorizer: CognitoAuthorizer
       CorsConfiguration:
         AllowOrigins: ["*"]
-        AllowMethods: ["GET","POST","PUT","DELETE","OPTIONS"]
-        AllowHeaders: ["authorization","content-type"]
+        AllowMethods: ["GET","POST","PUT","PATCH","DELETE","OPTIONS"]
+        AllowHeaders: ["authorization","content-type","if-match","idempotency-key"]
 
 # =========================
 # CORS (preflight without auth so browser OPTIONS succeeds)
 # =========================
 
-  StandProdCorsFn:
+  StandCors:
     Type: AWS::Serverless::Function
     Properties:
-      FunctionName: !Sub "stand-${Environment}-cors-fn"
+      FunctionName: !Sub "stand-${Environment}-cors"
       Description: Handles OPTIONS preflight for GameApi; no JWT so preflight passes.
-      CodeUri: src/stand_prod_cors_fn/
+      CodeUri: src/cors/
       Handler: lambda_function.lambda_handler
-      Role: !GetAtt StandProdGameRole.Arn
       Events:
         OptionsProxy:
           Type: HttpApi
@@ -955,14 +1285,27 @@ Resources:
 # WEBHOOK LAMBDAS
 # =========================
 
-  StandProdWebhookFnStripe:
+  StandStripeWebhook:
     Type: AWS::Serverless::Function
     Properties:
-      FunctionName: !Sub "stand-${Environment}-webhook-fn-stripe"
+      FunctionName: !Sub "stand-${Environment}-stripe-webhook"
       Description: Processes Stripe webhook events to handle payments, subscriptions, and billing state changes.
-      CodeUri: src/stand_prod_webhook_fn_stripe/
+      CodeUri: src/stripe_webhook/
       Handler: lambda_function.lambda_handler
-      Role: !GetAtt StandProdBillingRole.Arn
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt StandProdUserTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem]
+              Resource: !GetAtt StandProdStripeEventsTable.Arn
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:stand/${Environment}/stripe-??????"
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/stand/${Environment}/stripe"
       Layers:
         - !Ref StripeLayerArn
         - !Ref StandCommonLayer
@@ -977,28 +1320,36 @@ Resources:
             Path: /webhook/stripe
             Method: POST
 
-  StandProdWebhookFnInstagram:
+  StandInstagramWebhook:
     Type: AWS::Serverless::Function
     Properties:
-      FunctionName: !Sub "stand-${Environment}-webhook-fn-instagram"
+      FunctionName: !Sub "stand-${Environment}-instagram-webhook"
       Description: Handles Meta Instagram webhook verification and signed referral/messaging notifications.
-      CodeUri: src/stand_prod_webhook_fn_instagram/
+      CodeUri: src/instagram_webhook/
       Handler: lambda_function.lambda_handler
       Layers:
         - !Ref StandCommonLayer
       Policies:
         - DynamoDBReadPolicy:
-            TableName: !Ref StandProdGameTable
+            TableName: !Ref StandEventsV2
         - DynamoDBReadPolicy:
             TableName: !Ref StandProdUserTable
         - DynamoDBCrudPolicy:
             TableName: !Ref StandEmailVerificationTable
         - Statement:
             - Effect: Allow
+              Action: [dynamodb:Query, dynamodb:PutItem, dynamodb:BatchGetItem]
+              Resource:
+                - !GetAtt StandAwardsV2.Arn
+                - !GetAtt StandRewardTasksV2.Arn
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !GetAtt StandRewardWorker.Arn
+            - Effect: Allow
               Action:
                 - dynamodb:GetItem
                 - dynamodb:UpdateItem
-              Resource: !GetAtt StandProdGameplayerTable.Arn
+              Resource: !GetAtt StandPlayersV2.Arn
             - Effect: Allow
               Action: secretsmanager:GetSecretValue
               Resource:
@@ -1027,12 +1378,12 @@ Resources:
 # GAME CORE
 # =========================
 
-  StandProdGameFnGame:
+  StandOperatorApi:
     Type: AWS::Serverless::Function
     Properties:
-      FunctionName: !Sub "stand-${Environment}-game-fn-game"
+      FunctionName: !Sub "stand-${Environment}-operator-api"
       Description: Handles game lifecycle (create, list, update and delete games).
-      CodeUri: src/stand_prod_game_fn_game/
+      CodeUri: src/operator_api/
       Handler: lambda_function.lambda_handler
       Role: !GetAtt StandProdGameRole.Arn
       Timeout: 60
@@ -1045,248 +1396,21 @@ Resources:
           EMAIL_VERIFICATION_TABLE: !Ref StandEmailVerificationTable
           CLIENT_INDEX_TABLE: !Ref StandClientIndexTable
           CHAR_BUCKET: !Ref StandProdEmpareja2CharBucket
-      Events:
-        Empareja2CatalogGet:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/empareja2/catalog
-            Method: GET
-        Empareja2CatalogPost:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/empareja2/catalog
-            Method: POST
-        Empareja2CatalogPut:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/empareja2/catalog
-            Method: PUT
-        GameCrudGet:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game
-            Method: GET
-        GameCrudPost:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game
-            Method: POST
-        GameCrudPut:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game
-            Method: PUT
-        GameCrudDelete:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game
-            Method: DELETE
-        GamePlayersGet:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/players
-            Method: GET
-        GamePlayersDelete:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/players
-            Method: DELETE
-        ClientsGet:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/clients
-            Method: GET
-        ClientHistoryGet:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/clients/{clientId}
-            Method: GET
-        GamePrizeUploadUrl:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/prizes
-            Method: POST
-        SharedPrizeCatalogGet:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/prizes/catalog
-            Method: GET
-        PrizeInventoryGet:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/prizes/inventory
-            Method: GET
-        PrizeInventoryPost:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/prizes/inventory
-            Method: POST
-        SharedPrizeCatalogPut:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/prizes/catalog
-            Method: PUT
-        SharedPrizeCatalogUploadUrl:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/prizes/catalog
-            Method: POST
 
-        KivlyAccountGet:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/kivly
-            Method: GET
-        KivlyAccountPut:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/kivly
-            Method: PUT
-        KivlyAccountDelete:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/kivly
-            Method: DELETE
-        InstagramAccountGet:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/instagram
-            Method: GET
-        InstagramAccountConnectPost:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/instagram/connect
-            Method: POST
-        InstagramAccountPut:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/instagram
-            Method: PUT
-        InstagramAccountDelete:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/instagram
-            Method: DELETE
-        GameInstagramAnalyticsGet:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/instagram/analytics
-            Method: GET
-        GameKivlyGet:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/kivly
-            Method: GET
-        GameKivlyPut:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/kivly
-            Method: PUT
-        GameKivlyRewardsGet:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/kivly/rewards
-            Method: GET
-        GameKivlyRewardsPost:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/kivly/rewards
-            Method: POST
-        GameKivlyRewardsPut:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/kivly/rewards
-            Method: PUT
-        StackPrizesGet:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/stack/prizes
-            Method: GET
-        KivlyRegistrationsGet:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/kivly/registrations
-            Method: GET
-        KivlyRegistrationsApprove:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/kivly/registrations
-            Method: POST
-        StackPrizesPut:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/stack/prizes
-            Method: PUT
-        StackPrizesClose:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/stack/prizes
-            Method: POST
+  # One API-scoped permission avoids Lambda's policy-size limit for the explicit operator routes.
+  StandOperatorApiGatewayPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref StandOperatorApi
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${GameApi}/*/*/v2/*"
 
-  StandProdGameFnAssign:
+  StandCatalogMaintenance:
     Type: AWS::Serverless::Function
     Properties:
-      FunctionName: !Sub "stand-${Environment}-game-fn-assign"
-      Description: Assigns players to games, enforces plan limits, prevents duplicates, and initializes per-game player state.
-      CodeUri: src/stand_prod_game_fn_assign/
-      Handler: lambda_function.lambda_handler
-      Role: !GetAtt StandAssignRole.Arn
-      Layers:
-        - !Ref StandCommonLayer
-      Environment:
-        Variables:
-          CHAR_BUCKET: !Ref StandProdEmpareja2CharBucket
-          EMAIL_VERIFICATION_TABLE: !Ref StandEmailVerificationTable
-          KIVLY_REGISTRATION_TABLE: !Ref StandKivlyRegistrationTable
-          CLIENT_INDEX_TABLE: !Ref StandClientIndexTable
-      Events:
-        AssignPost:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/assign
-            Method: POST
-
-  StandEmpareja2Cleanup:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub "stand-${Environment}-empareja2-cleanup"
-      CodeUri: src/stand_empareja2_cleanup/
+      FunctionName: !Sub "stand-${Environment}-catalog-maintenance"
+      CodeUri: src/catalog_maintenance/
       Handler: lambda_function.lambda_handler
       Timeout: 900
       Layers:
@@ -1313,45 +1437,21 @@ Resources:
         DailyCleanup:
           Type: Schedule
           Properties:
+            State: !If [WorkersEnabled, ENABLED, DISABLED]
             Schedule: rate(1 day)
 
-  StandProdGameValidate:
+  StandParticipantApi:
     Type: AWS::Serverless::Function
     Properties:
-      FunctionName: !Sub "stand-${Environment}-game-validate"
-      Description: Validates player participation and game actions based on game rules, feature flags, and completion status.
-      CodeUri: src/stand_prod_game_validate/
-      Handler: lambda_function.lambda_handler
-      Role: !GetAtt StandProdGameRole.Arn
-      Layers:
-        - !Ref StandCommonLayer
-      Environment:
-        Variables:
-          CHAR_BUCKET: !Ref StandProdEmpareja2CharBucket
-          USER_MEDIA_BUCKET: !Ref UserMediaBucket
-      Events:
-        ValidatePost:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/validate
-            Method: POST
-
-  StandProdGameFnPublic:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub "stand-${Environment}-game-fn-public"
+      FunctionName: !Sub "stand-${Environment}-participant-api"
       Description: Public participant APIs (join, validate, display) without Cognito auth.
-      CodeUri: src/stand_prod_game_fn_public/
+      CodeUri: src/participant_api/
       Handler: lambda_function.lambda_handler
       Role: !GetAtt StandPublicRole.Arn
       Layers:
         - !Ref StandCommonLayer
       Environment:
         Variables:
-          ASSIGN_LAMBDA: !Ref StandProdGameFnAssign
-          VALIDATE_LAMBDA: !Ref StandProdGameValidate
-          SCORE_LAMBDA: !Ref StandProdGameScore
           USER_MEDIA_BUCKET: !Ref UserMediaBucket
           CHAR_BUCKET: !Ref StandProdEmpareja2CharBucket
           CHAR_URL_TTL: "120"
@@ -1362,135 +1462,175 @@ Resources:
           EMAIL_MAX_PER_HOUR: "5"
           EMAIL_IP_MAX_PER_HOUR: "3000"
           EMAIL_GLOBAL_MAX_PER_HOUR: "20000"
-          KIVLY_REGISTRATION_TABLE: !Ref StandKivlyRegistrationTable
+          KIVLY_REGISTRATION_TABLE: !Ref StandRegistrationsV2
           CLIENT_INDEX_TABLE: !Ref StandClientIndexTable
           WALLET_CREDENTIALS_SECRET_NAME: !Sub "stand/${Environment}/wallet"
       Events:
-        PublicGameGet:
+        GetPublicWalletPass:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/public/game
+            Path: /v2/public/wallet/pass
             Method: GET
             Auth:
               Authorizer: NONE
-        PublicEmpareja2CatalogGet:
+        GetPublicMe:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/public/empareja2/catalog
+            Path: /v2/public/me
             Method: GET
             Auth:
               Authorizer: NONE
-        PublicEmailRequestPost:
+        PostPublicMePhoto:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/public/email/request
+            Path: /v2/public/me/photo
             Method: POST
             Auth:
               Authorizer: NONE
-        PublicJoinPost:
+        PostPublicRedeem:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/public/join
+            Path: /v2/public/redeem
             Method: POST
             Auth:
               Authorizer: NONE
-        PublicValidatePost:
+        GetPublicEventsEvent:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/public/validate
-            Method: POST
-            Auth:
-              Authorizer: NONE
-        PublicPlayerGet:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/public/player
+            Path: /v2/public/events/{eventId}
             Method: GET
             Auth:
               Authorizer: NONE
-        PublicPlayerPost:
+        GetPublicEventsEventCatalog:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/public/player
-            Method: POST
-            Auth:
-              Authorizer: NONE
-        PublicWalletPassGet:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/public/wallet/pass
+            Path: /v2/public/events/{eventId}/catalog
             Method: GET
             Auth:
               Authorizer: NONE
-        PublicRewardEmailRetryPost:
+        GetPublicEventsEventLeaderboard:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/public/reward-email/retry
+            Path: /v2/public/events/{eventId}/leaderboard
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        GetPublicEventsEventMe:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GameApi
+            Path: /v2/public/events/{eventId}/me
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        GetPublicEventsEventMeAwards:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GameApi
+            Path: /v2/public/events/{eventId}/me/awards
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        PostPublicEventsEventEmailRequest:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GameApi
+            Path: /v2/public/events/{eventId}/email/request
             Method: POST
             Auth:
               Authorizer: NONE
-        PublicPlayerPhotoPost:
+        PostPublicEventsEventSessions:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/public/player/photo
+            Path: /v2/public/events/{eventId}/sessions
             Method: POST
             Auth:
               Authorizer: NONE
-        PublicRedeemPost:
+        PostPublicEventsEventMeQuiz:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/public/redeem
+            Path: /v2/public/events/{eventId}/me/quiz
             Method: POST
             Auth:
               Authorizer: NONE
-        PublicScorePost:
+        PostPublicEventsEventMePlayAction:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/public/score
+            Path: /v2/public/events/{eventId}/me/play/{action}
             Method: POST
             Auth:
               Authorizer: NONE
-        PublicRuletaSpinPost:
+        PostPublicEventsEventMeAttempts:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/public/ruleta/spin
+            Path: /v2/public/events/{eventId}/me/attempts
             Method: POST
             Auth:
               Authorizer: NONE
-        PublicKivlyRewardPost:
+        PostPublicEventsEventMeAttemptsAttemptidFinish:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/public/kivly/reward
+            Path: /v2/public/events/{eventId}/me/attempts/{attemptId}/finish
             Method: POST
             Auth:
               Authorizer: NONE
-        PublicInstagramLinkPost:
+        PostPublicEventsEventMePhoto:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/public/instagram/link
+            Path: /v2/public/events/{eventId}/me/photo
             Method: POST
             Auth:
               Authorizer: NONE
-        PublicInstagramCheckPost:
+        PostPublicEventsEventMeRewardEmailRetry:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/public/instagram/check
+            Path: /v2/public/events/{eventId}/me/reward-email/retry
+            Method: POST
+            Auth:
+              Authorizer: NONE
+        PostPublicEventsEventMeKivlyReward:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GameApi
+            Path: /v2/public/events/{eventId}/me/kivly/reward
+            Method: POST
+            Auth:
+              Authorizer: NONE
+        PostPublicEventsEventMeInstagramLink:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GameApi
+            Path: /v2/public/events/{eventId}/me/instagram/link
+            Method: POST
+            Auth:
+              Authorizer: NONE
+        PostPublicEventsEventMeInstagramCheck:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GameApi
+            Path: /v2/public/events/{eventId}/me/instagram/check
+            Method: POST
+            Auth:
+              Authorizer: NONE
+        PostPublicEventsEventMeAwardsAwardidRedeem:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref GameApi
+            Path: /v2/public/events/{eventId}/me/awards/{awardId}/redeem
             Method: POST
             Auth:
               Authorizer: NONE
@@ -1499,41 +1639,21 @@ Resources:
 # GAME FEATURES
 # =========================
 
-  StandProdGameScore:
+  StandFormsApi:
     Type: AWS::Serverless::Function
     Properties:
-      FunctionName: !Sub "stand-${Environment}-game-score"
-      Description: Stores player scores and provides rankings for games that support scoring.
-      CodeUri: src/stand_prod_game_score/
-      Handler: lambda_function.lambda_handler
-      Role: !GetAtt StandProdGameRole.Arn
-      Layers:
-        - !Ref StandCommonLayer
-      Environment:
-        Variables:
-          USER_MEDIA_BUCKET: !Ref UserMediaBucket
-      Events:
-        ScoreGet:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/score
-            Method: GET
-        ScorePost:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/score
-            Method: POST
-
-  StandProdGameFnQuiz:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub "stand-${Environment}-game-fn-quiz"
+      FunctionName: !Sub "stand-${Environment}-forms-api"
       Description: Manages quiz configuration, quiz flow, and player quiz responses for games that include quizzes.
-      CodeUri: src/stand_prod_game_fn_quiz/
+      CodeUri: src/forms_api/
       Handler: lambda_function.lambda_handler
-      Role: !GetAtt StandProdGameRole.Arn
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:Query]
+              Resource: [!GetAtt StandEventsV2.Arn, !GetAtt StandPlayersV2.Arn]
+            - Effect: Allow
+              Action: dynamodb:Query
+              Resource: !GetAtt StandAwardsV2.Arn
       Layers:
         - !Ref StandCommonLayer
       Events:
@@ -1541,23 +1661,46 @@ Resources:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/game/quiz
+            Path: /v2/events/{eventId}/quiz
             Method: GET
         QuizPost:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/game/quiz
+            Path: /v2/events/{eventId}/quiz
             Method: POST
 
-  StandProdGameFnRaffle:
+  StandDrawsApi:
     Type: AWS::Serverless::Function
     Properties:
-      FunctionName: !Sub "stand-${Environment}-game-fn-raffle"
+      FunctionName: !Sub "stand-${Environment}-draws-api"
       Description: Executes game raffles, selects eligible winners, and persists raffle results.
-      CodeUri: src/stand_prod_game_fn_raffle/
+      CodeUri: src/draws_api/
       Handler: lambda_function.lambda_handler
-      Role: !GetAtt StandProdGameRole.Arn
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:BatchGetItem, dynamodb:UpdateItem, dynamodb:ConditionCheckItem]
+              Resource: [!GetAtt StandEventsV2.Arn, !GetAtt StandPlayersV2.Arn]
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:BatchGetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:ConditionCheckItem]
+              Resource:
+                - !GetAtt StandRuntimeV2.Arn
+                - !GetAtt StandAwardsV2.Arn
+                - !GetAtt StandRewardTasksV2.Arn
+                - !GetAtt StandPrizeInventoryTable.Arn
+            - Effect: Allow
+              Action: dynamodb:GetItem
+              Resource: [!GetAtt StandProdUserTable.Arn, !GetAtt StandEmailVerificationTable.Arn]
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:stand-${Environment}-reward-worker"
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:stand/${Environment}/instagram/*"
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/stand/${Environment}/instagram/*"
       Layers:
         - !Ref StandCommonLayer
       Events:
@@ -1565,48 +1708,31 @@ Resources:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/game/raffle
-            Method: POST
-
-  StandProdGameFnImpostor:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub "stand-${Environment}-game-fn-impostor"
-      Description: Manages impostor game state, rounds, voting, and result resolution.
-      CodeUri: src/stand_prod_game_fn_impostor/
-      Handler: lambda_function.lambda_handler
-      Role: !GetAtt StandProdGameRole.Arn
-      Layers:
-        - !Ref StandCommonLayer
-      Environment:
-        Variables:
-          USER_MEDIA_BUCKET: !Ref UserMediaBucket
-      Events:
-        ImpostorGet:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/impostor
-            Method: GET
-        ImpostorPost:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref GameApi
-            Path: /v1/game/impostor
+            Path: /v2/events/{eventId}/raffle
             Method: POST
 
 # =========================
 # BILLING
 # =========================
 
-  StandProdBillingFnCheckout:
+  StandBillingCheckout:
     Type: AWS::Serverless::Function
     Properties:
-      FunctionName: !Sub "stand-${Environment}-billing-fn-checkout"
+      FunctionName: !Sub "stand-${Environment}-billing-checkout"
       Description: Creates and manages Stripe checkout sessions for purchasing plans and subscriptions.
-      CodeUri: src/stand_prod_billing_fn_checkout/
+      CodeUri: src/billing_checkout/
       Handler: lambda_function.lambda_handler
-      Role: !GetAtt StandProdBillingRole.Arn
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem]
+              Resource: !GetAtt StandProdUserTable.Arn
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:stand/${Environment}/stripe-??????"
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/stand/${Environment}/stripe"
       Layers:
         - !Ref StripeLayerArn
         - !Ref StandCommonLayer
@@ -1619,21 +1745,28 @@ Resources:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/billing/checkout
+            Path: /v2/billing/checkout
             Method: POST
 
 # =========================
 # USER & MESSAGING
 # =========================
 
-  StandProdUserFnUser:
+  StandAccountApi:
     Type: AWS::Serverless::Function
     Properties:
-      FunctionName: !Sub "stand-${Environment}-user-fn-user"
+      FunctionName: !Sub "stand-${Environment}-account-api"
       Description: Manages user accounts, authentication-related data, and user-level configuration and limits.
-      CodeUri: src/stand_prod_user_fn_user/
+      CodeUri: src/account_api/
       Handler: lambda_function.lambda_handler
-      Role: !GetAtt StandProdBillingRole.Arn
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem]
+              Resource: !GetAtt StandProdUserTable.Arn
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub "${UserMediaBucket.Arn}/users/*/profile-photos/*"
       Layers:
         - !Ref StandCommonLayer
       Environment:
@@ -1644,29 +1777,42 @@ Resources:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/user
+            Path: /v2/user
             Method: POST
         MeGet:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/user/me
+            Path: /v2/user/me
             Method: GET
         MePut:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/user/me
+            Path: /v2/user/me
             Method: PUT
 
-  StandProdUserFnMedia:
+  StandMediaApi:
     Type: AWS::Serverless::Function
     Properties:
-      FunctionName: !Sub "stand-${Environment}-user-fn-media"
+      FunctionName: !Sub "stand-${Environment}-media-api"
       Description: Manages per-user logo media with S3-backed storage.
-      CodeUri: src/stand_prod_user_fn_media/
+      CodeUri: src/media_api/
       Handler: lambda_function.lambda_handler
-      Role: !GetAtt StandProdBillingRole.Arn
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem]
+              Resource: !GetAtt StandProdUserTable.Arn
+            - Effect: Allow
+              Action: [s3:GetObject, s3:PutObject]
+              Resource:
+                - !Sub "${UserMediaBucket.Arn}/users/*/logos/*"
+                - !Sub "${UserMediaBucket.Arn}/users/*/home-backgrounds/*"
+                - !Sub "${UserMediaBucket.Arn}/users/*/profile-photos/*"
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource: !Sub "${UserMediaBucket.Arn}/defaults/logo/*"
       Layers:
         - !Ref StandCommonLayer
       Environment:
@@ -1679,30 +1825,64 @@ Resources:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/user/media
+            Path: /v2/user/media
             Method: GET
         UserMediaPost:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/user/media
+            Path: /v2/user/media
             Method: POST
         UserMediaPut:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/user/media
+            Path: /v2/user/media
             Method: PUT
         UserMediaDelete:
           Type: HttpApi
           Properties:
             ApiId: !Ref GameApi
-            Path: /v1/user/media
+            Path: /v2/user/media
             Method: DELETE
 
 # =========================
-# OUTPUTS
+# MONITORING
 # =========================
+
+  WorkerErrors:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "stand-${Environment}-reward-worker-errors"
+      AlarmDescription: Reward worker failures require outbox reconciliation.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref StandRewardWorker
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  RegistrationWorkerErrors:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "stand-${Environment}-registration-worker-errors"
+      AlarmDescription: Registration worker failures require reconciliation.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref StandKivlyRegistrationWorker
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
 
 Outputs:
   Environment:

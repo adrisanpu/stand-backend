@@ -7,6 +7,7 @@ import uuid
 
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
+from stand_common.game_access import ATTEMPT_GAMES
 from stand_common.utils import (
     _iso_now, _json_sanitize, get_game_type_blob, normalize_participant_fields,
     effective_participant_fields, validate_participant_phone_requirement, participant_phone_requirement,
@@ -42,7 +43,7 @@ def completed(meta, player):
 def finished(meta, player):
     blob = get_game_type_blob(player, meta["gameType"])
     gt = meta["gameType"]
-    if gt == "STACK":
+    if gt in ATTEMPT_GAMES:
         return blob.get("attempt", {}).get("status") == "finished"
     if gt == "RULETA":
         return blob.get("result") is not None
@@ -222,8 +223,6 @@ def save(dynamo, meta, body):
         raw = {"defaultLanguage": config(meta)["defaultLanguage"], **raw}
     value = validate_config(raw, meta["ownerUserId"])
     qs = questions(meta) if body["questions"] == questions(meta) else normalize_questions(body["questions"], meta["gameId"])
-    if meta["gameType"] == "SEMAFORO" and any(q.get("type", "single") != "single" for q in qs):
-        raise FormError("InvalidQuizQuestions", 400)
     if value["quizMoment"] != "disabled" and not qs:
         raise FormError("QuizQuestionsRequired", 400)
     if value["quizMoment"] == "after_game" and meta["gameType"] == "IMPOSTOR":

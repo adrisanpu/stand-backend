@@ -12,8 +12,11 @@ from stand_common.utils import (
 from tests.test_email_verification import (
     rig, request_code, response_body, sent_code, join, resume_request, seed_returning_player,
 )
-from tests.test_participant_fields import game, operator_event
-from tests.test_public_web import assign_mod, public_mod
+from tests.test_participant_fields import operator_event
+from tests.test_public_web import assign_mod
+
+from operator_api import event_update, events, resources
+from participant_api import overview, participants
 
 
 VALUES = {"phone": "+34600000000", "address": "Street 1", "company": "ACME",
@@ -53,11 +56,11 @@ def test_required_values_rejected_before_code_or_assignment(rig, field, bad, err
     assert response["statusCode"] == 400
     assert response_body(response)["error"] == f"{error}_{field}"
     assert not rig["ses"].sent
-    assert not rig["invoke"].calls
-    result = assign_mod.lambda_handler({
+    assert not rig["invoke"].call_count
+    result = assign_mod.enroll({
         "source": "web", "game_id": meta["gameId"], "email": "a@example.com",
         "username": "Ana", **{field: bad},
-    }, None)
+    })
     assert result == {"ok": False, "reason": f"{error}_{field}"}
     assert not rig["dynamo"].rows("players")
 
@@ -141,9 +144,9 @@ def test_malformed_config_rejected_on_create_and_update_without_writes(monkeypat
     table.get_item.return_value = {"Item": {
         "gameId": "ABCDEF", "gameType": "T1MER", "ownerUserId": "owner",
     }}
-    monkeypatch.setattr(game, "games_table", table)
-    for handler, body in ((game._handle_post, {"gameType": "T1MER"}),
-                          (game._handle_put, {"gameId": "ABCDEF", "isActive": False})):
+    monkeypatch.setattr(resources, "games_table", table)
+    for handler, body in ((events.create, {"gameType": "T1MER"}),
+                          (event_update.update, {"gameId": "ABCDEF", "isActive": False})):
         assert handler(operator_event({**body, "participantFields": config}))["statusCode"] == 400
     table.put_item.assert_not_called()
     table.update_item.assert_not_called()
@@ -186,9 +189,9 @@ def test_native_email_activation_after_setup_forces_public_and_resume_phone(rig,
     assert "challengeId" in response_body(resume_request())
     meta["prizeNotification"] = {"play": True, "email": True}
     rig["dynamo"].seed("games", meta)
-    monkeypatch.setattr(public_mod, "_client_appearance", lambda _: {})
-    monkeypatch.setattr(public_mod, "_t1mer_ranking", lambda *_: [])
-    response = public_mod._handle_get_game({"queryStringParameters": {"gameId": meta["gameId"]}})
+    monkeypatch.setattr(overview, "_client_appearance", lambda _: {})
+    monkeypatch.setattr(overview, "_t1mer_ranking", lambda *_: [])
+    response = overview.get_game_info({"queryStringParameters": {"gameId": meta["gameId"]}})
     assert response_body(response)["participantFields"]["phone"] == {"enabled": True, "required": True}
     assert response_body(resume_request())["fields"]["phone"] is True
     assert request_code(phone=None)["statusCode"] == 400
@@ -207,11 +210,11 @@ def test_account_kivly_activation_after_setup_forces_phone_without_rewriting_con
     assert effective_participant_fields(resolved)["phone"] == {"enabled": True, "required": True}
     assert meta["participantFields"]["phone"]["enabled"] is False
     assert resume_requirements(resolved, {"username": "Ana"})[0]["phone"] is True
-    monkeypatch.setattr(public_mod, "_get_game", lambda _: resolved)
-    monkeypatch.setattr(public_mod, "_client_appearance", lambda _: {})
-    monkeypatch.setattr(public_mod, "stack_game_config", lambda _: {})
-    monkeypatch.setattr(public_mod, "stack_ranking", lambda *_args, **_kwargs: {"results": []})
-    response = public_mod._handle_get_game({"queryStringParameters": {"gameId": "ABC123"}})
+    monkeypatch.setattr(participants, "get_game", lambda _: resolved)
+    monkeypatch.setattr(overview, "_client_appearance", lambda _: {})
+    monkeypatch.setattr(overview, "stack_game_config", lambda _: {})
+    monkeypatch.setattr(overview, "stack_ranking", lambda *_args, **_kwargs: {"results": []})
+    response = overview.get_game_info({"queryStringParameters": {"gameId": "ABC123"}})
     assert response_body(response)["participantFields"]["phone"] == {"enabled": True, "required": True}
 
 
@@ -234,7 +237,7 @@ def test_prize_email_activated_after_challenge_rejects_missing_phone(rig):
     response = join(rig, challenge["challengeId"], sent_code(rig))
     assert response["statusCode"] == 400
     assert response_body(response)["error"] == "missing_phone"
-    assert not rig["invoke"].calls
+    assert not rig["invoke"].call_count
     assert not rig["dynamo"].rows("players")
 
 
@@ -245,8 +248,8 @@ def test_game_update_rejects_disabling_integration_phone_before_other_changes(mo
         "gameId": "ABCDEF", "ownerUserId": "owner", "gameType": "T1MER",
         "prizeNotification": {"play": True, "email": True},
     }}
-    monkeypatch.setattr(game, "games_table", table)
-    response = game._handle_put(operator_event({
+    monkeypatch.setattr(resources, "games_table", table)
+    response = event_update.update(operator_event({
         "gameId": "ABCDEF", "participantFields": {"phone": {"enabled": required, "required": False}},
         "prizeCatalog": {},
     }))
@@ -263,8 +266,8 @@ def test_enabling_notification_without_rewriting_fields_immediately_changes_effe
     table.update_item.return_value = {"Attributes": {
         **meta, "prizeNotification": {"play": True, "email": True},
     }}
-    monkeypatch.setattr(game, "games_table", table)
-    response = game._handle_put(operator_event({
+    monkeypatch.setattr(resources, "games_table", table)
+    response = event_update.update(operator_event({
         "gameId": "ABCDEF", "prizeNotification": {"play": True, "email": True},
     }))
     assert response["statusCode"] == 200
@@ -275,17 +278,17 @@ def test_enabling_notification_without_rewriting_fields_immediately_changes_effe
 
 @pytest.mark.parametrize("game_type", [
     "EMPAREJA2", "T1MER", "STACK", "BASKET", "RULETA", "LETRAS",
-    "SEMAFORO", "IMPOSTOR",
+    "IMPOSTOR",
 ])
 def test_creation_persists_required_profile_configuration_for_every_game(monkeypatch, game_type):
     table = MagicMock()
-    monkeypatch.setattr(game, "games_table", table)
-    monkeypatch.setattr(game, "_get_user", lambda _: {})
-    monkeypatch.setattr(game, "_is_user_pro", lambda _: True)
-    monkeypatch.setattr(game, "_new_join_code", lambda: "ABCDEF")
-    monkeypatch.setattr(game, "_load_default_quiz_from_catalog", lambda *_: (None, None))
+    monkeypatch.setattr(resources, "games_table", table)
+    monkeypatch.setattr(resources, "get_user", lambda _: {})
+    monkeypatch.setattr(resources, "is_user_pro", lambda _: True)
+    monkeypatch.setattr(events, "_new_join_code", lambda: "ABCDEF")
+    monkeypatch.setattr(events, "_load_default_quiz_from_catalog", lambda *_: (None, None))
     monkeypatch.setattr(kivly_registration, "connection", lambda *_: None)
-    response = game._handle_post(operator_event({
+    response = events.create(operator_event({
         "gameType": game_type, "participantFields": {
             "phone": {"enabled": False, "required": False},
             "company": {"enabled": True, "required": True},

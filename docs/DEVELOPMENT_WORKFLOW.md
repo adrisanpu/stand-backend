@@ -33,7 +33,7 @@ flowchart TB
     H[Prod: main + manual deploy]
   end
   A --> B --> C --> D --> E
-  E --> F
+  E -->|STAND_V2_READY=true| F
   E --> G
   E -.->|release| H
 ```
@@ -67,11 +67,12 @@ Fix failures, then **squash merge** (only option enabled).
 
 | What | How |
 |------|-----|
-| Backend API (dev) | Push to `dev` triggers `deploy-dev`: `sam build` + `sam deploy --config-env dev` |
+| Backend API (dev) | A push to `dev` triggers `deploy-dev` only when the Actions variable `STAND_V2_READY=true` |
 | Frontend UI (dev) | Amplify app connected to branch `dev` → `dev.playstand.app` |
 | Data | DynamoDB `stand-dev-*`, dev API Gateway host, URL path `/prod` |
 
-No manual `sam deploy --config-env dev` needed after merge unless debugging CI.
+Use the [v2 cutover runbook](MIGRATION_V2.md) before enabling automatic
+deployment. The backend gate does not pause Amplify.
 
 ### 4. Production
 

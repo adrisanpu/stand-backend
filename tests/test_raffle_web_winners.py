@@ -1,4 +1,4 @@
-"""Tests for Web-only raffle winner selection in stand_prod_game_fn_raffle."""
+"""Tests for Web-only raffle winner selection in draws_api."""
 import importlib.util
 import json
 import pytest
@@ -7,7 +7,7 @@ from pathlib import Path
 _LAMBDA_PATH = (
     Path(__file__).parent.parent
     / "src"
-    / "stand_prod_game_fn_raffle"
+    / "draws_api"
     / "lambda_function.py"
 )
 
@@ -25,8 +25,8 @@ def _run(monkeypatch, players, only_validated=False):
     monkeypatch.setattr(raffle, "_query_all_players", lambda _gid: players)
     monkeypatch.setattr(raffle, "_save_raffle_winners_to_game", lambda *a, **k: saved.append(a))
     monkeypatch.setattr(raffle, "_mark_winner", lambda *a, **k: marked.append(a))
-    resp = raffle.lambda_handler(
-        {"gameId": "G1", "numberOfWinners": 1, "applicableOnlyValidated": only_validated}, None,
+    resp = raffle.draw(
+        {"gameId": "G1", "numberOfWinners": 1, "applicableOnlyValidated": only_validated},
     )
     return json.loads(resp["body"]), saved, marked
 
@@ -102,7 +102,7 @@ def test_raffle_survey_filters_candidates_even_without_validated_filter(monkeypa
     monkeypatch.setattr(raffle, "_save_raffle_winners_to_game", lambda *_: None)
     monkeypatch.setattr(raffle, "_mark_winner", lambda *_: None)
     monkeypatch.setattr(raffle.random, "randrange", lambda *_: 0)
-    result = raffle.lambda_handler(
-        {"gameId": "G1", "numberOfWinners": 1, "applicableOnlyValidated": only_validated}, None,
+    result = raffle.draw(
+        {"gameId": "G1", "numberOfWinners": 1, "applicableOnlyValidated": only_validated},
     )
     assert json.loads(result["body"])["winners"] == ["Complete"]

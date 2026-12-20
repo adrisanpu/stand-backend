@@ -18,7 +18,7 @@ SECRET = "client-index-test-secret-long-enough"
 def config(monkeypatch):
     monkeypatch.setenv("CLIENT_INDEX_TABLE", "clients")
     monkeypatch.setenv("EMAIL_VERIFICATION_TABLE", "verification")
-    monkeypatch.setenv("STACK_PRIZES_TABLE", "prizes")
+    monkeypatch.setenv("AWARDS_TABLE", "prizes")
     monkeypatch.setenv("PLAYER_TOKEN_SECRET", SECRET)
     monkeypatch.setattr(client_index, "ClientError", FakeDynamoError)
     monkeypatch.setattr(clients_api, "ClientError", FakeDynamoError)
@@ -300,7 +300,7 @@ def test_directory_rejects_invalid_input_without_reading(params):
 
 def test_client_history_separates_kivly_assignment_from_stand_collection(monkeypatch):
     monkeypatch.setenv("CLIENT_INDEX_TABLE", "clients")
-    monkeypatch.setenv("STACK_PRIZES_TABLE", "prizes")
+    monkeypatch.setenv("AWARDS_TABLE", "prizes")
     participant_row = participant()
     customer_id = client_index.client_id(SECRET, "owner", participant_row["email"])
     dynamo = MagicMock()
@@ -323,7 +323,7 @@ def test_client_history_separates_kivly_assignment_from_stand_collection(monkeyp
         {"id": "award_stand", "playerId": 1, "prize": {"source": "stand", "name": "Entrada"},
          "state": "delivered", "deliveredAt": "2026-01-02T00:00:00Z", "token": "must-not-leak"},
     ]
-    with patch.object(clients_api.stack_prizes, "records", return_value=awards), \
+    with patch.object(clients_api.stack_prizes, "player_records", return_value=awards), \
          patch.object(clients_api.stack_prizes, "image_url", return_value="https://example.com/prize.png") as image_url:
         response = clients_api.handle({
             "requestContext": {"authorizer": {"jwt": {"claims": {"sub": "owner"}}}},
@@ -376,7 +376,7 @@ def test_filtered_history_reads_only_selected_event_and_rejects_other_owner(monk
         "gameId": "ABC123", "ownerUserId": "owner", "gameName": "Feria", "gameType": "STACK",
     }}
     players.get_item.return_value = {"Item": participant_row}
-    with patch.object(clients_api.stack_prizes, "records", return_value=[]) as records:
+    with patch.object(clients_api.stack_prizes, "player_records", return_value=[]) as records:
         response = clients_api._detail(dynamo, "owner", cid, games, players, "ABC123")
     assert response["statusCode"] == 200
     assert [row["gameId"] for row in response_body(response)["participations"]] == ["ABC123"]

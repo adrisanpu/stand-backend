@@ -8,8 +8,11 @@ Import from handlers:
 """
 import base64
 import json
+import os
+import time
 from datetime import datetime, timezone
 from decimal import Decimal
+from stand_common.game_access import KIVLY_GAMES
 
 HEADERS = {"Content-Type": "application/json"}
 
@@ -29,6 +32,31 @@ def log(msg, obj=None):
         print(json.dumps({"msg": msg, "data": _json_sanitize(obj)}, ensure_ascii=False))
     else:
         print(json.dumps({"msg": msg}, ensure_ascii=False))
+
+
+def worker_metric(worker, name, value=1, unit="Count"):
+    print(json.dumps({
+        "_aws": {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [{
+            "Namespace": "Stand", "Dimensions": [["Stage", "Worker"]],
+            "Metrics": [{"Name": name, "Unit": unit}],
+        }]},
+        "Stage": os.environ.get("STAGE", "local"), "Worker": worker, name: int(value),
+    }))
+
+
+def batch_get(dynamo, name, keys, unavailable):
+    for start in range(0, len(keys), 100):
+        pending = keys[start:start + 100]
+        for retry in range(5):
+            if retry:
+                time.sleep(0.05 * 2 ** (retry - 1))
+            result = dynamo.batch_get_item(RequestItems={name: {"Keys": pending, "ConsistentRead": True}})
+            yield from result.get("Responses", {}).get(name, ())
+            pending = result.get("UnprocessedKeys", {}).get(name, {}).get("Keys")
+            if not pending:
+                break
+        else:
+            raise unavailable
 
 
 def _json_sanitize(obj):
@@ -88,6 +116,15 @@ def _get_http_method(event: dict) -> str:
     return (method or "").upper()
 
 
+def _get_path(event: dict) -> str:
+    return (
+        event.get("rawPath")
+        or event.get("path")
+        or event.get("requestContext", {}).get("http", {}).get("path")
+        or ""
+    )
+
+
 def _read_json_body(event: dict):
     """
     Parse the JSON body from an API Gateway event.
@@ -108,6 +145,22 @@ def _read_json_body(event: dict):
         return None
 
 
+def _read_legacy_body(event: dict):
+    """These endpoints historically use query parameters when JSON decoding fails."""
+    raw = (event or {}).get("body")
+    if isinstance(raw, dict):
+        return dict(raw)
+    if not raw:
+        return {}
+    try:
+        if event.get("isBase64Encoded"):
+            raw = base64.b64decode(raw).decode("utf-8")
+        return json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        log("invalid_http_body", {"method": _get_http_method(event), "errorType": type(exc).__name__})
+        return {}
+
+
 def _as_int(x) -> int | None:
     """Safely convert a DynamoDB Decimal or other numeric value to int. Returns None on failure."""
     try:
@@ -116,14 +169,14 @@ def _as_int(x) -> int | None:
         return None
 
 
-# ---------- Game table type blob (stand-prod-game-table) ----------
-# Same pattern as stand-prod-gameplayer-table: generic "type" map keyed by game type.
+# ---------- Game table type blob (stand-prod-events-v2) ----------
+# Same pattern as stand-prod-players-v2: generic "type" map keyed by game type.
 
 
 def get_game_type_blob(game_item: dict, game_type_upper: str) -> dict:
     """
     Return the type-specific blob for a game from the game item.
-    game_item: item from stand-prod-game-table (get_item/query).
+    game_item: item from stand-prod-events-v2 (get_item/query).
     game_type_upper: e.g. "EMPAREJA2".
     """
     t = (game_item or {}).get("type") or {}
@@ -137,7 +190,7 @@ GAME_MUTABLE_CONDITION = (
 
 def set_game_type_blob(table, game_id: str, game_type_upper: str, payload: dict, *, updated_at: str | None = None, condition_expression: str | None = None, condition_values: dict | None = None):
     """
-    Write the type-specific blob for a game in stand-prod-game-table.
+    Write the type-specific blob for a game in stand-prod-events-v2.
     table: boto3 dynamodb Table resource (games_table).
     game_id: PK of the game.
     game_type_upper: e.g. "EMPAREJA2".
@@ -185,8 +238,6 @@ GAME_DISPLAY_NAMES = {
     "RULETA": "RULETA",
     "LETRAS": "LETRAS",
     "EMPAREJA2": "EMPAREJA2",
-    "CUPIDO": "CUPIDO",
-    "SEMAFORO": "SEMAFORO",
     "IMPOSTOR": "IMPOSTOR",
     "STACK": "STACK",
 }
@@ -204,8 +255,6 @@ def game_display_name(game_type: str) -> str:
 import re
 import hmac
 import hashlib
-import time
-import base64
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -281,7 +330,7 @@ def web_participant_fields(game_type: str, fields: dict | None = None) -> dict:
 
 def participant_phone_requirement(meta: dict) -> str | None:
     """Runtime dependencies remain authoritative even when activated after setup."""
-    if ((meta.get("gameType") or "").upper() == "STACK"
+    if ((meta.get("gameType") or "").upper() in KIVLY_GAMES
             and isinstance(meta.get("kivly"), dict) and meta["kivly"].get("enabled") is True):
         return "KivlyPhoneRequired"
     notification = meta.get("prizeNotification")

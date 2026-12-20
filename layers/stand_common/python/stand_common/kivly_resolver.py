@@ -8,9 +8,11 @@ import time
 import uuid
 
 import boto3
+from boto3.dynamodb.conditions import Key
 
-from stand_common import kivly_registration as registration
-from stand_common.utils import _iso_now, is_valid_phone, log
+from stand_common import event_runtime, kivly_registration as registration
+from stand_common.reward_data import index_registration
+from stand_common.utils import _iso_now, is_valid_phone, log, worker_metric
 
 LEASE_SECONDS = 90
 FRESH_SECONDS = 120
@@ -103,7 +105,7 @@ def request_membership(dynamo, meta, conn, settings, values):
                 raise registration.RegistrationError("KivlyReconciliationRequired", 409)
             record["mappedCustomerId"] = legacy["customerId"]
         try:
-            table.put_item(Item=record, ConditionExpression="attribute_not_exists(id)")
+            table.put_item(Item=index_registration(record), ConditionExpression="attribute_not_exists(id)")
         except registration.ClientError as error:
             if not _conditional(error):
                 raise
@@ -118,7 +120,7 @@ def request_membership(dynamo, meta, conn, settings, values):
                 refreshed["creationConfirmed"] = True
             _reset_scan(refreshed)
             try:
-                table.put_item(Item=refreshed, ConditionExpression="revision = :revision",
+                table.put_item(Item=index_registration(refreshed), ConditionExpression="revision = :revision",
                                ExpressionAttributeValues={":revision": record["revision"]})
             except registration.ClientError as error:
                 if not _conditional(error):
@@ -169,13 +171,18 @@ def _validate_identity(record, customer):
             raise registration.RegistrationError("KivlyIdentityReviewRequired", 409)
 
 
+def _due(record, now):
+    return (record and record.get("kind") == "registration" and record.get("state") == "pending"
+            and record.get("work") == "registration" and record.get("dueAt", now + 1) <= now
+            and record.get("leaseUntil", 0) <= now)
+
+
 def _acquire(table, identifier, now):
     record = table.get_item(Key={"id": identifier}, ConsistentRead=True).get("Item")
-    if not record or record.get("kind") != "registration" or record.get("state") in TERMINAL:
-        return None
-    if int(record.get("leaseUntil", 0)) > now:
+    if not _due(record, now):
         return None
     acquired = {**record, "leaseOwner": uuid.uuid4().hex, "leaseUntil": now + LEASE_SECONDS,
+                "dueAt": now + LEASE_SECONDS,
                 "revision": int(record["revision"]) + 1}
     try:
         table.put_item(
@@ -190,11 +197,12 @@ def _acquire(table, identifier, now):
     return acquired
 
 
-def _save(table, record):
+def _save(table, record, delay=0):
     saved = {key: value for key, value in record.items() if key not in ("leaseOwner", "leaseUntil")}
-    saved.update(revision=int(record["revision"]) + 1, queuedAt=int(time.time()))
+    now = int(time.time())
+    saved.update(revision=int(record["revision"]) + 1, queuedAt=now, dueAt=now + math.ceil(delay))
     table.put_item(
-        Item=saved, ConditionExpression="revision = :revision AND leaseOwner = :lease",
+        Item=index_registration(saved), ConditionExpression="revision = :revision AND leaseOwner = :lease",
         ExpressionAttributeValues={":revision": record["revision"], ":lease": record["leaseOwner"]},
     )
 
@@ -399,7 +407,7 @@ def _step(dynamo, table, record, conn):
         meta, _ = _current(dynamo, record)
         if not meta.get("isActive", True):
             raise registration.RegistrationError("GameInactive", 403)
-        if int(meta.get("playersCount", 0)) >= int(meta.get("maxPlayers") or 9999):
+        if int(event_runtime.read(dynamo, meta["gameId"])["playersCount"]) >= int(meta.get("maxPlayers") or 9999):
             raise registration.RegistrationError("GameFull", 409)
         table.update_item(
             Key={"id": lock_id}, UpdateExpression="SET uncertain = :true",
@@ -485,6 +493,7 @@ def process(dynamo, identifier):
             delay = _step(dynamo, table, record, conn)
     except (registration.RegistrationError, registration.KivlyError) as error:
         record.update(state="failed", error=error.code, failedAt=_iso_now())
+        worker_metric("registration", "ResolutionFailed")
         log("kivly_identity_resolution_failed", {"requestId": identifier, "code": error.code})
     if record["state"] in TERMINAL and (not record.get("createStarted") or record["state"] == "confirmed"):
         lock_id = "kivly-create:" + _digest([record["kivlyOwnerId"], record["locationId"]])
@@ -497,25 +506,32 @@ def process(dynamo, identifier):
         except registration.ClientError as error:
             if not _conditional(error):
                 raise
-    _save(table, record)
+    _save(table, record, delay)
+    if record.get("error") == "KivlyReconciliationRequired":
+        worker_metric("registration", "ReconciliationRequired")
     if record["state"] not in TERMINAL:
         enqueue(identifier, delay)
 
 
 def recover(dynamo, cursor=None):
-    """Scheduled outbox repair; paginate through registrations, not Kivly data."""
+    """A stale GSI key is only a hint; the worker takes the conditional lease."""
     now = int(time.time())
     kwargs = {
-        "FilterExpression": "#kind = :kind AND #state = :state AND queuedAt <= :stale",
-        "ExpressionAttributeNames": {"#kind": "kind", "#state": "state"},
-        "ExpressionAttributeValues": {":kind": "registration", ":state": "pending", ":stale": now - 60},
+        "IndexName": "pending-work",
+        "KeyConditionExpression": Key("work").eq("registration") & Key("dueAt").lte(now),
         "Limit": 100,
     }
     if cursor:
         kwargs["ExclusiveStartKey"] = cursor
-    result = registration._table(dynamo).scan(**kwargs)
-    for record in result.get("Items", []):
-        if int(record.get("leaseUntil", 0)) <= now:
+    table = registration._table(dynamo)
+    result = table.query(**kwargs)
+    oldest = now
+    for key in result.get("Items", []):
+        record = table.get_item(Key={"id": key["id"]}, ConsistentRead=True).get("Item")
+        if _due(record, now):
+            oldest = min(oldest, record.get("queuedAt") or record["dueAt"] or now)
             enqueue(record["id"])
+    worker_metric("registration", "PendingAge", now - oldest, "Seconds")
     if result.get("LastEvaluatedKey"):
-        enqueue(None, kind="recovery", cursor=result["LastEvaluatedKey"])
+        last = result["LastEvaluatedKey"]
+        enqueue(None, kind="recovery", cursor={**last, "dueAt": int(last["dueAt"])})

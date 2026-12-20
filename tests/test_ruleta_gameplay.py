@@ -9,17 +9,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from stand_common import ruleta_gameplay as roulette
+from stand_common.games.ruleta import commands as roulette
 from stand_common.utils import issue_player_token
 from tests.test_public_web import assign_mod, public_mod, SECRET
 
+from participant_api import overview, participants, player_api, reward_api
+
 ROOT = Path(__file__).parent.parent
-sys.path.insert(0, str(ROOT / "src" / "stand_prod_game_score"))
-spec = importlib.util.spec_from_file_location(
-    "ruleta_score", ROOT / "src" / "stand_prod_game_score" / "lambda_function.py",
-)
-score = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(score)
+from stand_common.game_runtime import scoring as score
 
 CONFIG = {"panels": [
     {"id": "a", "label": "A", "color": "#112233", "count": 2},
@@ -41,7 +38,7 @@ class ConditionalFailure(Exception):
 
 
 class ResultTable:
-    name = "stand-prod-gameplayer-table"
+    name = "stand-prod-players-v2"
 
     def __init__(self, player=None):
         self.player = deepcopy(player or PLAYER)
@@ -100,7 +97,7 @@ class _FakeUsersTable:
 
 
 class _FakePlayerTable:
-    name = "stand-prod-gameplayer-table"
+    name = "stand-prod-players-v2"
 
     def __init__(self, db):
         self.db = db
@@ -167,12 +164,12 @@ def test_nonconditional_storage_error_is_propagated(monkeypatch):
 
 
 def _install_prize_mocks(monkeypatch, db, *, fail_once_with=None):
-    monkeypatch.setenv("GAMES_TABLE", "stand-prod-game-table")
+    monkeypatch.setenv("GAMES_TABLE", "stand-prod-events-v2")
     monkeypatch.setenv("USERS_TABLE", "stand-prod-users-table")
-    monkeypatch.setenv("GAMEPLAYER_TABLE", "stand-prod-gameplayer-table")
-    monkeypatch.setenv("STACK_PRIZES_TABLE", "stand-prod-stack-prizes-table")
+    monkeypatch.setenv("GAMEPLAYER_TABLE", "stand-prod-players-v2")
+    monkeypatch.setenv("AWARDS_TABLE", "stand-prod-stack-prizes-table")
     monkeypatch.setattr(roulette.prize_inventory, "enabled", lambda: False)
-    monkeypatch.setattr(roulette.stack_prizes, "records", lambda _d, _gid: list(db.awards.values()))
+    monkeypatch.setattr(roulette.stack_prizes, "award_records", lambda _d, _gid: list(db.awards.values()))
     monkeypatch.setattr(roulette.stack_prizes, "enqueue", lambda *_args, **_kwargs: None)
     failed = {"done": False}
 
@@ -195,7 +192,7 @@ def _install_prize_mocks(monkeypatch, db, *, fail_once_with=None):
                         raise roulette.stack_prizes.PrizeError("StackPrizeConflict")
                     blob["result"] = deepcopy(upd["ExpressionAttributeValues"][":result"])
                 elif "gameId" in upd["Key"]:
-                    db.meta["stackPrizeRevision"] = int(db.meta.get("stackPrizeRevision", 0)) + 1
+                    db.meta["rewardRevision"] = int(db.meta.get("rewardRevision", 0)) + 1
 
     monkeypatch.setattr(roulette.stack_prizes, "transact", fake_transact)
 
@@ -297,11 +294,11 @@ def test_contention_conflict_retries_and_succeeds(monkeypatch):
 
 
 def event(body):
-    return {
-        "rawPath": "/v1/public/ruleta/spin",
-        "requestContext": {"http": {"method": "POST"}},
-        "body": json.dumps(body),
-    }
+    payload = deepcopy(body)
+    token = payload.pop("playerToken", "") if isinstance(payload, dict) else ""
+    game_id = payload["gameId"] if isinstance(payload, dict) else "ABC123"
+    return {"rawPath": f"/v2/public/events/{game_id}/me/play/spin", "httpMethod": "POST",
+            "headers": {"authorization": "Bearer " + token}, "body": json.dumps(payload)}
 
 
 def spin_body(**extra):
@@ -312,13 +309,13 @@ def spin_body(**extra):
 
 def test_public_spin_and_recovery_expose_the_same_result_and_prize_outcome(monkeypatch):
     table = ResultTable()
-    monkeypatch.setattr(public_mod, "_get_game", lambda _: META)
-    monkeypatch.setattr(public_mod, "_get_player", lambda *_: deepcopy(table.player))
-    monkeypatch.setattr(public_mod, "gp_table", table)
+    monkeypatch.setattr(participants, "get_game", lambda _: META)
+    monkeypatch.setattr(participants, "get_player", lambda *_: deepcopy(table.player))
+    monkeypatch.setattr(participants, "gp_table", table)
     response = public_mod.lambda_handler(event(spin_body()), None)
     assert response["statusCode"] == 200
     result = json.loads(response["body"])["result"]
-    response = public_mod._player_response(META, table.player, "ABC123", 1, "token")
+    response = player_api._player_response(META, table.player, "ABC123", 1, "token")
     payload = json.loads(response["body"])
     assignment = payload["assignment"]
     assert assignment["gameType"] == "RULETA"
@@ -341,15 +338,15 @@ def test_public_player_prize_outcome_states(monkeypatch):
             }
         },
     }
-    monkeypatch.setattr(public_mod.stack_prizes, "records", lambda *_: [])
+    monkeypatch.setattr(reward_api.stack_prizes, "player_records", lambda *_: [])
     # Before spin -> pending
-    resp_pending = public_mod._player_response(prize_meta, PLAYER, "ABC123", 1, "token")
+    resp_pending = player_api._player_response(prize_meta, PLAYER, "ABC123", 1, "token")
     assert json.loads(resp_pending["body"])["prizeOutcome"] == "pending"
 
     # After spin without award -> lost
     spun_player = deepcopy(PLAYER)
     spun_player["type"]["RULETA"]["result"] = {"index": 1, "panel": {"id": "p2", "label": "Nada", "color": "#111827", "count": 1}, "spunAt": "2026-01-01T00:00:00Z", "configSnapshot": CONFIG}
-    resp_lost = public_mod._player_response(prize_meta, spun_player, "ABC123", 1, "token")
+    resp_lost = player_api._player_response(prize_meta, spun_player, "ABC123", 1, "token")
     assert json.loads(resp_lost["body"])["prizeOutcome"] == "lost"
 
     # After spin with verified award -> won + nativePrizes
@@ -358,8 +355,8 @@ def test_public_player_prize_outcome_states(monkeypatch):
         "gameId": "ABC123", "id": award_id, "playerId": 1, "condition": "ruleta",
         "state": "available", "prize": {"name": "Camiseta", "source": "stand", "sharedPrizeId": "prize-1"},
     }
-    monkeypatch.setattr(public_mod.stack_prizes, "records", lambda *_: [award])
-    resp_won = public_mod._player_response(prize_meta, spun_player, "ABC123", 1, "token")
+    monkeypatch.setattr(reward_api.stack_prizes, "player_records", lambda *_: [award])
+    resp_won = player_api._player_response(prize_meta, spun_player, "ABC123", 1, "token")
     won_body = json.loads(resp_won["body"])
     assert won_body["prizeOutcome"] == "won"
     assert len(won_body["nativePrizes"]) == 1
@@ -376,15 +373,15 @@ def test_public_player_prize_outcome_states(monkeypatch):
     (spin_body(playerToken=issue_player_token("XYZ123", 1, SECRET)), META, PLAYER, 403, "InvalidPlayerToken"),
     (spin_body(), None, PLAYER, 404, "GameNotFound"),
     (spin_body(), {**META, "isActive": False}, PLAYER, 403, "GameInactive"),
-    (spin_body(), {**META, "gameType": "T1MER"}, PLAYER, 400, "UnsupportedGameType"),
+    (spin_body(), {**META, "gameType": "T1MER"}, PLAYER, 400, "UnsupportedAction"),
     (spin_body(), META, None, 404, "PlayerNotFound"),
     (spin_body(), {**META, "type": {"RULETA": {"panels": []}}}, PLAYER, 400, "InvalidRuletaConfig"),
 ])
 def test_public_spin_rejects_invalid_requests_without_writes(body, meta, player, status, error, monkeypatch):
     table = MagicMock()
-    monkeypatch.setattr(public_mod, "_get_game", lambda _: meta)
-    monkeypatch.setattr(public_mod, "_get_player", lambda *_: player)
-    monkeypatch.setattr(public_mod, "gp_table", table)
+    monkeypatch.setattr(participants, "get_game", lambda _: meta)
+    monkeypatch.setattr(participants, "get_player", lambda *_: player)
+    monkeypatch.setattr(participants, "gp_table", table)
     response = public_mod.lambda_handler(event(body), None)
     assert response["statusCode"] == status
     assert json.loads(response["body"])["error"] == error
@@ -402,8 +399,8 @@ def test_public_metadata_exposes_sanitized_ruleta_config_not_private_fields(monk
             }
         },
     }
-    monkeypatch.setattr(public_mod, "_get_game", lambda _: linked_meta)
-    response = public_mod._handle_get_game({"queryStringParameters": {"gameId": "ABC123"}})
+    monkeypatch.setattr(participants, "get_game", lambda _: linked_meta)
+    response = overview.get_game_info({"queryStringParameters": {"gameId": "ABC123"}})
     payload = json.loads(response["body"])
     assert payload["ruletaConfig"] == {"panels": [{"id": "a", "label": "A", "color": "#112233", "count": 2}]}
     assert "ownerUserId" not in payload
@@ -419,13 +416,13 @@ def test_operator_uses_same_result_and_requires_ownership(owner, status, monkeyp
         "requestContext": {"authorizer": {"jwt": {"claims": {"sub": owner}}}},
         "body": json.dumps({"gameId": "ABC123", "playerId": "1"}),
     }
-    response = score._handle_post(operator_event)
+    response = score.operator(operator_event)
     assert response["statusCode"] == status
     assert table.writes == (1 if status == 200 else 0)
     if status == 200:
-        monkeypatch.setattr(public_mod, "_get_game", lambda _: META)
-        monkeypatch.setattr(public_mod, "_get_player", lambda *_: deepcopy(table.player))
-        monkeypatch.setattr(public_mod, "gp_table", table)
+        monkeypatch.setattr(participants, "get_game", lambda _: META)
+        monkeypatch.setattr(participants, "get_player", lambda *_: deepcopy(table.player))
+        monkeypatch.setattr(participants, "gp_table", table)
         replay = public_mod.lambda_handler(event(spin_body()), None)
         assert json.loads(replay["body"])["result"] == json.loads(response["body"])["result"]
         assert table.writes == 1
@@ -449,7 +446,7 @@ def test_operator_rejects_client_selected_results_and_invalid_ids(extra, error, 
         "requestContext": {"authorizer": {"jwt": {"claims": {"sub": "owner"}}}},
         "body": json.dumps({"gameId": "ABC123", "playerId": 1, **extra}),
     }
-    response = score._handle_post(operator_event)
+    response = score.operator(operator_event)
     assert response["statusCode"] == 400
     assert json.loads(response["body"])["error"] == error
     table.get_item.assert_not_called()
@@ -459,11 +456,8 @@ def test_operator_rejects_client_selected_results_and_invalid_ids(extra, error, 
 def test_web_assign_creates_ruleta_participant_with_verified_email(verified_web_assignment):
     meta = META
     with patch.object(assign_mod, "_get_game_meta", return_value=meta), \
-         patch.object(assign_mod, "_find_existing_player_by_email", return_value=None), \
-         patch.object(assign_mod, "_ensure_game_counters"), \
-         patch.object(assign_mod, "_reserve_player_slot", return_value=True), \
-         patch.object(assign_mod, "_get_last_player_id", return_value=0), \
-         patch.object(assign_mod, "_put_player") as put:
+         patch.object(assign_mod, "_find_verified_player", return_value=None), \
+         patch.object(assign_mod, "_put_verified_player", return_value="created") as put:
         response = assign_mod._handle_web_assign({
             "source": "web", "game_id": "ABC123", "username": "Player", "email": "player@club.test",
             "phone": "+34612345678",
@@ -471,15 +465,13 @@ def test_web_assign_creates_ruleta_participant_with_verified_email(verified_web_
     assert response["ok"] is True
     assert response["assignment"]["gameType"] == "RULETA"
     assert response["assignment"]["result"] is None
-    assert put.call_args.args[0]["type"]["RULETA"]["raffleEligible"] is False
+    assert put.call_args.args[2]["type"]["RULETA"]["raffleEligible"] is False
 
 
 def test_ruleta_registration_requires_email_even_with_legacy_disabled_setting():
     meta = {**META, "participantFields": {"email": {"required": False}}}
     with patch.object(assign_mod, "_get_game_meta", return_value=meta), \
-         patch.object(assign_mod, "_ensure_game_counters"), \
-         patch.object(assign_mod, "_reserve_player_slot", return_value=False), \
-         patch.object(assign_mod, "_put_player") as put:
+         patch.object(assign_mod, "_put_verified_player") as put:
         response = assign_mod._handle_web_assign({"game_id": "ABC123", "username": "Player"})
     assert response["reason"] == "missing_email"
     put.assert_not_called()
@@ -491,10 +483,9 @@ def test_ruleta_registration_requires_email_even_with_legacy_disabled_setting():
 ])
 def test_ruleta_registration_respects_game_and_capacity(meta, reason, verified_web_assignment):
     with patch.object(assign_mod, "_get_game_meta", return_value=meta), \
-         patch.object(assign_mod, "_ensure_game_counters"), \
-         patch.object(assign_mod, "_find_existing_player_by_email", return_value=None), \
+         patch.object(assign_mod, "_find_verified_player", return_value=None), \
          patch.object(assign_mod, "_put_verified_player", return_value="full"), \
-         patch.object(assign_mod, "_put_player") as put:
+         patch.object(assign_mod, "complete_registration") as put:
         response = assign_mod._handle_web_assign({
             "game_id": "ABC123", "username": "Player", "email": "player@club.test",
             "phone": "+34612345678",

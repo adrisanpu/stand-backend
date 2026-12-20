@@ -75,6 +75,9 @@ Connecting may require the organization's Copilot MCP policy to be enabled.
 Adding the skill or configuration alone does not authenticate the server or
 verify that OAuth works in a particular plugin version. App-specific inspection
 and other Meta skills are not included; no live integration is configured.
+If the MCP server is unavailable, the integration skill can use public
+official Meta documentation directly and must report what remains unverified.
+This alternative does not authorize live tests, app changes, or deployment.
 See [GitHub's JetBrains MCP setup](https://docs.github.com/en/copilot/how-tos/copilot-in-your-ide/customize-copilot/extend-copilot-with-tools-and-context/extend-copilot-chat-with-mcp)
 and [Meta's setup](https://github.com/meta/agentic-tools#install-via-vercel-skillssh).
 

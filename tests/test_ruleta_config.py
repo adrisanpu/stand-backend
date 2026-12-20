@@ -9,11 +9,13 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from stand_common import prize_inventory
-from stand_common.ruleta import DEFAULT_CONFIG, game_config, public_config, validate_config
+from stand_common.games.ruleta.rules import DEFAULT_CONFIG, game_config, public_config, validate_config
+
+from operator_api import event_prizes, event_read, event_update, events, resources
 
 
 spec = importlib.util.spec_from_file_location(
-    "ruleta_game_crud", Path(__file__).parent.parent / "src" / "stand_prod_game_fn_game" / "lambda_function.py",
+    "ruleta_game_crud", Path(__file__).parent.parent / "src" / "operator_api" / "lambda_function.py",
 )
 game = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(game)
@@ -118,23 +120,23 @@ def test_malformed_type_is_explicitly_rejected(invalid_type):
 
 def test_owner_create_persists_defaults_and_custom_settings():
     table = MagicMock()
-    with patch.object(game, "games_table", table), \
-         patch.object(game, "_get_user", return_value={}), \
-         patch.object(game, "_is_user_pro", return_value=True), \
-         patch.object(game, "_new_join_code", return_value="ABCDEF"), \
-         patch.object(game, "_load_default_quiz_from_catalog", return_value=(None, None)):
+    with patch.object(resources, "games_table", table), \
+         patch.object(resources, "get_user", return_value={}), \
+         patch.object(resources, "is_user_pro", return_value=True), \
+         patch.object(events, "_new_join_code", return_value="ABCDEF"), \
+         patch.object(events, "_load_default_quiz_from_catalog", return_value=(None, None)):
         for settings in ({}, {"ruleta": config()}):
-            response = game._handle_post(event({"gameType": "RULETA", "settings": settings}))
+            response = events.create(event({"gameType": "RULETA", "settings": settings}))
             assert response["statusCode"] == 201
             assert table.put_item.call_args.kwargs["Item"]["type"]["RULETA"] == validate_config(settings.get("ruleta"))
         table.reset_mock()
         for invalid in ({}, None, [], config(count=0)):
-            assert game._handle_post(event({"gameType": "RULETA", "settings": {"ruleta": invalid}}))["statusCode"] == 400
+            assert events.create(event({"gameType": "RULETA", "settings": {"ruleta": invalid}}))["statusCode"] == 400
         table.put_item.assert_not_called()
 
 
 def test_legacy_rulet4_game_type_is_rejected():
-    response = game._handle_post(event({"gameType": "RULET4"}))
+    response = events.create(event({"gameType": "RULET4"}))
     assert response["statusCode"] == 400
     assert "RULETA" in json.loads(response["body"])["supportedGameTypes"]
     assert "RULET4" not in json.loads(response["body"])["supportedGameTypes"]
@@ -146,9 +148,9 @@ def test_read_returns_config_and_explicit_persistence_marker(stored):
     table = MagicMock()
     table.get_item.return_value = {"Item": item}
     table.query.return_value = {"Items": [item]}
-    with patch.object(game, "games_table", table):
+    with patch.object(resources, "games_table", table):
         for query in ({"gameId": "ABCDEF"}, {"gameName": "Roulette"}):
-            response = game._handle_get(event(**query))
+            response = event_read.get(event(**query))
             assert response["statusCode"] == 200
             result = json.loads(response["body"])["game"]
             assert result["type"]["RULETA"] == game_config(item)
@@ -159,13 +161,13 @@ def test_read_returns_config_and_explicit_persistence_marker(stored):
 def test_update_is_one_conditional_atomic_config_write(item):
     table = MagicMock()
     table.get_item.return_value = {"Item": item}
-    with patch.object(game, "games_table", table):
-        response = game._handle_put(event({"gameId": "ABCDEF", "settings": {"ruleta": config()}}))
+    with patch.object(resources, "games_table", table):
+        response = event_update.update(event({"gameId": "ABCDEF", "settings": {"ruleta": config()}}))
     assert response["statusCode"] == 200
     table.update_item.assert_called_once()
     write = table.update_item.call_args.kwargs
     assert "ownerUserId = :owner" in write["ConditionExpression"]
-    assert "gameType = :gameType" in write["ConditionExpression"]
+    assert "gameType = :gt" in write["ConditionExpression"]
     assert write["ExpressionAttributeValues"][":config"] == (
         validate_config(config()) if "type" in item else {"RULETA": validate_config(config())}
     )
@@ -178,15 +180,18 @@ def test_update_validates_shared_prize_links_against_owner_catalog():
         "panels": [{"id": "p1", "label": "Camiseta", "color": "#DC2626", "count": 2, "sharedPrizeId": "prize-1"}],
         "prizeReservations": {"prize-1": 4},
     }
-    with patch.object(game, "games_table", table), \
-         patch.object(game.shared_prizes, "migrate", return_value=SHARED_CATALOG):
-        ok_resp = game._handle_put(event({"gameId": "ABCDEF", "settings": {"ruleta": linked}}))
+    users = MagicMock()
+    users.get_item.return_value = {"Item": {"sharedPrizeCatalog": SHARED_CATALOG}}
+    with patch.object(resources, "games_table", table), patch.object(resources, "users_table", users):
+        ok_resp = event_update.update(event({"gameId": "ABCDEF", "settings": {"ruleta": linked}}))
         assert ok_resp["statusCode"] == 200
-        bad_resp = game._handle_put(event({
+        bad_resp = event_update.update(event({
             "gameId": "ABCDEF",
             "settings": {"ruleta": {"panels": [{"id": "p1", "label": "X", "count": 1, "sharedPrizeId": "missing"}]}},
         }))
         assert bad_resp["statusCode"] == 400
+        users.update_item.assert_not_called()
+        table.update_item.assert_called_once()
 
 
 def test_deleting_shared_prize_linked_by_ruleta_panel_returns_conflict():
@@ -203,11 +208,11 @@ def test_deleting_shared_prize_linked_by_ruleta_panel_returns_conflict():
             }
         },
     }
-    with patch.object(game, "users_table", users_table), \
-         patch.object(game.shared_prizes, "migrate", return_value=SHARED_CATALOG), \
-         patch.object(game.shared_prizes, "_read_games", return_value=[ruleta_game]), \
-         patch.object(game.prize_inventory, "enabled", return_value=False):
-        resp = game._handle_shared_prize_catalog(
+    with patch.object(resources, "users_table", users_table), \
+         patch.object(event_prizes.shared_prizes, "migrate", return_value=SHARED_CATALOG), \
+         patch.object(event_prizes.shared_prizes, "_read_games", return_value=[ruleta_game]), \
+         patch.object(event_prizes.prize_inventory, "enabled", return_value=False):
+        resp = event_prizes.shared_catalog(
             event({"catalog": [{"id": "prize-2", "name": "Gorra"}], "expectedRevision": 1}),
             "PUT",
         )
@@ -243,15 +248,15 @@ def test_inventory_reservation_limits_share_single_reservation_across_ruleta_pan
 def test_invalid_updates_never_write(item, settings, status):
     table = MagicMock()
     table.get_item.return_value = {"Item": item}
-    with patch.object(game, "games_table", table):
-        assert game._handle_put(event({"gameId": "ABCDEF", "settings": settings, "isActive": False}))["statusCode"] == status
+    with patch.object(resources, "games_table", table):
+        assert event_update.update(event({"gameId": "ABCDEF", "settings": settings, "isActive": False}))["statusCode"] == status
     table.update_item.assert_not_called()
 
 
 def test_corrupt_saved_config_read_returns_error_not_default():
     table = MagicMock()
     table.get_item.return_value = {"Item": {**META, "type": {"RULETA": {}}}}
-    with patch.object(game, "games_table", table):
-        response = game.lambda_handler({**event(gameId="ABCDEF"), "httpMethod": "GET"}, None)
+    with patch.object(resources, "games_table", table):
+        response = game.lambda_handler({**event(gameId="ABCDEF"), "httpMethod": "GET", "rawPath": "/v2/events/ABCDEF"}, None)
     assert response["statusCode"] == 500
-    assert "RULETA configuration" in json.loads(response["body"])["detail"]
+    assert "detail" not in json.loads(response["body"])

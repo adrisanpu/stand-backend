@@ -106,38 +106,12 @@ def _profile_value(name, raw, required=False):
     return value
 
 
-def find_existing_player_by_email(player_table, game_id, email, key_expression):
-    """Find an email in one game's player partition, including all legacy query pages."""
-    email_norm = normalize_email(email)
-    kwargs = {
-        "KeyConditionExpression": key_expression("gameId").eq(game_id),
-        "ConsistentRead": True,
-    }
-    try:
-        while True:
-            page = player_table.query(**kwargs)
-            for item in page.get("Items") or []:
-                if item.get("gameId") == game_id and normalize_email(item.get("email") or "") == email_norm:
-                    return item
-            last_key = page.get("LastEvaluatedKey")
-            if not last_key:
-                return None
-            kwargs["ExclusiveStartKey"] = last_key
-    except ClientError as exc:
-        log("email_verification_player_query_failed", {
-            "errorType": type(exc).__name__, "gameId": game_id,
-        })
-        raise
-
-
-def find_verified_player(table, player_table, secret, game_id, email, key_expression, legacy_lookup=None):
+def find_verified_player(table, player_table, secret, game_id, email):
     mapping = table.get_item(
         Key={"id": identity_id(secret, game_id, email)}, ConsistentRead=True,
     ).get("Item")
     if not mapping:
-        return (legacy_lookup or (
-            lambda: find_existing_player_by_email(player_table, game_id, email, key_expression)
-        ))()
+        return None
     player = player_table.get_item(
         Key={"gameId": game_id, "playerId": int(mapping["playerId"])}, ConsistentRead=True,
     ).get("Item")
@@ -257,7 +231,7 @@ def _recipient_id(secret, email):
 
 
 def identity_id(secret, game_id, email):
-    return "identity:" + _digest(secret, "identity", f"{game_id}:{email}")
+    return "identity:" + _digest(secret, "identity", f"{game_id}:{normalize_email(email)}")
 
 
 def _send_code(ses, sender, email, code, language):

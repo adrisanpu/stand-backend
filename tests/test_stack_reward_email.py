@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 import qrcode
 
-from stand_common import stack_prize_api, stack_prizes as prizes
+from stand_common import reward_api as stack_prize_api, rewards as prizes
 from stand_common.email_verification import RegistrationError, registration_values
 from stand_common.reward_email import build_message, build_reward_message
 from stand_common.utils import normalize_participant_fields, effective_participant_fields
@@ -27,7 +27,7 @@ TEST_LOGO_PNG = (
                                        ("not-a-phone", "invalid_phone"), ("+34\n1234", "invalid_phone")])
 def test_prize_notification_email_requires_phone_independent_of_legacy_channel(channel, phone, error):
     game = {"gameType": "STACK", "participantFields": {"phone": {"enabled": False}},
-            "stackPrizeProgram": {**PROGRAM, "deliveryChannel": channel},
+            "rewardProgram": {**PROGRAM, "deliveryChannel": channel},
             "prizeNotification": {"play": True, "email": True}}
     with pytest.raises(RegistrationError, match=error):
         registration_values(game, {"username": "Player", "email": "player@example.test", "phone": phone})
@@ -55,10 +55,10 @@ def test_program_channel_is_legacy_only_and_normalizes_to_wallet():
 
 
 def test_legacy_email_channel_is_normalized_to_wallet(rig):
-    game = {**meta(rig), "stackPrizeProgram": {**PROGRAM, "deliveryChannel": "email"}}
+    game = {**meta(rig), "rewardProgram": {**PROGRAM, "deliveryChannel": "email"}}
     rig.Table("games").put_item(Item=game)
     prizes.start(rig, game, player(rig), ATTEMPT)
-    game["stackPrizeProgram"]["deliveryChannel"] = "wallet"
+    game["rewardProgram"]["deliveryChannel"] = "wallet"
     rig.Table("games").put_item(Item=game)
     current = player(rig)
     for condition in ("completed", "top_finish", "top_final", "raffle"):
@@ -83,7 +83,7 @@ def email_rig(rig, monkeypatch):
     current["type"]["STACK"]["attempt"] = {"prizeProgram": {**PROGRAM, "deliveryChannel": "email"}}
     rig.Table("players").put_item(Item=current)
     row = prizes.award_units(meta(rig), current, PROGRAM["rules"][0], PROGRAM["catalog"][1], 1)[0]
-    rig.Table("prizes").put_item(Item=row)
+    prizes.transact(rig, [prizes.put(row)])
     client, ses = MagicMock(), MagicMock()
     client.earn_reward.return_value = {"success": True}
     client.get_customer.return_value = {
@@ -93,10 +93,6 @@ def email_rig(rig, monkeypatch):
     ses.send_raw_email.return_value = {"MessageId": "message-1"}
     monkeypatch.setattr(worker.registration, "connection", lambda *_: {"locationId": "loc", "ownerId": "owner"})
     monkeypatch.setattr(worker.registration, "_client", lambda *_: client)
-    branding = ("Club & Pizza",
-                "https://example.kivly.store/add-to-wallet?customer_id=customer&location_id=loc",
-                TEST_LOGO_PNG)
-    monkeypatch.setattr(worker, "_email_branding", lambda *_: branding)
     monkeypatch.setattr(
         worker, "_kivly_wallet_link",
         lambda *_: "https://example.kivly.store/add-to-wallet?customer_id=customer&location_id=loc",
@@ -114,7 +110,7 @@ def process(worker, row):
     assert worker.lambda_handler(event, None) == {"batchItemFailures": []}
 
 
-def test_survey_holds_kivly_assignment_and_email_then_releases_once(email_rig):
+def test_survey_holds_kivly_assignment_and_email_then_releases_once(email_rig, monkeypatch):
     worker, rig, row, client, ses = email_rig
     game = meta(rig)
     game["formConfig"] = {"quizMoment": "prize"}
@@ -127,6 +123,8 @@ def test_survey_holds_kivly_assignment_and_email_then_releases_once(email_rig):
     current = player(rig)
     current["type"]["STACK"]["quizCompleted"] = True
     rig.Table("players").put_item(Item=current)
+    due = stored(rig, row)["dueAt"]
+    monkeypatch.setattr(worker.time, "time", lambda: due)
     process(worker, row)
     process(worker, row)
     process(worker, row)
@@ -210,7 +208,7 @@ def test_stand_award_email_omits_wallet_passes_and_keeps_redeem_qr(email_rig, mo
     html = message.get_body(preferencelist=("html",)).get_content()
     text = message.get_body(preferencelist=("plain",)).get_content()
     assert "Apple Wallet" not in html and "Google Wallet" not in html
-    assert "/v1/public/wallet/pass?" not in text
+    assert "/v2/public/wallet/pass?" not in text
     assert "Show this QR code" in text
     qr_image = next(part for part in message.walk()
                     if part.get_content_type() == "image/png"
@@ -235,7 +233,7 @@ def test_reward_email_rejects_invalid_sender_name(email_rig, monkeypatch):
 
 @pytest.mark.parametrize("game_type", [
     "EMPAREJA2", "T1MER", "STACK", "RULETA", "LETRAS",
-    "CUPIDO", "SEMAFORO", "IMPOSTOR",
+    "IMPOSTOR",
 ])
 def test_native_stand_reward_email_uses_shared_format_for_every_game(email_rig, game_type):
     worker, rig, _, _, ses = email_rig
@@ -265,7 +263,7 @@ def test_native_stand_reward_email_uses_shared_format_for_every_game(email_rig, 
     assert "Coffee" in html
     assert "Your reward QR" in html
     assert "Apple Wallet" not in html and "Google Wallet" not in html
-    assert "/v1/public/wallet/pass" not in text
+    assert "/v2/public/wallet/pass" not in text
     assert "Muestra este QR" in text
 
 
@@ -512,11 +510,14 @@ def test_interrupted_email_requires_reconciliation_without_sending(email_rig):
     client.earn_reward.assert_not_called()
 
 
-def test_throttling_retries_are_bounded_without_reassigning(email_rig):
+def test_throttling_retries_are_bounded_without_reassigning(email_rig, monkeypatch):
     worker, rig, row, client, ses = email_rig
     ses.send_raw_email.side_effect = FakeDynamoError("Throttling")
     process(worker, row)
+    now = int(worker.time.time())
+    monkeypatch.setattr(worker.time, "time", lambda: now)
     for _ in range(4):
+        now += 180
         process(worker, row)
     assert stored(rig, row)["emailState"] == "failed"
     assert stored(rig, row)["emailAttempts"] == 3
@@ -652,35 +653,16 @@ def test_selected_owner_logo_is_required_and_owner_scoped(rig, monkeypatch):
         worker._selected_logo(rig, "owner")
 
 
-def test_email_branding_uses_selected_logo_and_resolved_wallet_for_owner(rig, monkeypatch):
+def test_email_wallet_link_requires_the_awarded_customer(rig, monkeypatch):
     worker = delivery_module(monkeypatch, rig)
-    monkeypatch.setenv("USERS_TABLE", "users")
-    monkeypatch.setenv("USER_MEDIA_BUCKET", "user-media")
-    rig.Table("users").put_item(Item={
-        "userId": "owner",
-        "media": {"logo": {"selectedId": "selected", "items": [
-            {"id": "selected", "key": "users/owner/logos/club.png"},
-        ]}},
-    })
-    s3 = MagicMock()
-    s3.get_object.return_value = {
-        "Body": BytesIO(TEST_LOGO_PNG), "ContentType": "image/png",
-        "ContentLength": len(TEST_LOGO_PNG),
-    }
-    monkeypatch.setattr(worker.boto3, "client", lambda service: s3)
-
-    branding = worker._email_branding(
-        rig, {"gameId": "ABC123", "ownerUserId": "owner"},
-        {"locationId": "loc", "ownerId": "owner"},
-        MagicMock(location_id="loc", owner_id="owner", location_name="Club"),
-        {"id": "customer"},
+    row = {"gameId": "ABC123", "ownerUserId": "owner", "customerId": "customer"}
+    conn = {"locationId": "loc", "ownerId": "owner"}
+    context = MagicMock(location_id="loc", owner_id="owner")
+    assert worker._kivly_wallet_link(rig, row, conn, context, {"id": "customer"}) == (
+        "https://example.kivly.store/add-to-wallet?customer_id=customer&location_id=loc"
     )
-
-    assert branding == (
-        "Club",
-        "https://example.kivly.store/add-to-wallet?customer_id=customer&location_id=loc",
-        TEST_LOGO_PNG,
-    )
+    with pytest.raises(worker.RewardEmailAssetError):
+        worker._kivly_wallet_link(rig, row, conn, context, {"id": "other"})
 
 
 def test_stand_email_prize_image_loads_packaged_model_png_and_ignores_legacy_photo(rig, monkeypatch):

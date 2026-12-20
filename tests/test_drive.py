@@ -7,23 +7,13 @@ from unittest.mock import patch
 
 import pytest
 
-from stand_common import drive
-from stand_common.stack import get_ranking as stack_ranking, response_status as stack_response_status
+from stand_common.games.drive import rules as drive
+from stand_common.games.stack.rules import get_ranking as stack_ranking, response_status as stack_response_status
+
+from participant_api import outcomes
 
 ROOT = Path(__file__).parent.parent
-SCORE_DIR = ROOT / "src" / "stand_prod_game_score"
-if str(SCORE_DIR) not in sys.path:
-    sys.path.insert(0, str(SCORE_DIR))
-spec = importlib.util.spec_from_file_location("drive_score", SCORE_DIR / "games" / "drive.py")
-drive_score = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(drive_score)
-
-PUBLIC_DIR = ROOT / "src" / "stand_prod_game_fn_public"
-if str(PUBLIC_DIR) not in sys.path:
-    sys.path.insert(0, str(PUBLIC_DIR))
-pub_spec = importlib.util.spec_from_file_location("public_lambda_for_drive", PUBLIC_DIR / "lambda_function.py")
-public_lambda = importlib.util.module_from_spec(pub_spec)
-pub_spec.loader.exec_module(public_lambda)
+from stand_common.game_runtime import distance as drive_score
 
 
 def test_v1_config_is_immutable_and_validates_stored_blob():
@@ -209,41 +199,41 @@ def test_drive_ranking_uses_score_desc_then_finished_at_then_player_id():
 
 
 def test_drive_prize_outcome_is_strictly_verifiable():
-    # 1) Won when stackPrizes has confirmed awards
-    assert public_lambda._drive_prize_outcome(
-        {"stackPrizeProgram": {"rules": [{"kind": "score"}]}},
+    # 1) Won when rewardSummary has confirmed awards
+    assert outcomes.drive_prize_outcome(
+        {"rewardProgram": {"rules": [{"kind": "score"}]}},
         {"awards": [{"id": "award_1"}], "pending": False},
         [],
         lambda: False,
     ) == "won"
 
     # 2) Not applicable when no rules configured
-    assert public_lambda._drive_prize_outcome(
-        {"stackPrizeProgram": {"rules": []}},
+    assert outcomes.drive_prize_outcome(
+        {"rewardProgram": {"rules": []}},
         {"awards": [], "pending": False},
         [],
         lambda: False,
     ) == "not_applicable"
 
     # 3) Pending while game is open even with no awards yet
-    assert public_lambda._drive_prize_outcome(
-        {"stackPrizeProgram": {"rules": [{"kind": "top_final"}]}, "stackPrizeState": "open"},
+    assert outcomes.drive_prize_outcome(
+        {"rewardProgram": {"rules": [{"kind": "top_final"}]}, "rewardState": "open"},
         {"awards": [], "pending": False},
         [],
         lambda: False,
     ) == "pending"
 
     # 4) Lost only once closed and no pending calculations
-    assert public_lambda._drive_prize_outcome(
-        {"stackPrizeProgram": {"rules": [{"kind": "top_final"}]}, "stackPrizeState": "closed"},
+    assert outcomes.drive_prize_outcome(
+        {"rewardProgram": {"rules": [{"kind": "top_final"}]}, "rewardState": "closed"},
         {"awards": [], "pending": False},
         [],
         lambda: False,
     ) == "lost"
 
     # 5) Still pending if closed with unresolved raffle
-    assert public_lambda._drive_prize_outcome(
-        {"stackPrizeProgram": {"rules": [{"kind": "raffle"}]}, "stackPrizeState": "closed"},
+    assert outcomes.drive_prize_outcome(
+        {"rewardProgram": {"rules": [{"kind": "raffle"}]}, "rewardState": "closed"},
         {"awards": [], "pending": False},
         [],
         lambda: False,

@@ -8,7 +8,7 @@ anything automatically. Production remains a manual, approved release.
 
 ## Returning participants
 
-`POST /v1/public/email/request` accepts `mode: "resume"` with `gameId`, `email`
+`POST /v2/public/events/{id}/email/request` accepts `mode: "resume"` with `email`
 and optional `language`. A recoverable participant in that same game receives
 the usual email challenge directly. Otherwise the response has
 `detailsRequired: true`, `existingPlayer` and `fields` flags for `username`,

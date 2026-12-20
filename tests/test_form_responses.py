@@ -8,7 +8,7 @@ from tests.test_stack_integration import ROOT, load, operator_event
 
 quiz = load(
     "quiz_form_responses",
-    ROOT / "src" / "stand_prod_game_fn_quiz" / "lambda_function.py",
+    ROOT / "src" / "forms_api" / "lambda_function.py",
 )
 
 GAME = {
@@ -30,12 +30,13 @@ def response_body(response):
 def api_event(method="GET", **query):
     event = operator_event({}, **query)
     event["httpMethod"] = method
+    event["rawPath"] = "/v2/events/ABCDEF/quiz"
     return event
 
 
 @pytest.fixture(autouse=True)
 def prize_storage(monkeypatch):
-    monkeypatch.setenv("STACK_PRIZES_TABLE", "test-prizes")
+    monkeypatch.setenv("AWARDS_TABLE", "test-prizes")
     dynamo = MagicMock()
     dynamo.Table.return_value.query.return_value = {"Items": []}
     monkeypatch.setattr(quiz, "dynamo_r", dynamo)
