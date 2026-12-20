@@ -115,7 +115,6 @@ Parameters:
 
 Conditions:
   WorkersEnabled: !Equals [!Ref EnableWorkers, "true"]
-  LegacyTablesRequired: !Equals [!Ref Environment, prod]
 
 Globals:
   Function:
@@ -442,40 +441,6 @@ Resources:
           Properties:
             State: !If [WorkersEnabled, ENABLED, DISABLED]
             Schedule: rate(1 minute)
-
-  StandStackPrizesTable:
-    Type: AWS::DynamoDB::Table
-    Condition: LegacyTablesRequired
-    DeletionPolicy: Retain
-    UpdateReplacePolicy: Retain
-    Properties:
-      TableName: !Sub "stand-${Environment}-stack-prizes"
-      BillingMode: PAY_PER_REQUEST
-      PointInTimeRecoverySpecification:
-        PointInTimeRecoveryEnabled: true
-      AttributeDefinitions:
-        - AttributeName: gameId
-          AttributeType: S
-        - AttributeName: id
-          AttributeType: S
-        - AttributeName: work
-          AttributeType: S
-        - AttributeName: dueAt
-          AttributeType: N
-      KeySchema:
-        - AttributeName: gameId
-          KeyType: HASH
-        - AttributeName: id
-          KeyType: RANGE
-      GlobalSecondaryIndexes:
-        - IndexName: pending-work
-          KeySchema:
-            - AttributeName: work
-              KeyType: HASH
-            - AttributeName: dueAt
-              KeyType: RANGE
-          Projection:
-            ProjectionType: ALL
 
   StandClientIndexTable:
     Type: AWS::DynamoDB::Table
@@ -921,23 +886,6 @@ Resources:
 # DYNAMODB TABLES
 # =========================
 
-  StandKivlyRegistrationTable:
-    Type: AWS::DynamoDB::Table
-    Condition: LegacyTablesRequired
-    DeletionPolicy: Retain
-    UpdateReplacePolicy: Retain
-    Properties:
-      TableName: !Sub "stand-${Environment}-kivly-registration-table"
-      BillingMode: PAY_PER_REQUEST
-      AttributeDefinitions:
-        - AttributeName: id
-          AttributeType: S
-      KeySchema:
-        - AttributeName: id
-          KeyType: HASH
-      PointInTimeRecoverySpecification:
-        PointInTimeRecoveryEnabled: true
-
   StandEmailVerificationTable:
     Type: AWS::DynamoDB::Table
     DeletionPolicy: Retain
@@ -991,82 +939,6 @@ Resources:
       TimeToLiveSpecification:
         AttributeName: expiresAt
         Enabled: true
-
-  StandProdGameTable:
-    Type: AWS::DynamoDB::Table
-    Condition: LegacyTablesRequired
-    DeletionPolicy: Retain
-    UpdateReplacePolicy: Retain
-    Properties:
-      TableName: !Sub "stand-${Environment}-game-table"
-      BillingMode: PAY_PER_REQUEST
-      PointInTimeRecoverySpecification:
-        PointInTimeRecoveryEnabled: true
-      AttributeDefinitions:
-        - AttributeName: gameId
-          AttributeType: S
-        - AttributeName: ownerUserId
-          AttributeType: S
-        - AttributeName: gameName
-          AttributeType: S
-      KeySchema:
-        - AttributeName: gameId
-          KeyType: HASH
-      GlobalSecondaryIndexes:
-        - IndexName: gsi-ownerUserId
-          KeySchema:
-            - AttributeName: ownerUserId
-              KeyType: HASH
-          Projection:
-            ProjectionType: ALL
-        - IndexName: gsi-gameName
-          KeySchema:
-            - AttributeName: gameName
-              KeyType: HASH
-          Projection:
-            ProjectionType: ALL
-
-  StandProdGameplayerTable:
-    Type: AWS::DynamoDB::Table
-    Condition: LegacyTablesRequired
-    DeletionPolicy: Retain
-    UpdateReplacePolicy: Retain
-    Properties:
-      TableName: !Sub "stand-${Environment}-gameplayer-table"
-      BillingMode: PAY_PER_REQUEST
-      PointInTimeRecoverySpecification:
-        PointInTimeRecoveryEnabled: true
-      AttributeDefinitions:
-        - AttributeName: gameId
-          AttributeType: S
-        - AttributeName: playerId
-          AttributeType: N
-        - AttributeName: instagramPSID
-          AttributeType: S
-        - AttributeName: eligibleForGameId
-          AttributeType: S
-      KeySchema:
-        - AttributeName: gameId
-          KeyType: HASH
-        - AttributeName: playerId
-          KeyType: RANGE
-      GlobalSecondaryIndexes:
-        - IndexName: gsi-instagramPSID
-          KeySchema:
-            - AttributeName: instagramPSID
-              KeyType: HASH
-            - AttributeName: gameId
-              KeyType: RANGE
-          Projection:
-            ProjectionType: ALL
-        - IndexName: gsi-raffleEligible
-          KeySchema:
-            - AttributeName: eligibleForGameId
-              KeyType: HASH
-            - AttributeName: playerId
-              KeyType: RANGE
-          Projection:
-            ProjectionType: KEYS_ONLY
 
   StandProdCatalogTable:
     Type: AWS::DynamoDB::Table

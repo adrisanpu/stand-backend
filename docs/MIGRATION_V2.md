@@ -102,13 +102,22 @@ y comparten un permiso de invocación limitado a esa API y al prefijo `/v2/`.
 Mantener el autorizador Cognito al añadir rutas; generar un permiso por operación
 puede superar el límite de tamaño de la política de Lambda.
 
-## Retirada de las tablas v1 de dev
+## Retirada de las tablas v1
 
-Las cuatro tablas fuente de dev solo se retiran tras confirmar la operación v2,
-conciliar las integraciones y verificar copias restaurables de su estado final.
-La plantilla conserva esas tablas en producción hasta migrar ese entorno. Las
-copias de seguridad y los recursos compartidos no se eliminan. La reversión a v1
-requiere restaurar las fuentes y conciliar las escrituras posteriores de v2.
+La plantilla v2 ya no gestiona las cuatro tablas fuente (`game-table`,
+`gameplayer-table`, `stack-prizes` y `kivly-registration-table`) en ningún
+entorno. No desplegar esta retirada hasta completar la migración del entorno,
+confirmar la operación v2, conciliar las integraciones y verificar copias
+restaurables de su estado final. Revisar el change set y las políticas de
+eliminación de la plantilla ya desplegada antes de aplicarlo.
+
+Las tablas v1 que tengan `DeletionPolicy: Retain` en el stack desplegado se
+conservan físicamente al dejar de estar gestionadas: seguirán apareciendo en
+DynamoDB y podrán generar costes. Las tablas ya retenidas previamente tampoco
+desaparecen. Su eliminación física requiere una operación independiente y
+autorizada, tras comprobar cuenta, región, entorno, copias y consumidores.
+No eliminar las tablas compartidas ni las copias de seguridad. La reversión a
+v1 requiere restaurar las fuentes y conciliar las escrituras posteriores de v2.
 
 ## Reversión
 
