@@ -33,6 +33,22 @@ puntuación y moderación ya no requieren llamadas síncronas entre Lambda.
   el conjunto y se realiza una sola escritura condicional. Sin revisión: 428;
   en conflicto: 412, recargar antes de editar. Home, formularios, catálogos y
   entregas son comandos separados: no hay transacción global con S3 o proveedores.
+- **Miniaturas del operador:** el listado y la configuración incluyen
+  `thumbnail.revision` y una `thumbnail.url` firmada durante una hora si hay
+  imagen vigente. La revisión identifica la versión de representación,
+  configuración del juego, formulario y premios, no las URL temporales.
+  El navegador captura una vista móvil local y envía `{revision}` a
+  `POST /v2/events/{id}/thumbnail`. Usar `url` y `fields` de la respuesta en
+  un formulario S3 con `file` al final (PNG de 390 × 720, máximo 5 MiB, cinco
+  minutos para subir). Confirmar mediante `PUT` en la misma ruta con
+  `{revision, uploadId}`. El servidor valida el PNG y guarda una copia privada
+  mediante actualización condicional del evento. Un 409 obliga a recargar la
+  configuración. El guardado del evento nunca depende de la captura.
+  Solo el propietario puede publicar; los eventos archivados conservan la última
+  imagen sin permitir subidas. Se reutilizan los permisos y prefijos de medios
+  de la partida, la expiración de cargas temporales etiquetadas y la limpieza
+  al borrar. Sin migración de eventos: desplegar primero el backend y luego el
+  frontend. Los clientes anteriores ignoran los campos nuevos.
 - **Sorteos:** `POST /v2/events/{id}/raffle` requiere `Idempotency-Key`. Reutilizar
   clave y cuerpo para el mismo intento. Se guarda su huella y respuesta por
   propietario, evento y operación. Cambiar el cuerpo genera conflicto. Si el

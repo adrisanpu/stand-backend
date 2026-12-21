@@ -1090,6 +1090,9 @@ Resources:
           /v2/events/{eventId}/configuration:
             get: *OperatorRoute
             patch: *OperatorRoute
+          /v2/events/{eventId}/thumbnail:
+            post: *OperatorRoute
+            put: *OperatorRoute
           /v2/events/{eventId}/home:
             get: *OperatorRoute
             put: *OperatorRoute
