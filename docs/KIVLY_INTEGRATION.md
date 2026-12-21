@@ -320,7 +320,7 @@ unrelated game-rule saves.
 
 ## Durable creation and failure handling
 
-The dedicated `stand-{env}-registrations-v2` table uses a private HMAC identity
+The dedicated `stand-{env}-registrations` table uses a private HMAC identity
 scoped to organizer, authorized location and normalized email. It is retained
 with point-in-time recovery and deliberately has **no TTL**.
 
@@ -526,7 +526,7 @@ events and keeps queued deliveries, metadata and prize claims.
 Owner game reads and public result/collection reads remain available after
 STACK closure and archival; new registrations/starts do not.
 
-`awards-v2` stores units and allocations; `reward-tasks-v2` stores grant jobs.
+`awards` stores units and allocations; `reward-tasks` stores grant jobs.
 After the finish transaction commits, the runtime hands the grant job to
 `reward_worker` via async invoke (`InvocationType=Event`). Kivly unit awards are likewise
 handed over immediately after allocation, without waiting for the scheduler.

@@ -8,8 +8,8 @@ from stand_common.utils import (
 from stand_common.form_responses import get_form_responses
 
 # ============ ENV VARS ============
-GAMES_TABLE = os.environ.get("GAMES_TABLE", "stand-prod-events-v2")
-GAMEPLAYER_TABLE = os.environ.get("GAMEPLAYER_TABLE", "stand-prod-players-v2")
+GAMES_TABLE = os.environ.get("GAMES_TABLE", "stand-prod-events")
+GAMEPLAYER_TABLE = os.environ.get("GAMEPLAYER_TABLE", "stand-prod-players")
 # ==================================
 
 dynamo_r = boto3.resource("dynamodb")

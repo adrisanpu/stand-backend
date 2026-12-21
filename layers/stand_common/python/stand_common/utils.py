@@ -169,14 +169,14 @@ def _as_int(x) -> int | None:
         return None
 
 
-# ---------- Game table type blob (stand-prod-events-v2) ----------
-# Same pattern as stand-prod-players-v2: generic "type" map keyed by game type.
+# ---------- Game table type blob (stand-prod-events) ----------
+# Same pattern as stand-prod-players: generic "type" map keyed by game type.
 
 
 def get_game_type_blob(game_item: dict, game_type_upper: str) -> dict:
     """
     Return the type-specific blob for a game from the game item.
-    game_item: item from stand-prod-events-v2 (get_item/query).
+    game_item: item from stand-prod-events (get_item/query).
     game_type_upper: e.g. "EMPAREJA2".
     """
     t = (game_item or {}).get("type") or {}
@@ -190,7 +190,7 @@ GAME_MUTABLE_CONDITION = (
 
 def set_game_type_blob(table, game_id: str, game_type_upper: str, payload: dict, *, updated_at: str | None = None, condition_expression: str | None = None, condition_values: dict | None = None):
     """
-    Write the type-specific blob for a game in stand-prod-events-v2.
+    Write the type-specific blob for a game in stand-prod-events.
     table: boto3 dynamodb Table resource (games_table).
     game_id: PK of the game.
     game_type_upper: e.g. "EMPAREJA2".

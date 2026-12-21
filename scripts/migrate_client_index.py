@@ -100,8 +100,8 @@ def migrate(dynamo, owner_id, secret, checkpoint_path, apply=False):
             raise ValueError("Checkpoint belongs to another owner.")
         if state.get("mode") != mode:
             state = {}
-    games_table = dynamo.Table(os.environ.get("GAMES_TABLE", "stand-prod-events-v2"))
-    players_table = dynamo.Table(os.environ.get("GAMEPLAYER_TABLE", "stand-prod-players-v2"))
+    games_table = dynamo.Table(os.environ.get("GAMES_TABLE", "stand-prod-events"))
+    players_table = dynamo.Table(os.environ.get("GAMEPLAYER_TABLE", "stand-prod-players"))
     games = _games(games_table, owner_id)
     counts = {"games": len(games), "indexed": 0, "alreadyIndexed": 0, "wouldIndex": 0,
               "ambiguous": 0, "unverified": 0}

@@ -7,8 +7,8 @@ from stand_common.game_access import resolve_game_access
 from stand_common.prizes import serialize_prize_catalog
 from stand_common.utils import _as_int as parse_int, mask_email
 
-GAMES_TABLE = os.environ.get("GAMES_TABLE", "stand-prod-events-v2")
-GAMEPLAYER_TABLE = os.environ.get("GAMEPLAYER_TABLE", "stand-prod-players-v2")
+GAMES_TABLE = os.environ.get("GAMES_TABLE", "stand-prod-events")
+GAMEPLAYER_TABLE = os.environ.get("GAMEPLAYER_TABLE", "stand-prod-players")
 CATALOG_TABLE = os.environ.get("CATALOG_TABLE", "stand-prod-catalog-table")
 PLAYER_TOKEN_SECRET = os.environ.get("PLAYER_TOKEN_SECRET", "stand-dev-player-token-v1")
 dynamo_r = boto3.resource("dynamodb")
