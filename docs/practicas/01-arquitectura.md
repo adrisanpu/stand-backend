@@ -1,6 +1,47 @@
-# Stand v2: funciones por dominio
+# 01 · Cómo viaja una petición
 
-La [plantilla SAM](../template.yaml) define 13 funciones. Cada directorio de
+[Índice](../README.md) · Siguiente: [02 · Datos](02-datos.md)
+
+**Objetivo.** Explicar cómo se pasa de pulsar «Guardar» a modificar un evento.
+AWS SAM describe las piezas en un archivo. API Gateway elige una función
+Lambda (código que se ejecuta al recibir una petición o un evento). Su
+*handler* es el punto de entrada; el router elige la operación. Una capa
+compartida distribuye código Python, no es otro servidor al que llamar.
+
+```mermaid
+flowchart LR
+    O[Organizador] -->|JWT de Cognito| A[GameApi]
+    P[Móvil] -->|Público o sesión| A
+    A --> H[Lambda del dominio]
+    X[Stripe y Meta] --> W[WebhooksApi] --> V[Lambda del proveedor]
+    H --> D[(DynamoDB)]
+    V --> D
+    H --> S[(S3)]
+    H -->|Código de acceso| M[Correo SES]
+    H -.->|Trabajo diferido| B[Workers]
+    T[Programación] --> B
+    B <--> D
+    B --> E[Kivly, Meta y SES]
+```
+
+**Práctica sin AWS.** Sigue una edición del evento ficticio `ABC123`:
+
+1. En [GameApi](../../template.yaml) busca `/v2/events/{eventId}/configuration`.
+   `GET` lee la configuración y `PATCH` la modifica. El token de Cognito
+   identifica al organizador; el backend comprueba que el evento le pertenece.
+2. En [operator_api](../../src/operator_api/lambda_function.py) sigue la ruta
+   hasta [event_update](../../src/operator_api/operator_api/event_update.py).
+   El identificador de la URL se usa como `gameId` en DynamoDB.
+3. Dos pestañas leen la revisión 7. Si la primera guarda, la segunda ya no
+   puede sobrescribirla con `If-Match: 7`. Debe volver a leer y comparar.
+
+**Resultado esperado:** sabes distinguir quién acepta la petición, quién
+decide si es válida y dónde se impide perder una actualización. Consulta el
+[contrato del organizador](../api/organizador.md) para construir el cuerpo.
+
+## Mapa de funciones
+
+La [plantilla SAM](../../template.yaml) define 13 funciones. Cada directorio de
 `src` es un paquete de despliegue; `layers/stand_common/python/stand_common`
 contiene el runtime y los módulos compartidos. La asignación, validación,
 puntuación y moderación ya no requieren llamadas síncronas entre Lambda.
@@ -21,7 +62,7 @@ puntuación y moderación ya no requieren llamadas síncronas entre Lambda.
 | `reward_worker` | Cierre, adjudicación, entrega y notificaciones. |
 | `catalog_maintenance` | Limpieza diaria de imágenes EMPAREJA2 sin referencia, con bloqueo y ventana de siete días. |
 
-## Límites de la API
+## Qué separa una operación de otra
 
 - **Organizador:** Cognito y comprobación de propietario. `GET /v2/events` y
   `GET /v2/events/{id}/participants` devuelven `items` y `nextCursor`. Usar
@@ -52,50 +93,13 @@ puntuación y moderación ya no requieren llamadas síncronas entre Lambda.
   y campos permitidos para recuperación. Los webhooks siguen en `/webhook/stripe`
   y `/webhook/instagram`; la firma se valida sobre el cuerpo original.
 
-## Añadir un juego
+## Límites y observación
 
-1. Crear `games/<juego>/plugin.py` y solo los módulos de mecánica necesarios.
-   Declarar un `Game` de `game_runtime/contracts.py` con versión, comandos
-   permitidos por identidad, evidencia y funciones de configuración, asignación,
-   validación, puntuación, moderación o proyección que correspondan.
-2. Registrarlo una vez en `game_runtime/registry.py`. `game_access.py` deriva
-   las familias. No añadir una Lambda, tabla o ruta para reutilizar una capacidad.
-   Un comando nuevo sí requiere definir su contrato y autorización.
-3. Añadir el adaptador frontend, recursos y pruebas de ambos contratos. Verificar
-   reanudación, repetición, aislamiento entre jugadores y límites de cierre.
-
-EMPAREJA2 y LETRAS tienen validadores propios; la interacción móvil de LETRAS
-no expone el validador del organizador. STACK y BASKET comprueban evidencias
-distintas. DRIVE y CROSS comparten `game_runtime/distance.py`. T1MER mantiene
-su criterio de puntuación, RULETA su giro e IMPOSTOR sus rondas y vistas
-privadas de rol y palabra. Un tipo o acción no registrado se rechaza.
-
-## Datos y consistencia
-
-- `events` contiene metadatos y configuración. `runtime` separa
-  contadores, último ID, códigos y registros de idempotencia. La reserva de
-  plaza, el código, la identidad y el participante se confirman juntos. El
-  contador exacto puede ser un punto de contención; no se fragmenta.
-- `players` conserva la partida y actualiza el GSI `leaderboard` junto con
-  el resultado. El top en vivo es **provisional**: una escritura reciente puede
-  faltar y la posición propia fuera del top puede ser `null`. T1MER ordena por
-  puntuación ascendente e ID; los intentos, por puntuación descendente, hora de
-  finalización e ID. `top_finish` utiliza una lectura consistente al terminar,
-  nunca el GSI. No se recalcula esa adjudicación con el ranking final.
-- `POST /v2/events/{id}/close` devuelve **202** con `operationId`. Consultar
-  `GET /v2/events/{id}/operations/{operationId}`: `pending`, `failed` (consultar
-  `retryScheduled`) o `completed`. Se bloquean nuevas altas e intentos, se espera
-  la ventana admitida y se lee la fuente consistente. `leaderboards` publica
-  el resultado por ciclo tras escribir páginas y posiciones con condiciones de
-  ciclo y revisión. Se pueden reanudar páginas; la clasificación aún se ordena en
-  memoria por evento. `completed` no confirma una entrega externa.
-- `awards` conserva unidades, asignaciones y referencias por participante.
-  Los premios propios se buscan por prefijo y lectura por lotes. `reward-tasks`
-  guarda el cálculo y las tareas; las entregas pendientes permanecen asociadas
-  a la unidad. `registrations` mantiene la resolución de identidad de Kivly.
-  Se intenta la invocación asíncrona tras confirmar la escritura. La recuperación
-  consulta `pending-work`, relee la fila consistente y comprueba el bloqueo temporal
-  antes de actuar. Una entrega incierta requiere conciliación, no reenvío.
+El [contador de plazas](02-datos.md) es exacto y no se fragmenta: muchas altas
+simultáneas pueden competir por la misma fila. La [clasificación al cierre](04-premios.md)
+se ordena en memoria por evento. Las páginas se pueden reanudar y solo se
+publican tras comprobar el ciclo y la revisión. El cliente no necesita
+recorrer todos los premios: se consultan por prefijo del jugador y por lotes.
 
 API Gateway mide tráfico y latencia por ruta; DynamoDB, capacidad y throttling.
 Los logs de petición registran ruta, `requestId`, duración, estado y conflicto.
@@ -105,4 +109,4 @@ En CloudWatch, espacio `Stand`, dimensiones `Stage` y `Worker`, revisar
 y `ResolutionFailed` de registro. Un error de negocio gestionado no implica
 un error Lambda. No inferir costes o capacidad reales de las pruebas locales.
 
-Para cambiar de versión, seguir la [guía de migración y reversión](MIGRATION_V2.md).
+Para cambiar de versión, seguir la [guía de migración y reversión](../operacion/MIGRATION_V2.md).

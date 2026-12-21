@@ -1,5 +1,11 @@
 # Integración con Instagram (Meta Unified Login)
 
+[Índice](../README.md) · [Organizador](../api/organizador.md) · [Participante](../api/participante.md) · [Webhooks](../api/servicios.md)
+
+**Tres pasos distintos:** el organizador conecta una cuenta, el participante
+vincula su identidad y el backend comprueba la condición de seguimiento.
+Conectar una cuenta no concede premios ni prueba que se haya enviado un DM.
+
 Integración ligera de Instagram para Playstand que permite a cada administrador conectar **una cuenta profesional de Instagram** (Business o Creator), exigir seguimiento verificado en reglas de premio (`STACK`, `BASKET`, `DRIVE`, `CROSS`) y consultar analíticas de crecimiento por evento.
 
 > **Alcance implementado**: conexión de cuenta, requisito opcional de seguimiento en premios, consulta de `is_user_follow_business` vía `ig.me` + webhook firmado y analíticas por evento (variación neta de la cuenta separada de participantes verificados). La compatibilidad real con la cuenta y los permisos de Meta requiere la validación de la sección 4. Meta Ads, campañas de marketing y enriquecimiento de CRM quedan fuera de esta fase.

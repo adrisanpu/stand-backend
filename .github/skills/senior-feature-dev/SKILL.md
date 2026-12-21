@@ -73,6 +73,6 @@ backward compatible and independently deployable when required.
 
 Inspect `template.yaml`, `samconfig.toml`, affected Lambda handlers and
 `layers/stand_common/` when relevant. PR CI runs `pytest tests/ -q`; a push to
-`dev` deploys the dev stack. Follow the Python, SAM and Kivly instructions,
+`dev` deploys the dev stack only with `STAND_V2_READY=true`. Follow the Python, SAM and Kivly instructions,
 preserve API compatibility and never perform a live integration mutation or
 deployment without authorization.

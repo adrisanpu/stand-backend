@@ -1,8 +1,15 @@
-# Kivly connection implementation
+# Kivly · Conexión de cuenta
+
+[Índice](../README.md) · [API del organizador](../api/organizador.md) · [Cliente del proveedor](../../layers/stand_common/python/stand_common/kivly.py)
+
+La conexión pertenece al organizador. La inscripción se resuelve por evento
+y cliente de Kivly; una adjudicación corresponde a una unidad de premio.
+Son tres operaciones independientes. Las rutas `/api/v1` de este documento
+son de Kivly, no de Stand.
 
 See [KIVLY_INTEGRATION.md](KIVLY_INTEGRATION.md) for the full registration contract
-and dev-only release scope. Account connection is shared, but club membership is
-required only for STACK. Connection success is not evidence of a customer
+and release considerations. Account connection is shared, but club membership is
+required only for STACK and CROSS when enabled. Connection success is not evidence of a customer
 registration or any reward/card delivery.
 
 ## External operations
@@ -16,16 +23,19 @@ registration or any reward/card delivery.
 | `GET /api/v1/integration/context` | Verify authorized business and owner scope |
 | `GET /api/v1/customers/` | Read-only checks and paginated identity resolution by email and phone |
 | `GET /api/v1/customers/{customer_id}` | Revalidate a confirmed identity without relying on its current email |
-| `POST /api/v1/customers/` | Create a consented, email-verified STACK participant only |
+| `POST /api/v1/customers/` | Create a customer for a consenting, email-verified participant in an eligible event |
 | `GET /api/v1/rewards/` | Read the active catalog for owner selection |
-| `POST /api/v1/rewards/` | Create an owner-requested reward from STACK prize settings |
+| `POST /api/v1/rewards/` | Create an owner-requested reward |
+| `GET /api/v1/rewards/{reward_id}` | Read a reward for editing |
+| `PUT /api/v1/rewards/{reward_id}` | Update a reward from the organizer's catalog |
+| `DELETE /api/v1/rewards/{reward_id}` | Delete an unused reward through inventory checks |
 | `GET /api/v1/redemptions/customer/{customer_id}` | Read redemption history, not an inventory of unredeemed awards |
-| `POST /api/v1/redemptions/rewards/earn` | Assign an earned STACK unit from the server-side outbox |
+| `POST /api/v1/redemptions/rewards/earn` | Assign an earned unit from the server-side outbox |
 
 Customer POST is never part of connect/status. It carries only `name`, `email`,
-`external_id`, `source: "stand"` and the required STACK `phone`. There are no
+`external_id`, `source: "stand"` and the required `phone`. There are no
 redemption, mark-used or Wallet-generation methods/routes. Reward creation is
-available only from the authenticated STACK owner prize panel and uses the
+available only from the authenticated owner prize panel and uses the
 connected credential's authorized location; it does not accept a location from
 the browser. The award flow uses `earn` only; uncertain writes are not
 automatically retried.
@@ -80,12 +90,11 @@ An uncertain account write keeps its new secret for reconciliation rather than
 deleting a secret that a successful-but-unacknowledged write might reference.
 Investigate `KivlyConnectionReconciliationRequired`; do not silently discard it.
 
-The account-management role can create/read/delete only this environment's
-Kivly secrets or parameters. The assignment and public roles can read them and
-get/put/update the registration table for their respective registration and
-completion-reward flows. Non-STACK public flows skip integration lookup entirely.
-The STACK delivery worker reads the same scoped connection and secrets, consumes
-FIFO jobs and updates durable awards. Its scheduled dispatcher recovers pending
+The organizer API manages credential references scoped to the environment.
+Registration uses the participant API and `kivly_registration_worker`.
+Games outside `KIVLY_GAMES` do not require club registration.
+The delivery worker reads the scoped connection and processes durable tasks
+and awards in DynamoDB, not a FIFO queue. With `EnableWorkers=true`, its schedule recovers pending
 work independently of player sessions. Pre-earn errors can retry safely;
 `sending` work interrupted after reservation requires reconciliation, not a
 second earn. The owner prize panel exposes delivery states, safe error codes,
@@ -105,11 +114,11 @@ reward-creation POST automatically.
 
 The business storefront origin is configured once in account `clubSettings.storefrontUrl`,
 not inferred from a customer or redemption response. Until that key is saved,
-each STACK program retains its own legacy URL; no game URL is promoted to the account.
-An explicitly saved empty string disables the link for all STACK games. Only HTTPS `*.kivly.store`
+each eligible program retains its own legacy URL; no game URL is promoted to the account.
+An explicitly saved empty string disables the link for all eligible games. Only HTTPS `*.kivly.store`
 origins are accepted. Public wallet links use the official `/add-to-wallet`
-page and verified customer/location membership; STAND never constructs Apple
-pass downloads or implements device push. No storefront URL should be saved
+page and verified customer/location membership; STAND does not construct Apple
+passes for Kivly or implement device push. No storefront URL should be saved
 with a real customer ID in its query.
 
 STACK can instead deliver a reward notification by email, exclusively per

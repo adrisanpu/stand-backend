@@ -1,10 +1,19 @@
-# Kivly: account connection and STACK registration
+# Kivly · Inscripción y premios
+
+[Índice](../README.md) · [Conexión](KIVLY_CONNECTION.md) · [API del participante](../api/participante.md)
+
+**Alcance actual.** [El registro de juegos](../../layers/stand_common/python/stand_common/game_access.py)
+deriva `KIVLY_GAMES` de los plugins de STACK y CROSS. La conexión y el
+consentimiento son comunes; los ejemplos detallados se centran en STACK.
+No generalices la [consulta de premios heredada](../../layers/stand_common/python/stand_common/kivly_rewards.py)
+a CROSS. Las observaciones históricas sobre el proveedor no certifican un
+entorno desplegado.
 
 ## Release scope
 
 ### Confirmed membership and duplicate participation
 
-There is no registration bypass or validation-off mode. For an enabled STACK
+There is no registration bypass or validation-off mode. For an enabled club
 integration, registration must resolve an active Kivly customer before the
 participant receives access. Legacy `pending-reconciliation` memberships remain
 blocked; removing the bypass does not automatically repair historical data.
@@ -49,15 +58,13 @@ The resolver accepts that returned profile only when it is active and both
 normalized contacts match, then reads it back by ID before granting membership.
 This is evidence for that one probe, not a general Kivly deduplication guarantee.
 
-The organizer connects Kivly once for the entire account. **Only STACK** uses
-that connection to require club registration in this release. EMPAREJA2, T1MER,
-RULET4 and other non-STACK games do not request club consent or call Kivly in
-their public registration, session or gameplay flows, even when old game data
-contains a Kivly flag.
+The organizer connects Kivly once for the entire account. **STACK and CROSS**
+use that connection for club registration. Other games, including RULETA,
+do not require club consent even when old game data contains a Kivly flag.
 
 The general form policy is independent of Kivly: full name (`username`) and
 mandatory verified email in every game. Phone is configurable by default, but an
-active Kivly account connection forces enabled, required phone for STACK, including
+active Kivly club registration forces enabled, required phone for STACK and CROSS, including
 games configured before the connection was activated. Public/form-editor
 `participantFields.phone` is `{"enabled":true,"required":true}` while active;
 explicit field saves cannot weaken it (`KivlyPhoneRequired`, HTTP 400).
@@ -65,8 +72,7 @@ Legacy disabled/optional contact settings resolve to mandatory contacts; writes
 cannot disable them. Registration starts with email, then missing identity/details
 and consent, before verification. Optional address, company, sex, birth date and
 legacy job title are game-configured profile fields, not Kivly customer attributes.
-The existing public join support remains EMPAREJA2, T1MER, STACK and RULET4;
-this feature does not introduce new game-specific join implementations.
+Web enrollment is shared by all registered games.
 
 STACK supports textual rules combining existing Kivly rewards and game-local
 STAND prizes. Earned STAND units have individual collection QRs; Kivly units are
@@ -145,7 +151,7 @@ A connected response contains only the location authorized by the credential:
 GET verifies the saved credentials using token/context and a read-only customer
 listing. A connection failure returns an error, never a misleading disconnected
 success. `clubSettings` can be null on older connections; those do not activate
-STACK club registration. No secret ARN, credentials, owner ID or token is returned.
+club registration. No secret ARN, credentials, owner ID or token is returned.
 Generic `/v2/user` responses also omit the private connection.
 
 ### Connect/reconnect: `PUT /v2/kivly`
@@ -155,7 +161,7 @@ Generic `/v2/user` responses also omit the private connection.
 ```
 
 This authenticates and verifies scoped read access, creates a private Secrets
-Manager entry, and atomically saves its reference on the organizer. It does not
+Manager entry or SSM parameter, and saves its reference on the organizer. It does not
 create or modify any Kivly customer. New connections initialize club name from
 the authorized location and legal URLs to
 `https://playstand.app/pages/privacy-es.html` and
@@ -183,13 +189,13 @@ without embedded credentials. `example.com` or its subdomains are demo settings
 and leave registration disabled; they must not be used as real legal details.
 Saving this object does not replace credentials. Success is `{"ok":true}`.
 No connection returns HTTP 409 `KivlyConnectionRequired`. There is no per-game
-enable switch. The scope remains STACK even though details are account-wide.
+enable switch. The scope is `KIVLY_GAMES` even though details are account-wide.
 
 `clubSettings` also accepts optional `storefrontUrl: string`. Save only an HTTPS
 `*.kivly.store` origin (maximum 300 characters), without credentials, path, query,
 fragment or nonstandard port; a trailing slash is normalized away.
 GET returns the saved key inside `connection.clubSettings`. It is shared by all
-STACK games and overrides their legacy program URLs. Omitting it preserves an
+eligible games and overrides their legacy program URLs. Omitting it preserves an
 already saved shared value; `""` explicitly disables all wallet links rather than
 restoring game fallbacks. Until the key has ever been saved, use the individual
 game's legacy URL. No old URL is automatically selected for the account.
@@ -200,16 +206,17 @@ remain the inputs to consent versioning.
 ### Disconnect: `DELETE /v2/kivly`
 
 Returns `{"ok":true}` (idempotent if already disconnected), optionally with the
-cleanup warning above. It removes the account reference and schedules secret
-deletion with a seven-day recovery window. It does not delete Kivly customers,
-STAND players, consent records or creation intents. STACK stops requiring club
+cleanup warning above. It removes the account reference and requests deletion:
+Secrets Manager has a seven-day recovery window; SSM uses `delete_parameter`.
+It does not delete Kivly customers,
+STAND players, consent records or creation intents. Eligible games stop requiring club
 membership once the disconnect is read. Concurrent account writes fail with
 HTTP 409 `KivlyConnectionChanged`; reload before retrying.
 
 ## Public registration contract
 
 `GET /v2/public/events/ABC123` returns public event information. Only an active
-STACK integration adds:
+club integration on STACK or CROSS adds:
 
 ```json
 {
@@ -223,9 +230,9 @@ STACK integration adds:
 ```
 
 Missing connection, missing club details, demo-disabled settings and all
-non-STACK games omit `loyalty`; do not show club consent in those cases.
+games outside `KIVLY_GAMES` omit `loyalty`; do not show club consent in those cases.
 Public field metadata always resolves email to `{"required":true}`. Phone is
-`{"required":true,"enabled":true}` for active STACK Kivly or enabled prize-email
+`{"required":true,"enabled":true}` for active club registration or enabled prize-email
 notifications; otherwise it respects explicit settings and defaults off/optional.
 Address, company, sex and birthDate expose boolean `enabled` and `required`
 (legacy enabled-only entries default `required:false`). Legacy `jobTitle` and
@@ -265,7 +272,7 @@ are ignored. Missing optional fields alone do not force returning participants
 to repeat details; existing profile values and gameplay progress are preserved.
 These fields are available only in authenticated administrative responses/exports,
 not rankings, assignment responses or Kivly customer writes.
-`consent: true` is the general STAND consent. For enabled STACK club registration,
+`consent: true` is the general STAND consent. For enabled club registration,
 the participant must additionally agree to the displayed club legal details;
 only then send their exact `loyaltyConsentVersion`. Missing/stale club consent
 returns HTTP 400 `KivlyConsentRequired` before email or customer creation.
@@ -300,8 +307,8 @@ Changed legal details invalidate an old challenge; request another one with fres
 consent. Invalid/expired codes, missing consent and failed Kivly membership do
 not issue a player session.
 
-The successful response remains the existing PlayerResponse:
-`{ok:true,gameId,gameType,playerToken,assignment,prizes}`. An initial STACK
+The successful session response contains
+`{ok:true,gameId,gameType,playerToken,assignment,alreadyJoined}`. An initial STACK
 assignment has no started attempt (`assignment.attempt: null`). Persist the
 returned player token, not email/code/credentials. Send the token only in
 `Authorization: Bearer <playerToken>` for `/me` requests. Repeating a valid confirmation
@@ -312,10 +319,10 @@ The private membership stores its valid Kivly phone when returned, never a
 substitute from the form. Missing Kivly phone is logged by safe code only;
 registration remains possible but email delivery reports `KivlyPhoneRequired`.
 
-STACK session/access recovery and gameplay check membership against the current
+Eligible session/access recovery and gameplay check membership against the current
 location/consent version. HTTP 403 `KivlyMembershipRequired` means discard the
 saved session and restart registration. These checks never contact Kivly for
-non-STACK games. A failed organizer connection-status read does not affect
+games outside `KIVLY_GAMES`. A failed organizer connection-status read does not affect
 unrelated game-rule saves.
 
 ## Durable creation and failure handling
@@ -376,8 +383,11 @@ network failures. Existing email rate limits, expiry and attempt caps still appl
 ## STACK prize rules, delivery and Wallet
 
 The owner-only `GET /v2/events/{id}/kivly/rewards` lists the connected
+location's rewards or reads a single reward with `rewardId`. `PUT` updates a
+reward with that ID. See [organizer API](../api/organizador.md) for the fields.
+Without a filter, the list contains the connected
 location's active rewards. `POST /v2/events/{id}/kivly/rewards` creates a Kivly reward
-for an owned STACK game through the organizer's saved connection; the browser
+for an owned STACK or CROSS game through the organizer's saved connection; the browser
 never supplies credentials or a location:
 
 ```json
@@ -521,16 +531,16 @@ finish. Assignment/delivery remains asynchronous and recoverable afterwards.
 Reactivation during calculation returns `409 GameClosing`;
 afterwards it preserves consumed attempts, scores, stock and prior awards.
 Later closures may reward new winners, never re-award the same prize to
-the same participant. Raffles are still manual. Deletion archives inactive
-events and keeps queued deliveries, metadata and prize claims.
-Owner game reads and public result/collection reads remain available after
-STACK closure and archival; new registrations/starts do not.
+the same participant. Raffles are still manual. Archiving an inactive
+event preserves its data but can pause queued deliveries. Unarchiving is
+not reopening. Explicit permanent deletion is a separate operation; see
+[event lifecycle](../practicas/04-premios.md).
 
 `awards` stores units and allocations; `reward-tasks` stores grant jobs.
 After the finish transaction commits, the runtime hands the grant job to
 `reward_worker` via async invoke (`InvocationType=Event`). Kivly unit awards are likewise
 handed over immediately after allocation, without waiting for the scheduler.
-Invoke failures are logged and leave the durable outbox pending; a one-minute
+Invoke failures leave the durable outbox pending; with `EnableWorkers=true`, a one-minute
 schedule re-invokes due work (Lambda retries are disabled to avoid duplicates).
 Producers need `REWARD_WORKER_FUNCTION` and `lambda:InvokeFunction` permission. Duplicate
 invocations remain
@@ -642,8 +652,8 @@ Kivly earn. New awards are delivered without a browser request.
 
 Automated tests use stateful DynamoDB fakes, fake SES/Lambda invocation and mocked
 Kivly HTTP transport. They cover verified registration, consent binding, required
-STACK phone and optional phone elsewhere, existing-customer reuse, concurrent claims, uncertain POST recovery,
-connection changes, and non-STACK isolation. They do **not** prove current live
+club phone requirements, existing-customer reuse, concurrent claims, uncertain POST recovery,
+connection changes, and isolation of unrelated games. They do **not** prove current live
 Kivly response schemas, business permissions, customer creation or card delivery.
 No live write or credential-based probe is part of packaging.
 

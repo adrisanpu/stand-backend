@@ -15,6 +15,6 @@ applyTo: "template.yaml,infra/**/*.yaml,infra/**/*.yml,samconfig.toml"
   with existing routes.
 - Match existing `StandProd<Component>Fn<Action>` logical IDs,
   `stand-${Environment}-<component>-fn-<action>` function names and Globals.
-  Refer to `docs/DEV_ENVIRONMENT.md` and `samconfig.toml` for deployment.
+  Refer to `docs/operacion/DEV_ENVIRONMENT.md` and `samconfig.toml` for deployment.
 - Explain compatibility, migration, cost, rollback, and IAM effects in the plan
   when relevant. Never deploy without explicit approval.

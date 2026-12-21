@@ -1,4 +1,10 @@
-# Participant email sender setup (manual)
+# Correo · Verificación y avisos de premios
+
+[Índice](../README.md) · [API del participante](../api/participante.md) · [Identidad SES](../../infra/email-sender.yaml)
+
+El código de acceso acredita el correo; el aviso de premio comunica una
+adjudicación. Los dos usan SES, pero los envían funciones distintas y no
+comparten límites de aplicación. Un correo aceptado no acredita un canje.
 
 The participant email-code provider is Amazon SES in **us-east-1**, sending from
 **contact@playstand.app** in dev and **no-reply@playstand.app** in prod.
@@ -133,9 +139,8 @@ does not remove sandbox recipient restrictions or establish the cause of an
 existing `AccessDenied` error. The backend constructs the IAM
 identity ARN for us-east-1 in its own AWS account; no cross-account sending
 authorization is configured. Only the dedicated public Lambda role receives
-`ses:SendEmail`, limited to that identity and `ses:FromAddress`. Assignment has
-table permissions but cannot send mail. The existing game managed policy is
-reused on these roles to preserve all prior game/session behavior.
+`ses:SendEmail`, limited to that identity and `ses:FromAddress`. In v2,
+`participant_api` handles both verification and enrollment.
 
 ### Prize notification emails across games
 
@@ -148,7 +153,6 @@ addresses must be verified before sending. The worker receives
 no QR/image service receives participant phone numbers. Its pinned
 `qrcode`/`pypng` requirements are installed by SAM build and by the test
 requirements.
-Assignment Lambdas still cannot send email.
 
 For an explicitly approved recovery/test, `reward_email.build_message` also
 accepts keyword-only `club_name`, `wallet_url` and `logo_png`. Providing a club
@@ -178,7 +182,7 @@ Keep production disabled until the controlled flow is accepted.
 Select Email in a STACK game's prize settings after enabling the environment.
 New attempts use that channel; existing attempts/awards retain their previous
 channel. Name and verified email are always required. Phone defaults off but
-becomes enabled and required while STACK Kivly or `prizeNotification.email` is
+becomes enabled and required while club registration (STACK/CROSS) or `prizeNotification.email` is
 active, including activation after setup. Explicit conflicting field saves return
 `KivlyPhoneRequired` or `PrizeEmailPhoneRequired` (HTTP 400). Public and form-editor
 metadata reflect this override; frontend clients must re-fetch after activation.
@@ -243,14 +247,14 @@ purpose-separated derived key rather than a second committed secret.
    the same participant without another slot or attempt; it must not authorize
    another registration.
    Do not record OTPs, raw email addresses or participant tokens in logs.
-4. Regression-check existing participant sessions, Web assignment and
-   no-email forms. Check stack changesets for unexpected replacements and
+4. Regression-check existing participant sessions, web enrollment and
+   mandatory verification. Check stack changesets for unexpected replacements and
    confirm prod tables are untouched by dev.
 5. Coordinate a release window before deploying production backend **before**
-   the matching UI. Email-enabled `/join` now requires a challenge/code, so old
+   the matching UI. `POST /v2/public/events/{eventId}/sessions` requires a challenge/code, so old
    forms are not compatible: pause those campaigns, release/refresh the UI and
    cached clients, then reopen after a smoke test. Keep existing valid sessions
-   and no-email flows available. Do not bypass verification to
+   available. Do not bypass verification to
    accommodate stale clients. A rollback also requires coordinated backend/UI
    versions, not an unreviewed reopening of unverified email recovery.
 

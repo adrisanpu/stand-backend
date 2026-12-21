@@ -14,7 +14,7 @@ metadata:
 This workflow is adapted from Meta's
 [api-integration skill](https://github.com/meta/agentic-tools/tree/41b678302f4296afcbe5069010b8267f85949d05/plugins/devtools/skills/api-integration).
 See [LICENSE](LICENSE). For PyCharm setup, see
-[docs/COPILOT.md](../../../docs/COPILOT.md#meta-api-integration).
+[docs/modelos/COPILOT.md](../../../docs/modelos/COPILOT.md#meta-api-integration).
 
 ## Prerequisites and safeguards
 
