@@ -20,10 +20,10 @@ from stand_common.game_runtime.registry import GAMES
 from stand_common.utils import normalize_email
 
 KEYS = {
-    "events-v2": ("gameId",), "players-v2": ("gameId", "playerId"),
-    "awards-v2": ("gameId", "id"), "reward-tasks-v2": ("gameId", "id"),
-    "runtime-v2": ("gameId", "key"), "leaderboards-v2": ("gameId", "key"),
-    "registrations-v2": ("id",), "email-verification-table": ("id",),
+    "events": ("gameId",), "players": ("gameId", "playerId"),
+    "awards": ("gameId", "id"), "reward-tasks": ("gameId", "id"),
+    "runtime": ("gameId", "key"), "leaderboards": ("gameId", "key"),
+    "registrations": ("id",), "email-verification-table": ("id",),
 }
 RENAMES = {
     "stackPrizeProgram": "rewardProgram", "stackPrizeStock": "rewardStock",
@@ -51,7 +51,7 @@ def project_event(game, players, secret):
     if game.get("deletedAt"):
         if players:
             raise ValueError(f"Deleted event has participants: {gid}")
-        yield "events-v2", game
+        yield "events", game
         return
     kind = game["gameType"]
     if kind not in GAMES or game.get("deletionStartedAt"):
@@ -68,7 +68,7 @@ def project_event(game, players, secret):
     meta.setdefault("configRevision", 0)
     meta.setdefault("gameVersion", GAMES[kind].version)
     for row in event_runtime.migration_rows(game, players):
-        yield "runtime-v2", row
+        yield "runtime", row
     identities = set()
     for player in players:
         email = normalize_email(player.get("email") or "")
@@ -81,21 +81,21 @@ def project_event(game, players, secret):
             if not client_index.has_verified_email(player):
                 mapping["lookupOnly"] = True
             yield "email-verification-table", mapping
-        yield "players-v2", {"gameVersion": meta["gameVersion"], **player, **leaderboard.index_fields(kind, player)}
+        yield "players", {"gameVersion": meta["gameVersion"], **player, **leaderboard.index_fields(kind, player)}
     if (kind in RANKING_GAMES and game.get("isActive") is False
             and meta.get("lifecycleState") != "closing" and meta.get("rewardState") != "closing"):
         cycle = meta.setdefault("closeCycle", "import-v1")
         rows = leaderboard.ranked(kind, players, meta.get("closingStartedAt"))
         prefix = f"{cycle}#import"
         for key, page, positions in leaderboard.snapshot_pages(prefix, rows):
-            yield "leaderboards-v2", {"gameId": gid, "key": key, "results": page}
+            yield "leaderboards", {"gameId": gid, "key": key, "results": page}
             for position in positions:
-                yield "leaderboards-v2", {"gameId": gid, **position}
-        yield "leaderboards-v2", {
+                yield "leaderboards", {"gameId": gid, **position}
+        yield "leaderboards", {
             "gameId": gid, "key": cycle, "prefix": prefix, "count": len(rows),
             "finalizedAt": meta.get("closedAt") or meta.get("updatedAt") or meta.get("closingStartedAt"),
         }
-    yield "events-v2", meta
+    yield "events", meta
 
 
 def validate_recipients(table, row):
@@ -127,7 +127,7 @@ def projections(table, secret):
         yield from project_event(game, players, secret)
     for player in pages(table("gameplayer-table")):
         if player["gameId"] not in game_ids:
-            yield "players-v2", player
+            yield "players", player
     for row in pages(table("stack-prizes")):
         gid = row["gameId"]
         game = table("game-table").get_item(Key={"gameId": gid}, ConsistentRead=True).get("Item")
@@ -146,13 +146,13 @@ def projections(table, secret):
                 raise ValueError(f"Inventory mismatch: {gid}")
         awards, tasks = reward_data.split_reward(row)
         for award in awards:
-            yield "awards-v2", award
+            yield "awards", award
         for task in tasks:
-            yield "reward-tasks-v2", task
+            yield "reward-tasks", task
     for row in pages(table("kivly-registration-table")):
         if row.get("uncertain"):
             raise ValueError("Reconcile uncertain Kivly requests before import")
-        yield "registrations-v2", reward_data.index_registration(row)
+        yield "registrations", reward_data.index_registration(row)
 
 
 def same_item(left, right):
