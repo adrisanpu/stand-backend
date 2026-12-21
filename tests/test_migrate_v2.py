@@ -13,16 +13,13 @@ SECRET = "migration-test-only-not-a-real-secret"
 GID = "ABC123"
 
 
-def test_legacy_tables_are_retained_in_production():
+def test_legacy_tables_are_not_managed_by_v2_template():
     template = (Path(__file__).resolve().parents[1] / "template.yaml").read_text(encoding="utf-8")
-    assert 'LegacyTablesRequired: !Equals [!Ref Environment, prod]' in template
     for logical_id in (
         "StandProdGameTable", "StandProdGameplayerTable",
         "StandStackPrizesTable", "StandKivlyRegistrationTable",
     ):
-        block = re.split(r"\n  (?=\S)", template.split(f"  {logical_id}:\n", 1)[1], maxsplit=1)[0]
-        assert "Condition: LegacyTablesRequired" in block
-        assert "DeletionPolicy: Retain" in block
+        assert not re.search(rf"(?m)^  {logical_id}:", template)
 
 
 @pytest.fixture
