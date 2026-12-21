@@ -288,7 +288,7 @@ and SAM route/environment changes together.
 
 ## Data model: game-table `type` column
 
-The v2 events and players tables (`stand-{env}-events-v2` and `stand-{env}-players-v2`) use a generic **`type`** attribute (DynamoDB Map) for game-type-specific configuration. This avoids adding a new top-level column for each new game type.
+The v2 events and players tables (`stand-{env}-events` and `stand-{env}-players`) use a generic **`type`** attribute (DynamoDB Map) for game-type-specific configuration. This avoids adding a new top-level column for each new game type.
 
 - **Structure:** `type.<GAME_TYPE>` where `GAME_TYPE` is the same value as `gameType` in uppercase (e.g. `EMPAREJA2`).
 - **Usage:** Use the helpers from `stand_common.utils`: `get_game_type_blob(game_item, "EMPAREJA2")` to read and `set_game_type_blob(games_table, game_id, "EMPAREJA2", {...}, updated_at=...)` to write. New game types that need type-specific blobs should follow the same pattern and reuse the `type` column instead of defining new top-level attributes.

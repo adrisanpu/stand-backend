@@ -13,8 +13,8 @@ from stand_common import rewards as stack_prizes, game_lifecycle
 from stand_common.game_access import ATTEMPT_GAMES
 
 # ============ ENV VARS ============
-GAMES_TABLE = os.environ.get("GAMES_TABLE", "stand-prod-events-v2")
-GAMEPLAYER_TABLE = os.environ.get("GAMEPLAYER_TABLE", "stand-prod-players-v2")
+GAMES_TABLE = os.environ.get("GAMES_TABLE", "stand-prod-events")
+GAMEPLAYER_TABLE = os.environ.get("GAMEPLAYER_TABLE", "stand-prod-players")
 # =================================
 
 dynamo_r = boto3.resource("dynamodb")

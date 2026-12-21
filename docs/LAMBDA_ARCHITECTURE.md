@@ -72,11 +72,11 @@ privadas de rol y palabra. Un tipo o acción no registrado se rechaza.
 
 ## Datos y consistencia
 
-- `events-v2` contiene metadatos y configuración. `runtime-v2` separa
+- `events` contiene metadatos y configuración. `runtime` separa
   contadores, último ID, códigos y registros de idempotencia. La reserva de
   plaza, el código, la identidad y el participante se confirman juntos. El
   contador exacto puede ser un punto de contención; no se fragmenta.
-- `players-v2` conserva la partida y actualiza el GSI `leaderboard` junto con
+- `players` conserva la partida y actualiza el GSI `leaderboard` junto con
   el resultado. El top en vivo es **provisional**: una escritura reciente puede
   faltar y la posición propia fuera del top puede ser `null`. T1MER ordena por
   puntuación ascendente e ID; los intentos, por puntuación descendente, hora de
@@ -85,14 +85,14 @@ privadas de rol y palabra. Un tipo o acción no registrado se rechaza.
 - `POST /v2/events/{id}/close` devuelve **202** con `operationId`. Consultar
   `GET /v2/events/{id}/operations/{operationId}`: `pending`, `failed` (consultar
   `retryScheduled`) o `completed`. Se bloquean nuevas altas e intentos, se espera
-  la ventana admitida y se lee la fuente consistente. `leaderboards-v2` publica
+  la ventana admitida y se lee la fuente consistente. `leaderboards` publica
   el resultado por ciclo tras escribir páginas y posiciones con condiciones de
   ciclo y revisión. Se pueden reanudar páginas; la clasificación aún se ordena en
   memoria por evento. `completed` no confirma una entrega externa.
-- `awards-v2` conserva unidades, asignaciones y referencias por participante.
-  Los premios propios se buscan por prefijo y lectura por lotes. `reward-tasks-v2`
+- `awards` conserva unidades, asignaciones y referencias por participante.
+  Los premios propios se buscan por prefijo y lectura por lotes. `reward-tasks`
   guarda el cálculo y las tareas; las entregas pendientes permanecen asociadas
-  a la unidad. `registrations-v2` mantiene la resolución de identidad de Kivly.
+  a la unidad. `registrations` mantiene la resolución de identidad de Kivly.
   Se intenta la invocación asíncrona tras confirmar la escritura. La recuperación
   consulta `pending-work`, relee la fila consistente y comprueba el bloqueo temporal
   antes de actuar. Una entrega incierta requiere conciliación, no reenvío.

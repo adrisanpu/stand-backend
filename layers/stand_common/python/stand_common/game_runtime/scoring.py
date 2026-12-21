@@ -14,8 +14,8 @@ from stand_common.games.t1mer import scoring as t1mer
 from stand_common.games.stack.rules import response_status as stack_response_status, get_ranking as stack_ranking
 
 # ===== ENV =====
-GAMES_TABLE = os.environ.get("GAMES_TABLE", "stand-prod-events-v2")
-GAMEPLAYER_TABLE = os.environ.get("GAMEPLAYER_TABLE", "stand-prod-players-v2")
+GAMES_TABLE = os.environ.get("GAMES_TABLE", "stand-prod-events")
+GAMEPLAYER_TABLE = os.environ.get("GAMEPLAYER_TABLE", "stand-prod-players")
 USER_MEDIA_BUCKET = os.environ.get("USER_MEDIA_BUCKET", "")
 # ==============
 

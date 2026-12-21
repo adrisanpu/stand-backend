@@ -10,8 +10,8 @@ from stand_common.utils import (
     _iso_now, _resp, get_game_type_blob, set_game_type_blob,
 )
 
-GAMES_TABLE = os.environ.get("GAMES_TABLE", "stand-prod-events-v2")
-GAMEPLAYER_TABLE = os.environ.get("GAMEPLAYER_TABLE", "stand-prod-players-v2")
+GAMES_TABLE = os.environ.get("GAMES_TABLE", "stand-prod-events")
+GAMEPLAYER_TABLE = os.environ.get("GAMEPLAYER_TABLE", "stand-prod-players")
 USER_MEDIA_BUCKET = os.environ.get("USER_MEDIA_BUCKET", "")
 
 dynamo_r = boto3.resource("dynamodb")

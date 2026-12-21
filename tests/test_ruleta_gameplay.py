@@ -38,7 +38,7 @@ class ConditionalFailure(Exception):
 
 
 class ResultTable:
-    name = "stand-prod-players-v2"
+    name = "stand-prod-players"
 
     def __init__(self, player=None):
         self.player = deepcopy(player or PLAYER)
@@ -97,7 +97,7 @@ class _FakeUsersTable:
 
 
 class _FakePlayerTable:
-    name = "stand-prod-players-v2"
+    name = "stand-prod-players"
 
     def __init__(self, db):
         self.db = db
@@ -164,9 +164,9 @@ def test_nonconditional_storage_error_is_propagated(monkeypatch):
 
 
 def _install_prize_mocks(monkeypatch, db, *, fail_once_with=None):
-    monkeypatch.setenv("GAMES_TABLE", "stand-prod-events-v2")
+    monkeypatch.setenv("GAMES_TABLE", "stand-prod-events")
     monkeypatch.setenv("USERS_TABLE", "stand-prod-users-table")
-    monkeypatch.setenv("GAMEPLAYER_TABLE", "stand-prod-players-v2")
+    monkeypatch.setenv("GAMEPLAYER_TABLE", "stand-prod-players")
     monkeypatch.setenv("AWARDS_TABLE", "stand-prod-stack-prizes-table")
     monkeypatch.setattr(roulette.prize_inventory, "enabled", lambda: False)
     monkeypatch.setattr(roulette.stack_prizes, "award_records", lambda _d, _gid: list(db.awards.values()))
