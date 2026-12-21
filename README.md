@@ -6,6 +6,8 @@ Lambda en **Python 3.13**, separada del
 [frontend](https://github.com/adrisanpu/stand-frontend) y la
 [web comercial](https://github.com/adrisanpu/stand-website).
 
+**[Documentación del backend](docs/README.md)** · [Prácticas de arquitectura y datos](docs/practicas/01-arquitectura.md) · [Referencia de API](docs/api/README.md) · [Guías para modelos](docs/modelos/README.md)
+
 ## Arquitectura
 
 ```mermaid
@@ -21,9 +23,9 @@ Las funciones comparten utilidades en `layers/stand_common/`. La plataforma
 valida la sesión y guarda resultados y estados de premios; las escenas de los juegos desacoplados no reciben tokens
 ni acceden directamente a la API.
 
-El [mapa de las 13 Lambda](docs/LAMBDA_ARCHITECTURE.md) detalla los módulos de
+El [mapa de las 13 Lambda](docs/practicas/01-arquitectura.md) detalla los módulos de
 administración y móvil, el registro de juegos y la recuperación de trabajos.
-Para sustituir v1, seguir la [guía de migración y reversión](docs/MIGRATION_V2.md)
+Para sustituir v1, seguir la [guía de migración y reversión](docs/operacion/MIGRATION_V2.md)
 antes de publicar backend o frontend.
 
 ### CROSS · API v2
@@ -93,12 +95,12 @@ de Actions `STAND_V2_READY` vale `true`.
 
 ## Guías
 
-- [Entorno de desarrollo y despliegue](docs/DEV_ENVIRONMENT.md)
-- [Flujo de trabajo y ramas](docs/DEVELOPMENT_WORKFLOW.md)
-- [Configuración del correo](docs/EMAIL_SETUP.md)
-- [Integración con Instagram](docs/INSTAGRAM_INTEGRATION.md)
-- [Integración Kivly](docs/KIVLY_INTEGRATION.md)
-- [BASKET](docs/BASKET.md)
+- [Entorno de desarrollo y despliegue](docs/operacion/DEV_ENVIRONMENT.md)
+- [Flujo de trabajo y ramas](docs/operacion/DEVELOPMENT_WORKFLOW.md)
+- [Configuración del correo](docs/integraciones/EMAIL_SETUP.md)
+- [Integración con Instagram](docs/integraciones/INSTAGRAM_INTEGRATION.md)
+- [Integración Kivly](docs/integraciones/KIVLY_INTEGRATION.md)
+- [BASKET](docs/practicas/BASKET.md)
 - [Referencia histórica de contratos y migraciones](PROJECT_REFERENCE.md):
   conserva información detallada anterior, que puede estar desactualizada.
 

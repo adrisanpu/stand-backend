@@ -1,4 +1,11 @@
-# Development workflow and CI/CD
+# Desarrollo, ramas y publicación
+
+[Índice](../README.md) · [Workflow del backend](../../.github/workflows/ci.yml)
+
+Las PR hacia `dev` o `main` ejecutan pruebas. El despliegue automático del
+backend solo se activa con un push a `dev` y `STAND_V2_READY=true`.
+Los permisos de fusión y las conexiones de Amplify son ajustes remotos:
+compruébalos antes de publicar. Producción requiere autorización independiente.
 
 How to develop Stand across the three repos, what GitHub Actions does, and how GitHub Copilot should fit in.
 
@@ -12,7 +19,7 @@ Related: [DEV_ENVIRONMENT.md](DEV_ENVIRONMENT.md) (AWS setup), [stand-frontend n
 | stand-frontend | `main` | `dev` | Amplify (`playstand.app`) |
 | stand-website | `main` | — (work on `main` or add `dev` later) | Amplify on `main` |
 
-All three repos: **squash merge only** (GitHub Free — repo-level setting). Re-apply with [`scripts/apply-squash-merge-settings.ps1`](../scripts/apply-squash-merge-settings.ps1) if needed.
+Preferred policy: **squash merge only** (repo-level setting). See [`scripts/apply-squash-merge-settings.ps1`](../../scripts/apply-squash-merge-settings.ps1).
 
 ## End-to-end flow
 
@@ -61,7 +68,7 @@ Open a PR **into `dev`** (backend and frontend). CI runs automatically:
 | stand-frontend | `.github/workflows/ci.yml` | `build` — `tsc`, Vite, tests and lint |
 | stand-website | `.github/workflows/ci.yml` | `build` — Vite |
 
-Fix failures, then **squash merge** (only option enabled).
+Fix failures before merging. Follow the repository's squash policy.
 
 ### 3. After merge to `dev`
 
@@ -92,7 +99,7 @@ For a new game or API contract:
 
 ## GitHub Copilot in PyCharm
 
-See [COPILOT.md](COPILOT.md) for the configuration layout, feature workflow and
+See [COPILOT.md](../modelos/COPILOT.md) for the configuration layout, feature workflow and
 how to check discovery in PyCharm.
 
 For non-trivial changes, inspect first, clarify consequential ambiguity, present
@@ -106,10 +113,10 @@ follow the branch flow above, run relevant checks and wait for CI. Do not commit
 secrets or confuse game ID and type casing.
 
 
-## One-time infrastructure (already done if CI is green)
+## One-time infrastructure
 
-- OIDC stack: [`infra/github-actions-oidc.yaml`](../infra/github-actions-oidc.yaml) → [`scripts/setup-github-oidc.ps1`](../scripts/setup-github-oidc.ps1)
+- OIDC stack: [`infra/github-actions-oidc.yaml`](../../infra/github-actions-oidc.yaml) → [`scripts/setup-github-oidc.ps1`](../../scripts/setup-github-oidc.ps1)
 - GitHub secret `AWS_ROLE_ARN_DEV` on `adrisanpu/stand-backend`
-- Squash-only merge: [`scripts/apply-squash-merge-settings.ps1`](../scripts/apply-squash-merge-settings.ps1)
+- Squash-only merge: [`scripts/apply-squash-merge-settings.ps1`](../../scripts/apply-squash-merge-settings.ps1)
 
 Details: [DEV_ENVIRONMENT.md § CI/CD](DEV_ENVIRONMENT.md#cicd).

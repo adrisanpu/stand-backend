@@ -1,4 +1,11 @@
-# GitHub Copilot in PyCharm
+# GitHub Copilot en PyCharm
+
+[Índice de tareas](README.md) · [Documentación técnica](../README.md)
+
+La configuración versionada está en [`.github`](../../.github).
+El índice orienta la búsqueda; no activa skills ni instala complementos.
+Para un cambio concreto, abre el repositorio correcto y comprueba en el IDE
+qué instrucciones se han cargado.
 
 `playstand` contains three independent repositories: `stand-backend`,
 `stand-frontend` and `stand-website`. Each owns its own versioned Copilot

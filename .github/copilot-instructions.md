@@ -10,9 +10,9 @@ as the source of truth for Kivly Public API operations and schemas. Use
 to check the bundled contract; do not invent endpoints, fields, scopes, monetary
 units, response envelopes, or retry and idempotency behavior.
 
-For this application's connection, registration, and STACK rewards behavior,
-also follow [`docs/KIVLY_CONNECTION.md`](../docs/KIVLY_CONNECTION.md),
-[`docs/KIVLY_INTEGRATION.md`](../docs/KIVLY_INTEGRATION.md), and existing
+For this application's connection, registration, and reward behavior,
+also follow [Kivly connection](../docs/integraciones/KIVLY_CONNECTION.md),
+[Kivly integration](../docs/integraciones/KIVLY_INTEGRATION.md), and existing
 `stand_common.kivly` patterns. Keep internal API behavior consistent with
 those documents while validating upstream assumptions against the supplied
 Kivly package.
@@ -36,8 +36,10 @@ skill's privacy and approval safeguards and never guess tool results.
 - Follow `.github/instructions/` for Lambda and SAM changes. Check the actual
   implementation before relying on old documentation or assuming an API.
 - PR CI runs `pytest tests/ -q`. A push to `dev` builds and deploys the dev
-  stack. Production deployment is manual; never deploy without explicit approval.
-- See `docs/COPILOT.md` for the workspace setup and discovery limitations.
+  stack only if `STAND_V2_READY=true`. Production deployment is manual; never
+  deploy without explicit approval.
+- Use the [task index](../docs/modelos/README.md) for topic-specific sources and
+  tests. See [Copilot setup](../docs/modelos/COPILOT.md) for discovery limitations.
 
 # Feature development
 

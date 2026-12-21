@@ -1,4 +1,11 @@
-# Dev environment setup
+# Entorno de desarrollo
+
+[Índice](../README.md) · [Arquitectura](../practicas/01-arquitectura.md)
+
+Para estudiar el backend no necesitas credenciales. Los procedimientos AWS
+de esta guía son para operadores autorizados. Ejecuta los comandos desde la
+raíz del repositorio indicado y comprueba la cuenta y el entorno antes de
+modificar recursos. Los valores del repositorio no acreditan el estado remoto.
 
 This guide covers one-time AWS setup and deploy for the **dev** stack (`stand-backend-dev`). Production uses `sam deploy --config-env prod` with its own authorized signing-secret configuration.
 
@@ -8,7 +15,7 @@ defaults to `false`; activate it explicitly only after reconciliation.
 
 ## Prerequisites
 
-- AWS CLI and SAM CLI configured for account `us-east-1`
+- AWS CLI and SAM CLI configured for the authorized account in region `us-east-1`
 - IAM user **`stand-deploy-cli`** with deploy permissions (CloudFormation, SAM, Cognito read, etc.)
 - Access to Cognito User Pool `us-east-1_54eXBuNq1`
 
@@ -88,7 +95,7 @@ In the **same** User Pool as prod (`us-east-1_54eXBuNq1`):
 5. Sign-out URLs:
    - `http://localhost:5173/logout`
    - `https://dev.playstand.app/logout`
-6. Copy the **Client ID** into [`samconfig.toml`](../samconfig.toml) (`CognitoAppClientId` under `[dev.deploy.parameters]`), `.env.development`, and Amplify env vars for `dev.playstand.app`.
+6. Copy the **Client ID** into [`samconfig.toml`](../../samconfig.toml) (`CognitoAppClientId` under `[dev.deploy.parameters]`), `.env.development`, and Amplify env vars for `dev.playstand.app`.
 
 ### Login: `invalid_client_secret`
 
@@ -107,7 +114,7 @@ Both stacks use `StageName: prod` (literal) on HTTP APIs so CloudFormation keeps
 
 ### Email verification prerequisite and rollout
 
-Follow [EMAIL_SETUP.md](EMAIL_SETUP.md) to provision the **single shared**
+Follow [EMAIL_SETUP.md](../integraciones/EMAIL_SETUP.md) to provision the **single shared**
 `playstand.app` SES identity in **us-east-1**, publish its DNS records, verify
 `contact@playstand.app` for dev, and prepare sending/monitoring. Adding
 parameters alone does not enable
@@ -118,7 +125,8 @@ for dev, `EmailSenderAddress=no-reply@playstand.app` for prod, and
 
 The backend adds `stand-dev-email-verification-table` (and the corresponding
 prod table), with string key `id` and numeric epoch-seconds `expiresAt` TTL for
-pending challenges and rate counters. Only public/assign receive its table name.
+pending challenges and rate counters. SAM sets `EMAIL_VERIFICATION_TABLE` in
+the common environment; IAM controls actual access.
 Permanent HMAC-keyed identity-to-player mappings in this table omit `expiresAt`;
 they must survive challenge expiry to prevent concurrent duplicate registration.
 Public request limits are 5/email/hour, 3000/IP/hour and 20000/environment/hour;
@@ -134,8 +142,8 @@ rejection when a challenge is reused for different registration data.
 Use a verified recipient while SES is in its sandbox; do not test arbitrary
 participants. Deploy backend before UI in a coordinated window: older email
 forms cannot satisfy the new join contract. Refresh cached clients and avoid
-live email-enabled campaigns during the transition. Valid sessions and
-no-email Web registration remain supported. Production requires explicit
+live email-enabled campaigns during the transition. Preserve valid sessions;
+new web registrations require verified email. Production requires explicit
 approval, SES production access and manual deployment; nothing here deploys it.
 
 ```bash
@@ -151,7 +159,7 @@ creation then returns `KivlyWritesDisabled` and prize delivery stays queued.
 
 The dev configuration also enables `StackRewardEmailEnabled=true` for authorized
 testing. This enables the shared native STAND prize notification for all web
-game types; Kivly awards keep their separate per-STACK-attempt Wallet/Email
+game types; Kivly awards keep their separate per-attempt Wallet/Email
 choice. Existing campaigns/attempts keep wallet unless Email is selected for
 new attempts. Kivly reward mail uses the verified SES sender above and the phone
 stored in Kivly; confirm scanner acceptance with a designated test participant.
@@ -175,7 +183,7 @@ npm run dev
 
 ## 5. Amplify (dev.playstand.app)
 
-Connect the `stand-frontend` repo to a separate Amplify app with [`amplify.yml`](../../stand-frontend/amplify.yml). Set environment variables at build time (override localhost redirects):
+Connect the `stand-frontend` repo to a separate Amplify app with [`amplify.yml`](../../../stand-frontend/amplify.yml). Set environment variables at build time (override localhost redirects):
 
 ```env
 VITE_API_BASE_URL=https://<game-api-id>.execute-api.us-east-1.amazonaws.com/prod
@@ -207,7 +215,7 @@ python scripts/upload_user_media_defaults.py --bucket stand-dev-user-media-<AWS_
 - [ ] Create a test game; prod tables unchanged
 - [ ] Shared SES identity is verified in us-east-1; controlled-mailbox OTP request/join succeeds
 - [ ] Sender reputation/quota alarms and bounce/complaint handling are operational before public sending
-- [ ] Email-enabled form rollout is coordinated; existing sessions and no-email joins still work
+- [ ] Form rollout is coordinated; valid sessions work and new registrations verify email
 - [ ] `sam deploy --config-env prod` changeset has no resource replacements (only metadata or empty)
 
 ## Tear down dev stack
@@ -216,11 +224,12 @@ python scripts/upload_user_media_defaults.py --bucket stand-dev-user-media-<AWS_
 aws cloudformation delete-stack --stack-name stand-backend-dev --region us-east-1
 ```
 
-Empty S3 buckets first if delete fails.
+If deletion fails, inspect retention policies and bucket contents first.
+Deleting stored files requires separate authorization and verified backups.
 
 ## CI/CD
 
-Full cross-repo workflow (branches, CI jobs, prod, Cursor agents): **[DEVELOPMENT_WORKFLOW.md](DEVELOPMENT_WORKFLOW.md)**.
+Full cross-repo workflow (branches, CI jobs, prod, Copilot): **[DEVELOPMENT_WORKFLOW.md](DEVELOPMENT_WORKFLOW.md)**.
 
 ### Branch flow
 

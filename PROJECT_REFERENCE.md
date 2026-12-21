@@ -2,7 +2,7 @@
 
 > **Nota:** Este documento conserva contratos, migraciones y comprobaciones
 > de versiones anteriores. Puede incluir información obsoleta; consulta el
-> [README actual](README.md) y verifica el código y la versión desplegada antes
+> [índice técnico actual](docs/README.md) y verifica el código y la versión desplegada antes
 > de aplicar cualquier procedimiento.
 
 Backend for the Stand project: AWS Serverless Application Model (SAM) app with Python 3.13 Lambda functions.
@@ -85,7 +85,7 @@ python -m pytest tests/ -q
 
 For local invocation, provide a valid event fixture for the chosen Lambda.
 Deployment needs explicit authorization, configured AWS credentials and the
-appropriate environment; see [docs/DEV_ENVIRONMENT.md](docs/DEV_ENVIRONMENT.md).
+appropriate environment; see [entorno de desarrollo](docs/operacion/DEV_ENVIRONMENT.md).
 Never put credentials, tokens or secrets in source control.
 
 Deploy config is in `samconfig.toml`:
@@ -95,7 +95,7 @@ Deploy config is in `samconfig.toml`:
 | `prod` | `stand-backend-prod` | `/prod` | `stand-prod-*` |
 | `dev` | `stand-backend-dev` | `/prod` (different API host) | `stand-dev-*` |
 
-Region: `us-east-1`. Full dev setup: **[docs/DEV_ENVIRONMENT.md](docs/DEV_ENVIRONMENT.md)**.
+Region: `us-east-1`. Full dev setup: **[entorno de desarrollo](docs/operacion/DEV_ENVIRONMENT.md)**.
 
 ## Participant schema
 
@@ -847,7 +847,7 @@ The existing private `PlayerTokenSecret` also derives a
 purpose-separated verification key; no new committed secret is needed.
 
 **Release gate:** set up and verify the shared sender using
-[docs/EMAIL_SETUP.md](docs/EMAIL_SETUP.md) before enabling email registration.
+[configuración de correo](docs/integraciones/EMAIL_SETUP.md) before enabling email registration.
 The identity is managed once by `infra/email-sender.yaml`, never once per
 dev/prod stack. Deploy the compatible backend before the new UI, but coordinate
 the breaking verified-email join contract: old forms cannot submit any new joins
@@ -865,9 +865,9 @@ STACK public metadata includes `loyalty`; email-code requests must bind its
 `loyaltyConsentVersion` to the verified form. Customer creation uses a durable,
 non-expiring intent to prevent duplicate POSTs after uncertain results.
 
-See [docs/KIVLY_INTEGRATION.md](docs/KIVLY_INTEGRATION.md) for the exact API
+See [integración Kivly](docs/integraciones/KIVLY_INTEGRATION.md) for the exact API
 contract, failure/reconciliation policy, and the distinction between offline
-tests and live verification; [docs/KIVLY_CONNECTION.md](docs/KIVLY_CONNECTION.md)
+tests and live verification; [conexión Kivly](docs/integraciones/KIVLY_CONNECTION.md)
 describes secret storage, reward routes and connection checks. STACK owners can
 create rewards and select them alongside existing Kivly rewards; participants
 can see their status and returned Wallet links after a saved finish. Playstand
@@ -1284,6 +1284,6 @@ Prefer extending existing endpoint patterns over introducing a new endpoint fami
 | PR → `dev` | **Squash merge** (only method enabled) | On merge: CI deploys `stand-backend-dev` via GitHub Actions |
 | `main` | **Squash merge** (same repo setting) | **Manual** `sam deploy --config-env prod` |
 
-CI: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — `pytest` on PRs; SAM deploy to dev on push to `dev` only. Full workflow (agents, cross-repo): [docs/DEVELOPMENT_WORKFLOW.md](docs/DEVELOPMENT_WORKFLOW.md). Setup: [docs/DEV_ENVIRONMENT.md](docs/DEV_ENVIRONMENT.md#cicd).
+CI: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — `pytest` on PRs; a push to `dev` deploys only with `STAND_V2_READY=true`. Full workflow: [development](docs/operacion/DEVELOPMENT_WORKFLOW.md). Setup: [CI/CD](docs/operacion/DEV_ENVIRONMENT.md#cicd).
 
 To use `main` as the default on GitHub: **Settings → General → Default branch** → switch to `main` → Save. Then you can delete the `master` branch on the remote if desired.

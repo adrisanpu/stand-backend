@@ -1,5 +1,7 @@
 # Corte de Stand v1 a v2
 
+[Índice](../README.md) · [Modelo de destino](../practicas/02-datos.md) · [Utilidad de migración](../../scripts/migrate_v2.py)
+
 Procedimiento manual por entorno, **solo con autorización**. No hacer un
 despliegue normal de v2 encima de v1: el código nuevo leería tablas vacías.
 Mantener `STAND_V2_READY` sin activar en GitHub Actions y coordinar también
