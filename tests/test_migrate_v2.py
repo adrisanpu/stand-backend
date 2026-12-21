@@ -50,27 +50,27 @@ def db(monkeypatch):
 
 def test_resume_replay_and_cutover_guard(db, monkeypatch):
     sources = {name: deepcopy(table.rows) for name, table in db.tables.items()}
-    assert migrate_v2.reconcile(db, "dev", SECRET)["missing"]["players-v2"] == 2
-    target = db.Table("stand-dev-players-v2")
+    assert migrate_v2.reconcile(db, "dev", SECRET)["missing"]["players"] == 2
+    target = db.Table("stand-dev-players")
     assert not target.rows
     with monkeypatch.context() as patch:
         patch.setattr(target, "put_item", interrupted)
         with pytest.raises(TimeoutError):
             migrate_v2.reconcile(db, "dev", SECRET, "apply")
-    runtime = db.Table("stand-dev-runtime-v2")
+    runtime = db.Table("stand-dev-runtime")
     assert runtime.rows[GID, "RUNTIME"]["lastPlayerId"] == 18
     assert runtime.rows[GID, "CODE#1002"]["playerId"] == 2
     for mode in ("apply", "apply", "verify"):
         assert not migrate_v2.reconcile(db, "dev", SECRET, mode)["missing"]
     assert all(db.Table(name).rows == original for name, original in sources.items())
-    game = db.Table("stand-dev-events-v2").rows[GID,]
+    game = db.Table("stand-dev-events").rows[GID,]
     assert game["rewardRevision"] == 9 and "validationCodes" not in game
-    page = db.Table("stand-dev-leaderboards-v2").rows[GID, "import-v1#import#page#0"]
+    page = db.Table("stand-dev-leaderboards").rows[GID, "import-v1#import#page#0"]
     assert [row["playerId"] for row in page["results"]] == [2, 10]
     assert page["results"][0]["score"] == Decimal("3E-27")
-    assert db.Table("stand-dev-reward-tasks-v2").rows["job_a",]["dueAt"] == 12
-    assert db.Table("stand-dev-registrations-v2").rows["signup",]["work"] == "registration"
-    award = db.Table("stand-dev-awards-v2").rows["award_a",]
+    assert db.Table("stand-dev-reward-tasks").rows["job_a",]["dueAt"] == 12
+    assert db.Table("stand-dev-registrations").rows["signup",]["work"] == "registration"
+    award = db.Table("stand-dev-awards").rows["award_a",]
     assert "work" not in award and award["externalId"] == "ext"
     player = email_verification.find_verified_player(
         db.Table("stand-dev-email-verification-table"), target, SECRET, GID, "player2@example.test",
@@ -96,7 +96,7 @@ def test_preflight_rejects_duplicate_identity_and_uncertain_delivery(db):
     db.Table("stand-dev-stack-prizes").rows["award_a",]["emailState"] = "sending"
     with pytest.raises(ValueError, match="Reconcile external"):
         migrate_v2.reconcile(db, "dev", SECRET)
-    assert not db.Table("stand-dev-players-v2").rows
+    assert not db.Table("stand-dev-players").rows
 
 
 def test_provisioning_does_not_switch_consumers():
@@ -136,25 +136,25 @@ def test_deleted_recipient_retains_history_but_cannot_receive_pending_work(db):
         migrate_v2.reconcile(db, "dev", SECRET)
     del source.rows["job_a",]["work"]
     migrate_v2.reconcile(db, "dev", SECRET, "apply")
-    assert db.Table("stand-dev-awards-v2").rows["award_a",]["externalId"] == "ext"
-    assert "work" not in db.Table("stand-dev-reward-tasks-v2").rows["job_a",]
+    assert db.Table("stand-dev-awards").rows["award_a",]["externalId"] == "ext"
+    assert "work" not in db.Table("stand-dev-reward-tasks").rows["job_a",]
 
 
 def test_inactive_duplicate_codes_and_uncertain_orphan_award_are_preserved(db, monkeypatch):
     from stand_common import event_runtime
     from stand_common.http_api import RequestError
 
-    monkeypatch.setenv("EVENT_RUNTIME_TABLE", "stand-dev-runtime-v2")
+    monkeypatch.setenv("EVENT_RUNTIME_TABLE", "stand-dev-runtime")
     players = db.Table("stand-dev-gameplayer-table")
     players.rows[GID, 10]["validationCode"] = 1002
     award = db.Table("stand-dev-stack-prizes").rows["award_a",]
     award.update(playerId=9, state="available", emailState="reconciliation_required")
     migrate_v2.reconcile(db, "dev", SECRET, "apply")
     migrate_v2.reconcile(db, "dev", SECRET, "verify")
-    assert db.Table("stand-dev-runtime-v2").rows[GID, "CODE#1002"]["playerIds"] == [2, 10]
-    assert db.Table("stand-dev-awards-v2").rows["award_a",] == award
+    assert db.Table("stand-dev-runtime").rows[GID, "CODE#1002"]["playerIds"] == [2, 10]
+    assert db.Table("stand-dev-awards").rows["award_a",] == award
     with pytest.raises(RequestError, match="AmbiguousValidationCode"):
-        event_runtime.players_by_code(db, db.Table("stand-dev-players-v2"), GID, 1002)
+        event_runtime.players_by_code(db, db.Table("stand-dev-players"), GID, 1002)
     with pytest.raises(RequestError, match="AmbiguousValidationCode"):
         event_runtime.removal_actions(db, players.rows[GID, 2])
     award["work"] = "pending"
@@ -168,14 +168,14 @@ def test_orphan_participant_is_copied_without_reconstructing_event(db):
     db.Table("stand-dev-gameplayer-table").put_item(Item=orphan)
     migrate_v2.reconcile(db, "dev", SECRET, "apply")
     migrate_v2.reconcile(db, "dev", SECRET, "verify")
-    assert db.Table("stand-dev-players-v2").rows["ORPHAN", 4] == orphan
-    assert ("ORPHAN",) not in db.Table("stand-dev-events-v2").rows
-    assert not any(row["gameId"] == "ORPHAN" for row in db.Table("stand-dev-runtime-v2").rows.values())
+    assert db.Table("stand-dev-players").rows["ORPHAN", 4] == orphan
+    assert ("ORPHAN",) not in db.Table("stand-dev-events").rows
+    assert not any(row["gameId"] == "ORPHAN" for row in db.Table("stand-dev-runtime").rows.values())
 
 
 def test_verification_accepts_equivalent_decimals_but_not_boolean_as_number(db):
     migrate_v2.reconcile(db, "dev", SECRET, "apply")
-    player = db.Table("stand-dev-players-v2").rows[GID, 2]
+    player = db.Table("stand-dev-players").rows[GID, 2]
     player["type"]["T1MER"]["score"] = Decimal("3.00E-27")
     migrate_v2.reconcile(db, "dev", SECRET, "verify")
     player["validated"] = Decimal(1)

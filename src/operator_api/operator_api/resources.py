@@ -6,9 +6,9 @@ import boto3
 from stand_common.game_runtime.registry import GAMES
 from stand_common.utils import _parse_iso
 
-GAMES_TABLE = os.environ.get("GAMES_TABLE", "stand-prod-events-v2")
+GAMES_TABLE = os.environ.get("GAMES_TABLE", "stand-prod-events")
 USERS_TABLE = os.environ.get("USERS_TABLE", "stand-prod-user-table")
-GAMEPLAYER_TABLE = os.environ.get("GAMEPLAYER_TABLE", "stand-prod-players-v2")
+GAMEPLAYER_TABLE = os.environ.get("GAMEPLAYER_TABLE", "stand-prod-players")
 EMAIL_VERIFICATION_TABLE = os.environ.get("EMAIL_VERIFICATION_TABLE", "")
 PLAYER_TOKEN_SECRET = os.environ.get("PLAYER_TOKEN_SECRET", "stand-dev-player-token-v1")
 CATALOG_TABLE = os.environ.get("CATALOG_TABLE", "stand-prod-catalog-table")
