@@ -5,7 +5,7 @@ from stand_common import (
 from stand_common.http_api import RequestError, endpoint, resource
 from stand_common.utils import _get_claims, _get_http_method, _resp
 
-from operator_api import catalog_api, event_prizes, event_read, event_update, events, resources, roster
+from operator_api import catalog_api, event_prizes, event_read, event_thumbnail, event_update, events, resources, roster
 
 
 def _owned(event):
@@ -65,6 +65,8 @@ def lambda_handler(event, context):
 def dispatch(event, method):
     route, event = resource(event)
     body = event["body"]
+    if route == "event/thumbnail" and method in ("POST", "PUT"):
+        return event_thumbnail.handle(_owned(event), method, body)
     if route == "event/catalog":
         return catalog_api.list_pairs(event) if method == "GET" else catalog_api.contribute(event, method)
     if route == "clients" or route.startswith("clients/"):

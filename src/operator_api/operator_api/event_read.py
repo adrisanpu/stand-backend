@@ -13,7 +13,7 @@ from stand_common.utils import (
     _as_int, _get_claims, _json_sanitize, _read_json_body, _resp, effective_participant_fields, log,
 )
 
-from operator_api import catalog_api, event_prizes, event_setup, resources
+from operator_api import catalog_api, event_prizes, event_setup, event_thumbnail, resources
 
 
 def _public_game_shape(item: dict, include_prize_catalog: bool = True) -> dict:
@@ -180,6 +180,7 @@ def get(event):
         except game_forms.FormError as exc:
             return _resp(exc.status, {"error": exc.code})
         if params.get("configuration") == "true":
+            payload["thumbnail"] = event_thumbnail.describe(item)
             payload["configuration"] = (item.get("type") or {}).get(item.get("gameType"), {})
             payload["rewardConditionsRevision"] = reward_conditions.revision(item.get("prizeCatalog") or {})
         if "rewardProgram" in item and item.get("gameType") in ATTEMPT_GAMES:
@@ -300,6 +301,7 @@ def _list_games(owner_user_id, game_type_raw, params, review_version):
         "items": [
             {
                 **_operator_game_shape(it, review_version=review_version),
+                "thumbnail": event_thumbnail.describe(it),
                 "playerCount": counts[it["gameId"]],
                 "isActive": bool(it.get("isActive", True)),
                 "lifecycleState": game_lifecycle.state(it),

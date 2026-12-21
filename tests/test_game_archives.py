@@ -21,6 +21,8 @@ class Media:
             "players/ABC123/1/profile.png",
             "games/owner/ABC123/ranking/prize.png",
             "games/staged/owner/ABC123/ranking/staged.png",
+            "games/owner/ABC123/thumbnails/current.png",
+            "games/staged/owner/ABC123/thumbnails/revision/upload.png",
             "players/OTHER/1/profile.png", "games/owner/OTHER/prize.png", "users/owner/logos/logo.png",
         }
         self.fail = False
