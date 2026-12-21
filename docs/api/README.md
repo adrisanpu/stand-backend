@@ -4,13 +4,13 @@
 
 Una operación es un **método + una ruta**. Por ejemplo, leer y editar la misma
 configuración son dos operaciones. El inventario de [SAM](../../template.yaml)
-incluye **91 operaciones** contando el preflight `OPTIONS` y las rutas de
+incluye **89 operaciones** contando el preflight `OPTIONS` y las rutas de
 compatibilidad. Un parámetro como `{action}` cuenta una vez por método,
 no una vez por cada posible acción.
 
 | Ficha | Operaciones | Qué buscar |
 | --- | ---: | --- |
-| [Organizador](organizador.md) | 55 | Eventos y configuración, inicio, formularios, moderación, clientes, catálogos, premios e integraciones. |
+| [Organizador](organizador.md) | 53 | Eventos y configuración, inicio, formularios, moderación, clientes, catálogos, premios e integraciones. |
 | [Participante](participante.md) | 21 | Información pública, inscripción, sesión, juego, foto, ranking, premios y canje. |
 | [Servicios y webhooks](servicios.md) | 15 | Cuenta, medios, cuestionarios, sorteos, checkout, Stripe, Instagram y CORS. |
 

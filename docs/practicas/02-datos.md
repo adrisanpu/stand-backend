@@ -148,7 +148,7 @@ valor variable, no texto que deba enviar el cliente.
 ## 5. Ficheros fuera de DynamoDB
 
 **S3** almacena objetos. `StandProdEmpareja2CharBucket` aloja recursos de
-personajes y `UserMediaBucket` contiene medios de usuario, fotos, miniaturas
+personajes y `UserMediaBucket` contiene medios de usuario, fotos
 y recursos de premios. Se conserva la **clave** del objeto, no su URL firmada
 temporal. SAM configura caducidad de un día para `instagram-qr/` y de siete
 para `empareja2/staged/` y objetos `games/staged/` etiquetados `staged=true`.
