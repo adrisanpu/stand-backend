@@ -25,8 +25,8 @@ from stand_common import event_runtime, kivly_registration, kivly_participation,
 from stand_common.games.t1mer import rules as t1mer
 
 # ========= ENV VARS =========
-GAMES_TABLE = os.environ.get("GAMES_TABLE", "stand-prod-events-v2")
-GAMEPLAYER_TABLE = os.environ.get("GAMEPLAYER_TABLE", "stand-prod-players-v2")
+GAMES_TABLE = os.environ.get("GAMES_TABLE", "stand-prod-events")
+GAMEPLAYER_TABLE = os.environ.get("GAMEPLAYER_TABLE", "stand-prod-players")
 PLAYER_TOKEN_SECRET = os.environ.get("PLAYER_TOKEN_SECRET", "stand-dev-player-token-v1")
 
 # ========= AWS =========
