@@ -2,7 +2,7 @@ import uuid
 
 from botocore.exceptions import ClientError
 
-from stand_common import prize_inventory, shared_prizes, rewards as stack_prizes
+from stand_common import prize_inventory, prize_visuals, shared_prizes, rewards as stack_prizes
 from stand_common.game_access import ATTEMPT_GAMES
 from stand_common.prizes import (
     MAX_PRIZE_IMAGE_BYTES, allowed_prize_slots, serialize_prize_catalog as serialize_catalog, validate_png,
@@ -42,7 +42,10 @@ def shared_catalog(event, method):
             user = resources.users_table.get_item(Key={"userId": owner_id}, ConsistentRead=True).get("Item") or {}
             output = []
             for prize in catalog:
-                item = dict(prize)
+                item = {**prize_visuals.without_visual(prize), **prize_visuals.present(
+                    prize, owner_id, presign_get=resources.prize_s3.generate_presigned_url,
+                    bucket=resources.USER_MEDIA_BUCKET,
+                )}
                 key = item.get("imageKey")
                 if key:
                     if not resources.USER_MEDIA_BUCKET:
@@ -67,7 +70,8 @@ def shared_catalog(event, method):
         revision = int(current_user.get("sharedPrizeCatalogRevision", 1))
         if type(body["expectedRevision"]) is not int or body["expectedRevision"] != revision:
             return _resp(409, {"error": "SharedPrizeCatalogChanged"})
-        updated = shared_prizes.validate(body["catalog"])
+        assets = resources.dynamodb.Table(resources.CUSTOM_ASSETS_TABLE) if resources.CUSTOM_ASSETS_TABLE else None
+        updated = shared_prizes.validate(body["catalog"], owner_id, assets)
         current_ids = {prize["id"] for prize in current}
         removed = current_ids - {prize["id"] for prize in updated}
         if removed:
@@ -130,6 +134,48 @@ def serialize_prize_catalog(item: dict) -> dict:
         item.get("prizeCatalog") or {}, owner_id, item.get("gameId") or "", resources.USER_MEDIA_BUCKET,
         resources.prize_s3.generate_presigned_url, shared_catalog=shared_catalog,
     )
+
+
+def home_demo_prizes(item):
+    """Read only the names that can be advertised, never an award or redemption code."""
+    if (not item.get("isActive", True) or item.get("rewardState", "open") != "open"
+            or item.get("lifecycleState", "active") != "active" or item.get("archivedAt")):
+        return []
+    owner = item["ownerUserId"]
+    game_type = item["gameType"]
+    if game_type == "RULETA":
+        config = (item.get("type") or {}).get("RULETA") or {}
+        reservations = config.get("prizeReservations") or {}
+        if not reservations or not prize_inventory.enabled():
+            return []
+        shared = (resources.get_user(owner) or {}).get("sharedPrizeCatalog") or []
+        result = []
+        for prize in shared:
+            pid = prize["id"]
+            if not reservations.get(pid) or not prize.get("name"):
+                continue
+            usage = prize_inventory.event_usage(resources.dynamodb, owner, pid).get(item["gameId"], {})
+            if reservations[pid] > usage.get("assigned", 0):
+                result.append({"name": prize["name"], "sharedPrizeId": pid})
+        return result
+
+    if item.get("rewardProgram") and game_type in ATTEMPT_GAMES:
+        program = stack_prizes.upgrade_program(item["rewardProgram"])
+        active_ids = {a["prizeId"] for rule in program["rules"] for group in rule["groups"]
+                      for a in group["allocations"]}
+        stock = item.get("rewardStock") or {}
+        catalog = [p for p in program["catalog"] if p["id"] in active_ids and p.get("limit") != 0
+                   and stock.get(p["id"], {}).get("remaining", 0) > 0]
+    else:
+        catalog = [{**p, "id": slot} for slot, p in (item.get("prizeCatalog") or {}).items()
+                   if p and p.get("name") and p.get("limit") != 0]
+    if not catalog:
+        return []
+    capacity = prize_inventory.capacity(resources.dynamodb, owner, catalog, item)
+    names = dict.fromkeys(p["name"] for p in catalog if p.get("name") and (
+        capacity.get(p["id"], {}).get("remaining", 0) > 0 if capacity is not None
+        else p.get("limit") is None or bool(item.get("rewardProgram"))))
+    return [{"name": name} for name in names]
 
 
 def stack_prize_settings(payload, item):

@@ -8,6 +8,7 @@ from stand_common.utils import _json_sanitize
 
 
 VERSION = 1
+TEMPLATE_VERSION = 2
 RANKING_GAMES = {"T1MER", "STACK", "CROSS"}
 LANDSCAPE = (32, 18)
 PORTRAIT = (18, 32)
@@ -21,6 +22,7 @@ MIN_SIZE = {
     "raffle": (4, 4),
     "prizes": (4, 2),
     "text": (2, 1),
+    "demo": (6, 6),
 }
 ITEM_TYPES = set(MIN_SIZE)
 _ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
@@ -57,30 +59,23 @@ def empty():
     }
 
 
-def _seed_item(item_type, x, y, w, h):
-    return {"id": f"legacy-{item_type}", "type": item_type, "x": x, "y": y, "w": w, "h": h}
+def _seed_item(item_type, x, y, w, h, **style):
+    return {"id": f"home-{item_type}", "type": item_type, "x": x, "y": y, "w": w, "h": h, **style}
 
 
-def initial(meta):
-    """Return the deterministic editable layout used for games created before canvases."""
-    game_type = (meta.get("gameType") or "").upper()
-    include_ranking = game_type in RANKING_GAMES
-    include_raffle = meta.get("showRaffleOnHome", True) is not False
+def initial():
+    """The prompt follows the display language until an operator edits its text."""
     landscape = [
-        _seed_item("logo", 0, 0, 8, 5),
-        _seed_item("players", 0, 5, 8, 4),
-        *([_seed_item("raffle", 0, 9, 8, 9)] if include_raffle else []),
-        _seed_item("qr", 8, 0, 14, 15),
-        _seed_item("prizes", 8, 15, 14, 3),
-        *([_seed_item("ranking", 22, 0, 10, 18)] if include_ranking else []),
+        _seed_item("logo", 2, 1, 12, 4, backgroundColor="transparent"),
+        _seed_item("text", 1, 5, 14, 3, bold=True, fontSize=34),
+        _seed_item("qr", 3, 8, 10, 9),
+        _seed_item("demo", 16, 0, 16, 18),
     ]
     portrait = [
-        _seed_item("logo", 0, 0, 18, 5),
-        _seed_item("qr", 0, 5, 18, 10),
-        _seed_item("prizes", 0, 15, 18, 2),
-        _seed_item("players", 0, 17, 18, 3),
-        *([_seed_item("raffle", 0, 20, 18, 5)] if include_raffle else []),
-        *([_seed_item("ranking", 0, 25, 18, 7)] if include_ranking else []),
+        _seed_item("logo", 3, 0, 12, 4, backgroundColor="transparent"),
+        _seed_item("text", 1, 4, 16, 2, bold=True),
+        _seed_item("qr", 4, 6, 10, 9),
+        _seed_item("demo", 0, 16, 18, 16),
     ]
     return {
         "version": VERSION,
@@ -124,6 +119,8 @@ def validate(value, owner_user_id=None):
             allowed = {"id", "type", "x", "y", "w", "h"} | STYLE_FIELDS
             if item.get("type") == "text":
                 allowed |= {"text", "align"}
+            if item.get("type") == "demo":
+                allowed.add("showPhoneFrame")
             if set(item) - allowed or not {"id", "type", "x", "y", "w", "h"} <= set(item):
                 raise HomeCanvasError("InvalidHomeCanvasItem")
             item_id, item_type = item["id"], item["type"]
@@ -143,6 +140,8 @@ def validate(value, owner_user_id=None):
             if x < 0 or y < 0 or w < min_w or h < min_h or x + w > columns or y + h > rows:
                 raise HomeCanvasError("InvalidHomeCanvasBounds")
             _validate_style(item, transparent=True)
+            if "showPhoneFrame" in item and type(item["showPhoneFrame"]) is not bool:
+                raise HomeCanvasError("InvalidHomeCanvasPhoneFrame")
             if item_type == "text":
                 text = item.get("text", "")
                 if not isinstance(text, str) or len(text) > MAX_TEXT_LENGTH:
@@ -169,7 +168,7 @@ def validate(value, owner_user_id=None):
 
 def resolved(meta, owner_user_id=None):
     canvas = meta.get("homeCanvas")
-    return validate(_json_sanitize(canvas) if canvas is not None else initial(meta), owner_user_id)
+    return validate(_json_sanitize(canvas) if canvas is not None else initial(), owner_user_id)
 
 
 def validate_availability(canvas, meta):

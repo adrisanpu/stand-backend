@@ -20,9 +20,11 @@ DEFAULT_CONFIG = {
     "movementRange": Decimal("4"),
     "configVersion": CONFIG_VERSION,
     "skin": "blocks",
+    "scenario": "blocks",
 }
 SKINS = frozenset({"blocks", "pizza", "baklava"})
-EDITABLE_FIELDS = frozenset({"initialSpeed", "speedIncrement", "maxSpeed", "perfectTolerance", "skin"})
+SCENARIOS = frozenset({"blocks", "pizza", "baklava"})
+EDITABLE_FIELDS = frozenset({"initialSpeed", "speedIncrement", "maxSpeed", "perfectTolerance", "skin", "scenario"})
 _RANGES = {
     "initialSpeed": (Decimal("0.1"), Decimal("10")),
     "speedIncrement": (Decimal("0"), Decimal("1")),
@@ -40,8 +42,13 @@ def validate_config(settings: dict | None = None, *, base: dict | None = None) -
     if settings is not None and not isinstance(settings, dict):
         raise ValueError("settings.stack must be an object.")
     if set(settings or {}) - EDITABLE_FIELDS:
-        raise ValueError("settings.stack only supports initialSpeed, speedIncrement, maxSpeed, perfectTolerance and skin.")
-    return _validate_complete_config({**(DEFAULT_CONFIG if base is None else base), **(settings or {})})
+        raise ValueError("settings.stack only supports initialSpeed, speedIncrement, maxSpeed, perfectTolerance, skin and scenario.")
+    config = dict(DEFAULT_CONFIG if base is None else base)
+    if base is None:
+        config["scenario"] = (settings or {}).get("skin", DEFAULT_CONFIG["scenario"])
+    else:
+        config.setdefault("scenario", config.get("skin", DEFAULT_CONFIG["skin"]))
+    return _validate_complete_config({**config, **(settings or {})})
 
 
 def _validate_complete_config(raw_config: dict) -> dict:
@@ -49,12 +56,15 @@ def _validate_complete_config(raw_config: dict) -> dict:
         raise ValueError("STACK configuration must contain every required field, with no unknown fields.")
     # Games and attempt snapshots stored before skins existed default to blocks.
     config = {"skin": DEFAULT_CONFIG["skin"], **raw_config}
+    config.setdefault("scenario", config["skin"])
     if set(config) != set(DEFAULT_CONFIG):
         raise ValueError("STACK configuration must contain every required field, with no unknown fields.")
     if config["configVersion"] != CONFIG_VERSION:
         raise ValueError("STACK configVersion must be '1'.")
     if not isinstance(config["skin"], str) or config["skin"] not in SKINS:
         raise ValueError("settings.stack.skin must be one of: baklava, blocks, pizza.")
+    if not isinstance(config["scenario"], str) or config["scenario"] not in SCENARIOS:
+        raise ValueError("settings.stack.scenario must be one of: baklava, blocks, pizza.")
     for field, (low, high) in _RANGES.items():
         raw = config[field]
         if isinstance(raw, bool) or not isinstance(raw, (int, float, Decimal)):

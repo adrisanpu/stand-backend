@@ -552,6 +552,7 @@ Resources:
                 - !Sub "${UserMediaBucket.Arn}/users/*/logos/*"
                 - !Sub "${UserMediaBucket.Arn}/games/*"
                 - !Sub "${UserMediaBucket.Arn}/prizes/*"
+                - !Sub "${UserMediaBucket.Arn}/custom-assets/committed/*/*/*.png"
       Events:
         RecoverOutbox:
           Type: Schedule
@@ -732,6 +733,14 @@ Resources:
             Action:
               - s3:GetObject
             Resource: !Sub "${UserMediaBucket.Arn}/users/*/home-backgrounds/*"
+          - Sid: CustomAssetsRead
+            Effect: Allow
+            Action: dynamodb:GetItem
+            Resource: !GetAtt CustomAssetsTable.Arn
+          - Sid: S3CustomAssetsRead
+            Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub "${UserMediaBucket.Arn}/custom-assets/committed/*"
           - Sid: S3GamePrizeImages
             Effect: Allow
             Action:
@@ -800,6 +809,7 @@ Resources:
                   - !Sub "${StandProdEmpareja2CharBucket.Arn}/*"
                   - !Sub "${UserMediaBucket.Arn}/users/*/logos/*"
                   - !Sub "${UserMediaBucket.Arn}/users/*/home-backgrounds/*"
+                  - !Sub "${UserMediaBucket.Arn}/custom-assets/committed/*"
                   - !Sub "${UserMediaBucket.Arn}/games/*"
                   - !Sub "${UserMediaBucket.Arn}/prizes/*"
                   - !Sub "${UserMediaBucket.Arn}/players/*"
@@ -995,6 +1005,10 @@ Resources:
           - Id: ExpireEmpareja2StagedImages
             Status: Enabled
             Prefix: empareja2/staged/
+            ExpirationInDays: 7
+          - Id: ExpireCustomAssetStagedImages
+            Status: Enabled
+            Prefix: custom-assets/staged/
             ExpirationInDays: 7
       CorsConfiguration:
         CorsRules:
@@ -1268,6 +1282,7 @@ Resources:
       Environment:
         Variables:
           USER_MEDIA_BUCKET: !Ref UserMediaBucket
+          CUSTOM_ASSETS_TABLE: !Ref CustomAssetsTable
           EMAIL_VERIFICATION_TABLE: !Ref StandEmailVerificationTable
           CLIENT_INDEX_TABLE: !Ref StandClientIndexTable
           CHAR_BUCKET: !Ref StandProdEmpareja2CharBucket
@@ -1667,11 +1682,30 @@ Resources:
             Path: /v2/user/me
             Method: PUT
 
+  CustomAssetsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: ownerId
+          AttributeType: S
+        - AttributeName: assetId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: ownerId
+          KeyType: HASH
+        - AttributeName: assetId
+          KeyType: RANGE
+
   StandMediaApi:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "stand-${Environment}-media-api"
       Description: Manages per-user logo media with S3-backed storage.
+      MemorySize: 512
+      Timeout: 60
       CodeUri: src/media_api/
       Handler: lambda_function.lambda_handler
       Policies:
@@ -1680,11 +1714,16 @@ Resources:
               Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem]
               Resource: !GetAtt StandProdUserTable.Arn
             - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:Query]
+              Resource: !GetAtt CustomAssetsTable.Arn
+            - Effect: Allow
               Action: [s3:GetObject, s3:PutObject]
               Resource:
                 - !Sub "${UserMediaBucket.Arn}/users/*/logos/*"
                 - !Sub "${UserMediaBucket.Arn}/users/*/home-backgrounds/*"
                 - !Sub "${UserMediaBucket.Arn}/users/*/profile-photos/*"
+                - !Sub "${UserMediaBucket.Arn}/custom-assets/staged/*"
+                - !Sub "${UserMediaBucket.Arn}/custom-assets/committed/*"
             - Effect: Allow
               Action: s3:GetObject
               Resource: !Sub "${UserMediaBucket.Arn}/defaults/logo/*"
@@ -1693,6 +1732,7 @@ Resources:
       Environment:
         Variables:
           USER_MEDIA_BUCKET: !Ref UserMediaBucket
+          CUSTOM_ASSETS_TABLE: !Ref CustomAssetsTable
           DEFAULT_STAND_LOGO_DARK_KEY: defaults/logo/logo_stand_letters_white.png
           DEFAULT_STAND_LOGO_LIGHT_KEY: defaults/logo/logo_stand_letters_black.png
       Events:

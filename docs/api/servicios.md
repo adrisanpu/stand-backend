@@ -38,7 +38,7 @@ Sin cuerpo. **200** con `ok`, `appearance` (puede ser `null`), `logo` (`items`, 
 
 ### `POST /v2/user/media` — Preparar la subida o registrar archivos
 
-La consulta distingue dos usos de **la misma ruta**:
+La consulta distingue varios usos de **la misma ruta**:
 
 1. **Con `?action=upload-url`**, envía `files` (1–10 objetos). Cada uno requiere `kind`, `contentType` y `sizeBytes` (entero positivo); `fileName` y `name` son opcionales.
 
@@ -52,9 +52,19 @@ La consulta distingue dos usos de **la misma ruta**:
    **200** con `ok` y `uploadUrls[]`: `kind`, `key`, `url`, `fields`, `expiresIn` (3600 s); logos y fondos incluyen también `id` y `meta`.
    **400** por lista, tipo o tamaño no válido; **500** por depósito no configurado o fallo de firma (`PresignFailed` para logos y fondos).
 2. **Sube el archivo a S3**, no a esta API: envía a `url` un formulario `multipart/form-data` con los `fields` recibidos y el archivo. Para `profile-photo`, termina guardando `key` como `profilePhotoKey` en el perfil; no la registres en la biblioteca.
-3. **Sin `action`**, registra logos y fondos enviando `items`, una lista no vacía con los objetos `meta` anteriores. Cualquier acción distinta de `upload-url` también entra aquí. Son obligatorios `kind`, `id` y `key` propia, bajo `logos/` o `home-backgrounds/` del usuario, sin `..`. Puedes incluir `name`, `fileName` y `sizeBytes`. Para fondos, `contentType` es obligatorio: contrasta tipo y tamaño real en S3. Para logos, guarda los metadatos sin esa comprobación.
+3. **Sin `action`**, registra logos y fondos enviando `items`, una lista no vacía con los objetos `meta` anteriores. Las acciones de recursos personalizados se describen abajo. Son obligatorios `kind`, `id` y `key` propia, bajo `logos/` o `home-backgrounds/` del usuario, sin `..`. Puedes incluir `name`, `fileName` y `sizeBytes`. Para fondos, `contentType` es obligatorio: contrasta tipo y tamaño real en S3. Para logos, guarda los metadatos sin esa comprobación.
 
    **200** con `ok`, `count` y `userId`. Sustituye por `id` y conserva hasta 100 elementos por categoría. **400** por lista, clase, identificador o clave incorrectos, `HomeBackgroundObjectNotFound` o `InvalidHomeBackgroundObject`.
+
+### Recursos personalizados privados
+
+La importación visual externa está aplazada en la rama local `feat/external-asset-packs` de frontend y backend. En `dev` se muestran los originales ya configurados, sin desplegables, prompts ni importadores. Las acciones `asset-upload-url`, `asset-register` y `asset-pack-register` devuelven 410 `CustomVisualsUnavailable`.
+
+Se conserva la infraestructura privada, sin eliminar tablas. Las lecturas `GET /v2/user/media?action=assets` y `action=asset-packs&gameType=STACK` mantienen su ámbito por organizador y paginación (`items`, `nextCursor`, `cursor`), pero no permiten aplicar recursos a partidas ni premios. Sin tabla o bucket configurados devuelven 503 `AssetLibraryUnavailable`.
+
+Las parejas privadas de EMPAREJA2 conservan su editor tradicional de nombres e imágenes. El catálogo privado de premios, logos, fondos de la portada y demás bibliotecas no se retiran.
+
+**Limpieza de dev.** Desde el repositorio backend, `..\.venv\Scripts\python.exe scripts\remove_custom_visuals_dev.py --account <cuenta>` inventaría sin escribir las referencias, registros y claves exactas de los prefijos exclusivos `custom-assets/staged/` y `custom-assets/committed/`. Tras revisar los recuentos, repite con `--apply <review>` usando el digest devuelto. Comprueba cuenta, región, stack de dev, revisiones y ausencia de escritores; rechaza cambios de alcance y detiene el borrado de archivos si quedan referencias. Incluye versiones S3 si existen y verifica el resultado. No borra tablas, buckets, parejas ni premios; no despliega. La rama de feature conserva código, no los archivos remotos eliminados.
 
 ### `PUT /v2/user/media` — Seleccionar logo o guardar tema
 

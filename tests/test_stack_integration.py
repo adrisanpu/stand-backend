@@ -55,6 +55,7 @@ def operator_event(body, **query):
     {"version": 1}, {"version": "2"}, {"unknown": 1}, [],
     {"configVersion": "1"}, {"initialWidth": 3}, {"initialDepth": 2},
     {"layerHeight": 0.24}, {"movementRange": 4}, {"skin": "donut"}, {"skin": None}, {"skin": 1},
+    {"scenario": "barcelona"}, {"scenario": None}, {"scenario": []},
 ])
 def test_config_rejects_invalid_fields(config):
     with pytest.raises(ValueError):
@@ -63,9 +64,18 @@ def test_config_rejects_invalid_fields(config):
 
 def test_config_skin_is_editable_and_legacy_configs_default_to_blocks():
     assert validate_config({"skin": "baklava"})["skin"] == "baklava"
-    legacy = {key: value for key, value in DEFAULT_CONFIG.items() if key != "skin"}
+    legacy = {key: value for key, value in DEFAULT_CONFIG.items() if key not in {"skin", "scenario"}}
     assert game_config({"type": {"STACK": legacy}})["skin"] == "blocks"
     assert validate_config({"initialSpeed": 3}, base=legacy)["skin"] == "blocks"
+
+
+def test_legacy_background_follows_original_piece_until_explicitly_changed():
+    legacy = {**DEFAULT_CONFIG, "skin": "pizza"}
+    del legacy["scenario"]
+    assert game_config({"type": {"STACK": legacy}})["scenario"] == "pizza"
+    changed = validate_config({"skin": "baklava"}, base=legacy)
+    assert changed["skin"] == "baklava" and changed["scenario"] == "pizza"
+    assert validate_config({"scenario": "blocks"}, base=changed) == {**changed, "scenario": "blocks"}
 
 
 def test_config_defaults_and_partial_merge_are_dynamodb_safe():
@@ -108,10 +118,12 @@ def test_create_custom_config_and_reject_invalid_without_writes():
          patch.object(events, "_new_join_code", return_value="ABCDEF"), \
          patch.object(events, "_load_default_quiz_from_catalog", return_value=(None, None)):
         result = events.create(operator_event({
-            "gameType": "STACK", "settings": {"stack": {"initialSpeed": 3}},
+            "gameType": "STACK", "settings": {"stack": {"initialSpeed": 3, "skin": "pizza", "scenario": "baklava"}},
         }))
         assert result["statusCode"] == 201
-        assert table.put_item.call_args.kwargs["Item"]["type"]["STACK"]["initialSpeed"] == 3
+        stored = table.put_item.call_args.kwargs["Item"]["type"]["STACK"]
+        assert stored["initialSpeed"] == 3
+        assert (stored["skin"], stored["scenario"]) == ("pizza", "baklava")
         table.reset_mock()
         for invalid in ({"settings": {"stack": {"initialSpeed": 8}}}, {"playMode": "master"},
                         {"joinChannel": "email"}):
@@ -227,7 +239,7 @@ def test_public_game_preview_returns_stack_config_without_writing(_branding):
     table.update_item.assert_not_called()
 
 
-@pytest.mark.parametrize("field", [field for field in DEFAULT_CONFIG if field != "skin"])
+@pytest.mark.parametrize("field", [field for field in DEFAULT_CONFIG if field not in {"skin", "scenario"}])
 def test_missing_persisted_config_is_rejected_without_silent_defaults(field):
     incomplete = deepcopy(DEFAULT_CONFIG)
     incomplete.pop(field)

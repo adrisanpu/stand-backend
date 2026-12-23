@@ -170,7 +170,11 @@ def _selected_logo(dynamo, owner, *, required=True):
     if (not isinstance(owner, str) or not owner or not isinstance(key, str)
             or not key.startswith(f"users/{owner}/logos/") or len(key) > 1024):
         raise RewardEmailAssetError("RewardEmailAssetsUnavailable")
-    response = boto3.client("s3").get_object(Bucket=bucket, Key=key)
+    return _read_email_png(boto3.client("s3"), bucket, key)
+
+
+def _read_email_png(s3, bucket, key):
+    response = s3.get_object(Bucket=bucket, Key=key)
     body = response.get("Body")
     try:
         size = response.get("ContentLength")

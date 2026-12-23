@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 import boto3
 from botocore.exceptions import ClientError
+from stand_common import custom_assets
 from stand_common.utils import _get_claims, _get_http_method, _read_json_body, _resp, _iso_now, log
 
 dynamodb = boto3.resource("dynamodb")
@@ -13,6 +14,7 @@ s3 = boto3.client("s3")
 
 USERS_TABLE = os.environ.get("USERS_TABLE", "")
 USER_MEDIA_BUCKET = os.environ.get("USER_MEDIA_BUCKET", "")
+CUSTOM_ASSETS_TABLE = os.environ.get("CUSTOM_ASSETS_TABLE", "")
 # Dark UI (oscuro) → white letters; light UI (claro) → black letters
 DEFAULT_STAND_LOGO_DARK_KEY = os.environ.get(
     "DEFAULT_STAND_LOGO_DARK_KEY", "defaults/logo/logo_stand_letters_white.png"
@@ -466,6 +468,24 @@ def lambda_handler(event, context):
     action = ((event.get("queryStringParameters") or {}).get("action") or "").strip().lower()
 
     try:
+        if action in {"asset-upload-url", "asset-register", "assets", "asset-pack-register", "asset-packs"}:
+            if action in {"asset-upload-url", "asset-register", "asset-pack-register"}:
+                return _resp(410, {"error": "CustomVisualsUnavailable"})
+            if not USER_MEDIA_BUCKET or not CUSTOM_ASSETS_TABLE:
+                return _resp(503, {"error": "AssetLibraryUnavailable"})
+            if action == "assets" and method == "GET":
+                cursor = (event.get("queryStringParameters") or {}).get("cursor")
+                result = custom_assets.list_assets(
+                    dynamodb.Table(CUSTOM_ASSETS_TABLE), s3, USER_MEDIA_BUCKET, user_id, cursor,
+                )
+                return _resp(200, result)
+            if action == "asset-packs" and method == "GET":
+                query = event.get("queryStringParameters") or {}
+                return _resp(200, custom_assets.list_packs(
+                    dynamodb.Table(CUSTOM_ASSETS_TABLE), s3, USER_MEDIA_BUCKET,
+                    user_id, query.get("gameType"), query.get("cursor"),
+                ))
+            return _resp(405, {"error": "Method not allowed"})
         if method == "GET":
             return _handle_get(table, user_id)
         if method == "POST" and action == "upload-url":
@@ -477,6 +497,8 @@ def lambda_handler(event, context):
         if method == "DELETE":
             return _handle_delete(event, table, user_id)
         return _resp(405, {"error": f"Method {method} not allowed"})
+    except custom_assets.AssetError as e:
+        return _resp(e.status, {"error": e.code})
     except ValueError as e:
         return _resp(400, {"error": str(e)})
     except Exception as e:

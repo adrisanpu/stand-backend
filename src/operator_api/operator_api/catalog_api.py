@@ -1,14 +1,10 @@
 import os
 
-from boto3.dynamodb.conditions import Key
-
 from stand_common.games.empareja2 import catalog as empareja2_catalog
 from stand_common import empareja2_contributions, game_lifecycle
 from stand_common.utils import _get_claims, _read_json_body, _resp, is_valid_join_code
 
 from operator_api import resources
-
-EMPAREJA2_CATALOG_ID = "EMPAREJA2#CHARACTERS#v1"
 
 
 def empareja2_catalog_pair_count() -> int:
@@ -17,16 +13,7 @@ def empareja2_catalog_pair_count() -> int:
 
 
 def _empareja2_catalog_items():
-    items = []
-    kwargs = {"KeyConditionExpression": Key("catalogId").eq(EMPAREJA2_CATALOG_ID), "ConsistentRead": True}
-    while True:
-        resp = resources.catalog_table.query(**kwargs)
-        items.extend(resp.get("Items") or [])
-        lek = resp.get("LastEvaluatedKey")
-        if not lek:
-            break
-        kwargs["ExclusiveStartKey"] = lek
-    return items
+    return empareja2_catalog.query_items(resources.catalog_table)
 
 
 def list_pairs(event):
@@ -44,8 +31,15 @@ def list_pairs(event):
     bucket = os.environ.get("CHAR_BUCKET")
     if not bucket:
         return _resp(503, {"error": "CatalogImagesUnavailable"})
+    payload = {"ok": True, "pairs": _serialize_pairs(_empareja2_catalog_items(), bucket)}
+    if resources.get_query_params(event).get("includePrivate") == "true":
+        payload["privatePairs"] = _serialize_pairs(empareja2_catalog.private_items(resources.catalog_table, owner), bucket)
+    return _resp(200, payload)
+
+
+def _serialize_pairs(rows, bucket):
     pairs = []
-    for group, items in empareja2_catalog.group_items(_empareja2_catalog_items()):
+    for group, items in empareja2_catalog.group_items(rows):
         characters = []
         for item in items:
             name = item.get("characterName") or "Personaje"
@@ -58,7 +52,7 @@ def list_pairs(event):
                 ),
             })
         pairs.append({"id": group, "characters": characters})
-    return _resp(200, {"ok": True, "pairs": pairs})
+    return pairs
 
 
 def contribute(event, method):

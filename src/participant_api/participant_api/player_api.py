@@ -178,14 +178,14 @@ def _player_response(meta: dict, player: dict, game_id: str, player_id: int, tok
         awards = [row for row in stack_prizes.player_records(participants.dynamo_r, game_id, player_id)
                   if row.get("playerId") == player_id and row.get("id", "").startswith("award_")
                   and row["prize"].get("source") == "stand"]
-        from stand_common.prize_models import valid_model_id
+        from stand_common import prize_visuals
         payload["nativePrizes"] = [{
             "id": row["id"], "name": row["prize"]["name"], "condition": row["condition"],
             "source": "stand", "state": row["state"],
             "emailState": stack_prizes.email_delivery_state(row),
             "emailError": row.get("emailError"),
             "imageUrl": stack_prizes.image_url(row["prize"], meta),
-            **({"modelId": valid_model_id(row["prize"].get("modelId"))} if valid_model_id(row["prize"].get("modelId")) else {}),
+            **prize_visuals.present(row["prize"], meta.get("ownerUserId")),
             "token": issue_prize_token(game_id, player_id, "a", participants.PLAYER_TOKEN_SECRET, award_id=row["id"])
             if row["state"] == "available" else None,
         } for row in awards]

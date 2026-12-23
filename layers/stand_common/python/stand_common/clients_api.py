@@ -156,19 +156,18 @@ def _directory(params, dynamo, owner_id, games_table=None):
 
 
 def _award_view(row, game):
-    from stand_common.prize_models import valid_model_id
+    from stand_common import prize_visuals
 
     prize = row.get("prize") or {}
     source = prize.get("source")
     state = row.get("state")
     is_stand = source == "stand"
     is_kivly = source == "kivly"
-    model_id = valid_model_id(prize.get("modelId"))
     return {
         "id": row["id"],
         "name": prize.get("name"),
         "imageUrl": stack_prizes.image_url(prize, game),
-        **({"modelId": model_id} if model_id else {}),
+        **prize_visuals.present(prize, game.get("ownerUserId") or row.get("ownerUserId")),
         "source": source,
         "condition": row.get("condition"),
         "awardedAt": row.get("createdAt"),

@@ -120,6 +120,86 @@ def _create(body):
         return events.create(operator_event(body)), table
 
 
+def test_style_is_stored_on_create_and_resolved_without_mutating_legacy_events():
+    style = {"scenario": "workbench", "assets": "timer"}
+    response, table = _create({"gameType": "T1MER"})
+    assert response["statusCode"] == 201
+    item = table.put_item.call_args.kwargs["Item"]
+    assert item.pop("gameStyle") == style
+    table.get_item.return_value = {"Item": item}
+    with patch.object(resources, "games_table", table), patch.object(participants, "get_game", return_value=item), \
+            patch.object(overview, "_client_appearance", return_value={}), patch.object(overview, "_t1mer_ranking", return_value=[]):
+        operator = event_read.get(operator_event({}, gameId="ABCDEF", configuration="true"))
+        public = overview.get_game_info({"queryStringParameters": {"gameId": "ABCDEF"}})
+        assert json.loads(operator["body"])["gameStyle"] == json.loads(public["body"])["gameStyle"] == style
+        table.update_item.assert_not_called()
+        result = event_update.update(operator_event({"gameId": "ABCDEF", "showRaffleOnHome": False}), 0)
+        assert result["statusCode"] == 200
+        assert table.update_item.call_args.kwargs["ExpressionAttributeValues"][":style"] == style
+
+
+def test_style_update_rejects_wrong_game_or_stale_revision_before_writing():
+    table = MagicMock()
+    table.get_item.return_value = {"Item": {
+        "gameId": "ABCDEF", "ownerUserId": "owner", "gameType": "BASKET", "configRevision": 4,
+    }}
+    with patch.object(resources, "games_table", table):
+        invalid = operator_event({"gameId": "ABCDEF", "gameStyle": {"scenario": "casino", "assets": "wheel"}})
+        assert event_update.update(invalid, 4)["statusCode"] == 400
+        valid = operator_event({"gameId": "ABCDEF", "gameStyle": {"scenario": "arena", "assets": "ball-hoop"}})
+        assert event_update.update(valid, 3)["statusCode"] == 412
+        table.update_item.assert_not_called()
+        assert event_update.update(valid, 4)["statusCode"] == 200
+        table.update_item.assert_called_once()
+
+
+def test_stale_custom_visuals_are_not_exposed_in_operator_or_public_reads():
+    asset_id = "a" * 32
+    key = f"custom-assets/committed/owner/{asset_id}/" + "b" * 64 + ".png"
+    item = {"gameId": "ABCDEF", "ownerUserId": "owner", "gameType": "T1MER", "configRevision": 4,
+            "visualScenario": {"id": asset_id, "key": key},
+            "visualAssets": {"device": {"id": asset_id, "key": key, "contentType": "model/gltf-binary"}}}
+    table, dynamo, s3 = MagicMock(), MagicMock(), MagicMock()
+    table.get_item.return_value = {"Item": item}
+    asset_table = dynamo.Table.return_value
+    asset_table.get_item.return_value = {"Item": {"contentType": "image/png", "key": key}}
+    s3.generate_presigned_url.return_value = "https://signed"
+    with patch.object(resources, "games_table", table), patch.object(resources, "dynamodb", dynamo), \
+            patch.object(resources, "CUSTOM_ASSETS_TABLE", "assets"), \
+            patch.object(resources, "USER_MEDIA_BUCKET", "bucket"), patch.object(resources, "prize_s3", s3), \
+            patch.object(event_read.event_runtime, "counts", return_value={"playerCount": 0, "validatedCount": 0}):
+        operator = event_read.get(operator_event({}, gameId="ABCDEF", configuration="true"))
+        with patch.object(participants, "get_game", return_value=item), \
+                patch.object(overview, "_client_appearance", return_value={}), \
+                patch.object(overview, "_t1mer_ranking", return_value=[]), \
+                patch.object(overview.boto3, "client", return_value=s3), \
+                patch.dict("os.environ", {"USER_MEDIA_BUCKET": "bucket"}):
+            public = overview.get_game_info({"queryStringParameters": {"gameId": "ABCDEF"}})
+        for response in [operator, public]:
+            value = json.loads(response["body"])
+            assert "visualScenario" not in value and "visualAssets" not in value
+        s3.generate_presigned_url.assert_not_called()
+        table.update_item.assert_not_called()
+
+
+@pytest.mark.parametrize("fields", [
+    {"visualScenario": "a" * 32}, {"visualScenario": None},
+    {"visualAssets": {"device": "a" * 32}}, {"visualAssets": {}},
+])
+def test_custom_visual_updates_are_rejected_without_writing_or_reading_the_asset_library(fields):
+    item = {"gameId": "ABCDEF", "ownerUserId": "owner", "gameType": "T1MER", "configRevision": 4}
+    games, dynamo = MagicMock(), MagicMock()
+    games.get_item.return_value = {"Item": item}
+    assets = dynamo.Table.return_value
+    with patch.object(resources, "games_table", games), patch.object(resources, "dynamodb", dynamo), \
+            patch.object(resources, "CUSTOM_ASSETS_TABLE", "assets"):
+        response = event_update.update(operator_event({"gameId": "ABCDEF", **fields}), 4)
+        assert response["statusCode"] == 400
+        assert json.loads(response["body"])["error"] == "UnsupportedCustomVisuals"
+        assets.get_item.assert_not_called()
+        games.update_item.assert_not_called()
+
+
 @pytest.mark.parametrize("body,expected", [
     ({"gameType": "EMPAREJA2", "playMode": "mobile", "joinChannel": "web"}, ("mobile", "web")),
     ({"gameType": "EMPAREJA2"}, ("mobile", "web")),

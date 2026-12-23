@@ -109,7 +109,7 @@ def test_start_snapshot_and_idempotent_retry_after_config_change():
     attempt = deepcopy(table.player["type"]["STACK"]["attempt"])
     assert attempt["startedAt"].endswith("Z")
     assert attempt["configSnapshot"] == DEFAULT_CONFIG
-    changed = {**META, "type": {"STACK": {**DEFAULT_CONFIG, "initialSpeed": 3}}}
+    changed = {**META, "type": {"STACK": {**DEFAULT_CONFIG, "initialSpeed": 3, "scenario": "pizza", "skin": "baklava"}}}
     retry = stack.store_score("ABCDEF", table, {
         "playerId": 7, "action": "start", "attemptId": "request-1",
     }, changed)

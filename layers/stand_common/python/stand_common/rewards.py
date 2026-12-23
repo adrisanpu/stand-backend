@@ -15,10 +15,10 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import BotoCoreError, ClientError
 
 from stand_common import kivly_registration as registration
-from stand_common import prize_inventory, reward_data, auto_close as stack_auto_close
+from stand_common import prize_inventory, prize_visuals, reward_data, auto_close as stack_auto_close
 from stand_common.game_access import ATTEMPT_GAMES
 from stand_common.kivly import reward_image_url
-from stand_common.prize_models import normalize_model_id, valid_model_id
+from stand_common.prize_models import normalize_model_id
 from stand_common.prizes import prize_image_key
 from stand_common import leaderboard
 from stand_common.games.stack.rules import get_ranking
@@ -273,7 +273,7 @@ def legacy_program(meta):
         catalog.append({"id": "legacy_" + slot, "source": "stand", "name": prize["name"],
                         "stockTotal": 1000,
                         "imageKey": prize.get("imageKey"), "limit": prize.get("limit"),
-                        **({"modelId": valid_model_id(prize.get("modelId"))} if valid_model_id(prize.get("modelId")) else {}),
+                        **prize_visuals.snapshot(prize),
                         **({"sharedPrizeId": prize["sharedPrizeId"]} if prize.get("sharedPrizeId") else {})})
         rule = {"id": "legacy_" + slot, "condition": condition, "mode": "all",
                 "allocations": [{"prizeId": "legacy_" + slot, "quantity": 1}]}
@@ -338,7 +338,7 @@ def upgrade_program(raw):
             "deliveryChannel": "wallet"}
 
 
-def validate_program(raw, meta, conn, rewards, raffles_enabled, shared_catalog=None):
+def validate_program(raw, meta, conn, rewards, raffles_enabled, shared_catalog=None, assets_table=None):
     game_type = (meta.get("gameType") or "").upper()
     allowed_conditions = ({"score", "top_finish", "top_final"}
                           if game_type == "BASKET" else CONDITIONS)
@@ -387,25 +387,25 @@ def validate_program(raw, meta, conn, rewards, raffles_enabled, shared_catalog=N
                                               for slot in ("ranking", "raffle", "validation")):
                 raise PrizeError("InvalidStackPrizeImage", 400)
             if shared:
-                model_id = valid_model_id(shared.get("modelId"))
+                value.update(prize_visuals.snapshot(shared))
             else:
                 try:
                     model_id = normalize_model_id(prize.get("modelId"))
                 except ValueError:
                     raise PrizeError("InvalidStackPrizeModel", 400) from None
+                if model_id is not None:
+                    value["modelId"] = model_id
             limit = prize.get("limit")
             if limit is not None and (type(limit) is not int or limit < 0):
                 raise PrizeError("InvalidStackPrizeLimit", 400)
             value.update(name=shared["name"] if shared else name.strip(),
                          imageKey=key, limit=limit)
-            if model_id is not None:
-                value["modelId"] = model_id
             if shared:
                 value["sharedPrizeId"] = shared_id
         elif value["source"] == "kivly":
             if game_type == "BASKET":
                 raise PrizeError("InvalidStackPrizeSource", 400)
-            if set(prize) - {"id", "source", "name", "rewardId", "locationId", "stockTotal", "imageUrl", "imageKey", "modelId"}:
+            if set(prize) - {"id", "source", "name", "rewardId", "locationId", "stockTotal", "imageUrl", "imageKey", "modelId"} - prize_visuals.INPUT_FIELDS:
                 raise PrizeError("InvalidStackPrize", 400)
             if "imageKey" in prize:
                 key = prize["imageKey"]
@@ -417,6 +417,7 @@ def validate_program(raw, meta, conn, rewards, raffles_enabled, shared_catalog=N
                 value["imageKey"] = key
             try:
                 model_id = normalize_model_id(prize.get("modelId"))
+                value.update(prize_visuals.bind(prize, meta.get("ownerUserId"), assets_table))
             except ValueError:
                 raise PrizeError("InvalidStackPrizeModel", 400) from None
             if model_id is not None:
@@ -528,7 +529,9 @@ def image_url(prize, meta=None):
 
 def program_view(program, meta=None):
     program = upgrade_program(program)
-    return {**program, "catalog": [{**p, **({"imageUrl": image_url(p, meta)}
+    return {**program, "catalog": [{**prize_visuals.without_visual(p),
+                                    **prize_visuals.present(p, (meta or {}).get("ownerUserId")),
+                                    **({"imageUrl": image_url(p, meta)}
                                          if p["source"] == "stand" or "imageKey" in p or p.get("imageUrl") else {})}
                                   for p in program["catalog"]]}
 
@@ -568,7 +571,7 @@ def promotional_rules(meta):
                         "id": p["id"],
                         "name": p["name"],
                         "imageUrl": image_url(p, meta),
-                        **({"modelId": valid_model_id(p.get("modelId"))} if valid_model_id(p.get("modelId")) else {}),
+                        **prize_visuals.present(p, meta.get("ownerUserId")),
                     }
                     for p in configured
                 ],
@@ -1118,7 +1121,7 @@ def public_awards(dynamo, meta, player, issue_token):
         prize = row["prize"]
         awards.append({"id": row["id"], "source": prize["source"], "name": prize["name"],
                        "imageUrl": image_url(prize, meta),
-                       **({"modelId": valid_model_id(prize.get("modelId"))} if valid_model_id(prize.get("modelId")) else {}),
+                       **prize_visuals.present(prize, meta.get("ownerUserId")),
                        "condition": row["condition"], "state": row["state"],
                        **({"instagramDmState": row["instagramDmState"]} if row.get("instagramDmState") else {}),
                        "deliveryChannel": "wallet",
@@ -1205,7 +1208,7 @@ def redeem(dynamo, game_id, player_id, award_id):
             raise PrizeError(exc.code, exc.status) from None
         return {
             "name": row["prize"]["name"], "limit": None, "imageUrl": image_url(row["prize"], meta),
-            **({"modelId": valid_model_id(row["prize"].get("modelId"))} if valid_model_id(row["prize"].get("modelId")) else {}),
+            **prize_visuals.present(row["prize"], meta.get("ownerUserId")),
         }
     try:
         table(dynamo).update_item(
@@ -1220,7 +1223,7 @@ def redeem(dynamo, game_id, player_id, award_id):
         raise
     return {
         "name": row["prize"]["name"], "limit": None, "imageUrl": image_url(row["prize"]),
-        **({"modelId": valid_model_id(row["prize"].get("modelId"))} if valid_model_id(row["prize"].get("modelId")) else {}),
+        **prize_visuals.present(row["prize"], row.get("ownerUserId")),
     }
 
 RELEASABLE_STATES = {"stand": {"available", "instagram_required"},

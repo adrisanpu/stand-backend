@@ -8,7 +8,7 @@ from stand_common import home_canvas
 from tests.email_fake import FakeDynamoError
 from tests.test_game_players import event, game, response_body
 
-from operator_api import events, resources
+from operator_api import event_prizes, events, resources
 
 
 def test_new_and_legacy_canvas_shapes_are_distinct_and_deterministic():
@@ -17,15 +17,13 @@ def test_new_and_legacy_canvas_shapes_are_distinct_and_deterministic():
         "landscape": {"background": None, "items": []},
         "portrait": {"background": None, "items": []},
     }
-    game = {"gameType": "T1MER", "showRaffleOnHome": False}
-    first = home_canvas.initial(game)
-    assert first == home_canvas.initial(game)
-    assert {item["type"] for item in first["landscape"]["items"]} == {
-        "logo", "players", "qr", "prizes", "ranking",
-    }
-    assert {item["type"] for item in first["portrait"]["items"]} == {
-        "logo", "players", "qr", "prizes", "ranking",
-    }
+    first = home_canvas.initial()
+    assert first == home_canvas.validate(home_canvas.initial())
+    for orientation, axis in (("landscape", "x"), ("portrait", "y")):
+        items = first[orientation]["items"]
+        assert [i["type"] for i in items] == ["logo", "text", "qr", "demo"]
+        assert items[-1][axis] == 16
+        assert all(i[axis] + i["w" if axis == "x" else "h"] <= 16 for i in items[:-1])
     assert home_canvas.resolved({"gameType": "LETRAS"}) != home_canvas.empty()
 
 
@@ -33,8 +31,24 @@ def _text(x=0, y=0, **extra):
     return {"id": "copy", "type": "text", "x": x, "y": y, "w": 2, "h": 1, **extra}
 
 
+def test_demo_phone_frame_option_is_preserved_and_validated():
+    canvas = home_canvas.initial()
+    demo = canvas["landscape"]["items"][-1]
+    for enabled in (True, False):
+        demo["showPhoneFrame"] = enabled
+        assert home_canvas.validate(canvas)["landscape"]["items"][-1]["showPhoneFrame"] is enabled
+    for invalid in (None, 1, "false"):
+        demo["showPhoneFrame"] = invalid
+        with pytest.raises(home_canvas.HomeCanvasError, match="InvalidHomeCanvasPhoneFrame"):
+            home_canvas.validate(canvas)
+    del demo["showPhoneFrame"]
+    canvas["landscape"]["items"][0]["showPhoneFrame"] = False
+    with pytest.raises(home_canvas.HomeCanvasError, match="InvalidHomeCanvasItem"):
+        home_canvas.validate(canvas)
+
+
 def test_saved_canvas_resolves_dynamodb_numbers_without_changing_revision():
-    canvas = home_canvas.initial({"gameType": "LETRAS", "showRaffleOnHome": False})
+    canvas = home_canvas.initial()
     canvas["landscape"]["items"].append(_text(0, 9, text="Welcome", fontSize=32))
     stored = json.loads(json.dumps(canvas), parse_int=Decimal)
     assert type(stored["version"]) is Decimal
@@ -222,13 +236,38 @@ def test_home_read_returns_minimal_seeded_canvas_even_when_read_only():
     assert response["statusCode"] == 200, payload
     assert set(payload) == {
         "ok", "gameId", "gameType", "homeCanvas", "homeRevision",
-        "homeBackgroundUrls", "readOnly", "showRaffleOnHome",
+        "homeBackgroundUrls", "readOnly", "showRaffleOnHome", "homeDemo",
     }
     assert payload["readOnly"] is True
+    assert payload["homeDemo"]["prizes"] == []
     assert payload["showRaffleOnHome"] is False
-    assert "ranking" in {item["type"] for item in payload["homeCanvas"]["landscape"]["items"]}
+    assert "demo" in {item["type"] for item in payload["homeCanvas"]["landscape"]["items"]}
     assert "raffle" not in {item["type"] for item in payload["homeCanvas"]["landscape"]["items"]}
     assert payload["homeBackgroundUrls"] == {"landscape": None, "portrait": None}
+
+
+def test_demo_only_exposes_available_prize_names_and_never_issues_awards():
+    item = {"gameId": "ABC123", "gameType": "LETRAS", "ownerUserId": "owner",
+            "prizeCatalog": {"validation": {"name": "Bag", "limit": 2, "imageKey": "private"},
+                             "raffle": {"name": "Sold out", "limit": 3}}}
+    with patch.object(event_prizes.prize_inventory, "capacity", return_value={
+        "validation": {"remaining": 1}, "raffle": {"remaining": 0},
+    }):
+        assert event_prizes.home_demo_prizes(item) == [{"name": "Bag"}]
+    with patch.object(event_prizes.prize_inventory, "capacity", return_value=None):
+        assert event_prizes.home_demo_prizes(item) == []
+
+
+def test_demo_uses_remaining_wheel_reservations_not_the_panel_weight():
+    item = {"gameId": "ABC123", "gameType": "RULETA", "ownerUserId": "owner",
+            "type": {"RULETA": {"prizeReservations": {"p": 2}}}}
+    with patch.object(resources, "get_user", return_value={"sharedPrizeCatalog": [{"id": "p", "name": "Bag"}]}), \
+            patch.object(event_prizes.prize_inventory, "enabled", return_value=True), \
+            patch.object(event_prizes.prize_inventory, "event_usage") as usage:
+        usage.return_value = {"ABC123": {"assigned": 1}}
+        assert event_prizes.home_demo_prizes(item) == [{"name": "Bag", "sharedPrizeId": "p"}]
+        usage.return_value = {"ABC123": {"assigned": 2}}
+        assert event_prizes.home_demo_prizes(item) == []
 
 
 def test_existing_game_get_adds_fresh_signed_home_background_urls():
@@ -283,7 +322,7 @@ def test_home_read_and_background_save_enforce_owner_and_key_prefix():
     table.update_item.assert_not_called()
 
 
-def test_game_creation_persists_explicit_empty_home_canvas():
+def test_game_creation_persists_editable_home_and_skips_migration():
     table = MagicMock()
     with patch.object(resources, "games_table", table), \
             patch.object(resources, "get_user", return_value={"plan": "PRO"}), \
@@ -295,7 +334,8 @@ def test_game_creation_persists_explicit_empty_home_canvas():
         )
     assert response["statusCode"] == 201
     created = table.put_item.call_args.kwargs["Item"]
-    assert created["homeCanvas"] == home_canvas.empty()
+    assert created["homeCanvas"] == home_canvas.initial()
+    assert created["homeTemplateVersion"] == home_canvas.TEMPLATE_VERSION
 
 
 def test_free_home_save_allows_layout_and_text_but_uses_independent_revision():
@@ -303,16 +343,16 @@ def test_free_home_save_allows_layout_and_text_but_uses_independent_revision():
         "gameId": "ABC123", "gameType": "LETRAS", "ownerUserId": "owner",
         "isActive": True, "showRaffleOnHome": False,
     }
-    canvas = home_canvas.initial(item)
+    canvas = home_canvas.initial()
     canvas["landscape"]["items"].append(_text(0, 9, text="Welcome"))
-    canvas["portrait"]["items"].append(_text(0, 20, text="Welcome"))
+    canvas["portrait"]["items"].append(_text(0, 10, text="Welcome"))
     canvas["landscape"]["items"][0]["backgroundColor"] = "#123456"
     canvas["landscape"]["fontSize"] = 96
     canvas["landscape"]["bold"] = True
     canvas["landscape"]["items"][0]["bold"] = False
     canvas["landscape"]["items"][0]["fontSize"] = 32
     canvas["portrait"]["items"][0]["backgroundColor"] = "transparent"
-    expected = home_canvas.revision(home_canvas.initial(item))
+    expected = home_canvas.revision(home_canvas.initial())
     table = MagicMock()
     table.get_item.return_value = {"Item": item}
     with patch.object(resources, "games_table", table), \
@@ -342,7 +382,7 @@ def test_free_home_save_rejects_premium_background_or_custom_text_color(change):
         "gameId": "ABC123", "gameType": "LETRAS", "ownerUserId": "owner",
         "isActive": True, "showRaffleOnHome": False,
     }
-    canvas = home_canvas.initial(item)
+    canvas = home_canvas.initial()
     if change == "background":
         canvas["landscape"]["background"] = {
             "key": "users/owner/home-backgrounds/image.png", "type": "image",
@@ -356,7 +396,7 @@ def test_free_home_save_rejects_premium_background_or_custom_text_color(change):
         response = game.lambda_handler(
             _canvas_event("PUT", body={
                 "gameId": "ABC123", "homeCanvas": canvas,
-                "expectedHomeRevision": home_canvas.revision(home_canvas.initial(item)),
+                "expectedHomeRevision": home_canvas.revision(home_canvas.initial()),
             }), None,
         )
     assert response["statusCode"] == 403

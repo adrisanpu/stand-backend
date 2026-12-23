@@ -7,7 +7,7 @@ from botocore.exceptions import ClientError
 from stand_common import kivly_registration as registration
 from stand_common.game_access import ATTEMPT_GAMES
 from stand_common import rewards as prizes
-from stand_common import game_lifecycle, reward_conditions, prize_inventory, auto_close as stack_auto_close
+from stand_common import game_lifecycle, reward_conditions, prize_inventory, prize_visuals, auto_close as stack_auto_close
 from stand_common.prizes import staged_prize_image_key
 from stand_common.utils import _get_claims, _read_json_body, _resp, _json_sanitize, get_game_type_blob
 
@@ -109,6 +109,11 @@ def handle(event, method, dynamo, raffles_enabled, read_image):
             if body["expectedRevision"] != program_revision(existing, previous_schedule):
                 raise prizes.PrizeError("RewardConditionsChanged")
             raw = {**_json_sanitize(existing), "rules": body["rules"]}
+            for prize in raw["catalog"]:
+                for field in prize_visuals.ASSETS:
+                    asset = prize.pop(field, None)
+                    if asset and prize["source"] == "kivly":
+                        prize[field + "Id"] = asset["id"]
         elif body.get("action") == "catalog":
             if set(body) != {"gameId", "action", "program"} or not isinstance(body["program"], dict):
                 raise prizes.PrizeError("InvalidStackPrizeProgram", 400)
@@ -147,7 +152,8 @@ def handle(event, method, dynamo, raffles_enabled, read_image):
                     p["imageKey"] = committed
         users = dynamo.Table(os.environ["USERS_TABLE"])
         shared_catalog = (users.get_item(Key={"userId": owner}, ConsistentRead=True).get("Item") or {}).get("sharedPrizeCatalog") or []
-        program = prizes.validate_program(raw, meta, conn, rewards, raffles_enabled(owner), shared_catalog)
+        assets = dynamo.Table(os.environ["CUSTOM_ASSETS_TABLE"]) if os.environ.get("CUSTOM_ASSETS_TABLE") else None
+        program = prizes.validate_program(raw, meta, conn, rewards, raffles_enabled(owner), shared_catalog, assets)
         rows = prizes.award_records(dynamo, meta["gameId"])
         stock = prizes.updated_stock(meta, program, rows)
         if conditions_only:
@@ -216,6 +222,7 @@ def response(dynamo, meta):
                    if get_game_type_blob(p, game_type).get("attempt", {}).get("status") == "started"]
     rows = prizes.award_records(dynamo, meta["gameId"])
     awards = [{"id": r["id"], "playerId": r["playerId"], "name": r["prize"]["name"],
+               **prize_visuals.present(r["prize"], meta.get("ownerUserId")),
                "source": r["prize"]["source"], "condition": r["condition"], "state": r["state"],
                "deliveryChannel": r.get("deliveryChannel", "wallet"),
                "emailState": prizes.email_delivery_state(r), "emailError": r.get("emailError"),

@@ -4,7 +4,7 @@ import secrets
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
-from stand_common import game_deletion, game_lifecycle, home_canvas, rewards as stack_prizes
+from stand_common import game_deletion, game_lifecycle, game_styles, home_canvas, rewards as stack_prizes
 from stand_common.game_access import GameAccessError, access_for_create
 from stand_common.game_runtime.registry import GAMES
 from stand_common.utils import (
@@ -136,6 +136,7 @@ def create(event):
 
     plugin = GAMES[game_type]
     try:
+        style = game_styles.resolve(game_type, body)
         config = game_settings.configure(plugin, body.get("settings", {}), owner_user_id)
     except ValueError as exc:
         return _resp(400, {"error": str(exc)})
@@ -195,9 +196,11 @@ def create(event):
             "maxPlayers": max_players,
             "configRevision": 0,
             "gameVersion": plugin.version,
+            **style,
             "raffleWinners": [],
             "showRaffleOnHome": body.get("showRaffleOnHome", True),
-            "homeCanvas": home_canvas.empty(),
+            "homeCanvas": home_canvas.initial(),
+            "homeTemplateVersion": home_canvas.TEMPLATE_VERSION,
             "setupReview": event_setup.initial_setup_review(),
             "requiresValidation": not plugin.evidence,
             "playMode": access["playMode"],

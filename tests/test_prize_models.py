@@ -1,10 +1,42 @@
 from email import policy
 from email.parser import BytesParser
+from unittest.mock import MagicMock
 
 import pytest
 
-from stand_common import prize_models, prizes, reward_email, shared_prizes, rewards as stack_prizes
+from stand_common import prize_models, prize_visuals, prizes, reward_email, shared_prizes, rewards as stack_prizes
 from tests.test_shared_prizes import MemoryTable
+
+
+def test_original_prize_models_survive_stale_private_references_without_signing():
+    visual = {"id": "a" * 32, "contentType": "model/gltf-binary",
+              "key": f"custom-assets/committed/owner/{'a' * 32}/{'c' * 64}.glb"}
+    prize = {"id": "cup", "name": "Cup", "modelId": "entrada", "visualAsset": visual}
+    for fields in [{"visualAssetId": "a" * 32}, {"previewAssetId": "b" * 32}]:
+        with pytest.raises(ValueError, match="UnsupportedPrizeVisual"):
+            prize_visuals.bind(fields, "owner", MagicMock())
+    with pytest.raises(ValueError):
+        shared_prizes.validate([{"id": "cup", "name": "Cup", "visualAssetId": "a" * 32}])
+    assert prize_visuals.snapshot(prize) == {"modelId": "entrada"}
+    shared = [prize]
+    native = prizes.validate_prize_catalog(
+        {"ranking": {"name": "Cup", "limit": 3, "sharedPrizeId": "cup"}},
+        "T1MER", False, "owner", "ABC123", shared_catalog=shared,
+    )
+    assert native["ranking"]["modelId"] == "entrada"
+    assert "visualAsset" not in native["ranking"]
+    s3 = MagicMock()
+    view = prizes.serialize_prize_catalog(native, "owner", "ABC123", "media", s3.generate_presigned_url)
+    assert view["ranking"]["modelId"] == "entrada"
+    assert "visualAsset" not in view["ranking"] and "previewAsset" not in view["ranking"]
+    s3.generate_presigned_url.assert_not_called()
+    games = MemoryTable([{"gameId": "ABC123", "ownerUserId": "owner", "prizeCatalog": {
+        "ranking": {**prize, "sharedPrizeId": "cup", "limit": 3}}}], "gameId")
+    shared_prizes.synchronize(games, "owner", [{"id": "cup", "name": "Cup", "modelId": "entrada"}])
+    game = games.items["ABC123"]
+    item = game["prizeCatalog"]["ranking"]
+    assert item["modelId"] == "entrada"
+    assert "visualAsset" not in item and "previewAsset" not in item
 
 
 def test_all_five_prize_models_have_valid_packaged_pngs():

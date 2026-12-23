@@ -9,6 +9,7 @@ from decimal import Decimal
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
+from stand_common import prize_visuals
 from stand_common.utils import _iso_now, _json_sanitize
 from stand_common.game_access import ATTEMPT_GAMES, KIVLY_GAMES
 
@@ -488,8 +489,8 @@ def definitions(dynamo, owner, games=None):
                 continue
             if pid not in entries:
                 entries[pid] = {**prize, "id": pid, "source": prize.get("source", "stand"), "games": []}
-            elif not entries[pid].get("modelId") and prize.get("modelId"):
-                entries[pid]["modelId"] = prize["modelId"]
+            elif not prize_visuals.snapshot(entries[pid]):
+                entries[pid].update(prize_visuals.snapshot(prize))
             game = {"gameId": meta["gameId"], "name": meta.get("gameName") or meta["gameId"],
                     "active": bool(meta.get("isActive", True)) and not meta.get("archivedAt")
                         and not meta.get("deletionStartedAt") and meta.get("lifecycleState", "active") == "active"
@@ -602,7 +603,8 @@ def handle(event, method, dynamo):
                         "error": "EventReservationRequired" if missing else
                             "ReservationBelowAssigned" if any(game["assigned"] > game["limit"] for game in entry["games"]) else None,
                     }
-                catalog.append({**entry, "inventory": row, "reservation": reservation,
+                catalog.append({**prize_visuals.without_visual(entry), **prize_visuals.present(entry, owner),
+                                "inventory": row, "reservation": reservation,
                                 "canjeados": None if entry["source"] == "kivly" else row["redeemed"] + row["historicalRedeemed"]})
             game_ids = sorted(game["gameId"] for game in games)
             import_rows = {gid: table(dynamo).get_item(

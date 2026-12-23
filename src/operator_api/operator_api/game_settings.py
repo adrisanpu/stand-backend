@@ -3,6 +3,7 @@ from typing import NamedTuple
 
 from botocore.exceptions import ClientError
 
+from stand_common import game_styles
 from stand_common.game_access import access_for_update
 from stand_common.game_runtime.registry import GAMES
 from stand_common.utils import _resp
@@ -53,9 +54,12 @@ def save(write, item, settings, body):
     plugin = GAMES.get(item.get("gameType"))
     if not plugin:
         return _resp(400, {"error": "UnsupportedGameType"})
+    if {"visualScenario", "visualAssets"} & body.keys():
+        return _resp(400, {"error": "UnsupportedCustomVisuals"})
     try:
         access = (access_for_update(item, body.get("playMode"), body.get("joinChannel"))
                   if {"playMode", "joinChannel"} & body.keys() else {})
+        style = game_styles.resolve(plugin.name, body if "gameStyle" in body else item)
         config = configure(plugin, settings, write.owner, item)
     except ValueError as exc:
         return _resp(400, {"error": str(exc)})
@@ -68,14 +72,14 @@ def save(write, item, settings, body):
     else:
         condition += " AND attribute_not_exists(configRevision)"
     assignments = ["configRevision = :next", "updatedAt = :u"]
-    fields = {**body, **access}
+    fields = {**body, **access, **style}
     if "participantFields" in fields:
         if "formRevision" in item:
             condition += " AND formRevision = :formRevision"
             values[":formRevision"] = item["formRevision"]
         else:
             condition += " AND attribute_not_exists(formRevision)"
-    for name, param in (("participantFields", ":pf"), ("showRaffleOnHome", ":show"),
+    for name, param in (("participantFields", ":pf"), ("showRaffleOnHome", ":show"), ("gameStyle", ":style"),
                         ("prizeNotification", ":notification"), ("playMode", ":pm"), ("joinChannel", ":jc")):
         if name in fields:
             assignments.append(f"{name} = {param}")

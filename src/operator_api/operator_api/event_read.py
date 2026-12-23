@@ -1,7 +1,7 @@
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
-from stand_common import event_runtime, game_forms, game_lifecycle, home_canvas, reward_conditions, rewards as stack_prizes
+from stand_common import event_runtime, game_forms, game_lifecycle, game_styles, home_canvas, reward_conditions, rewards as stack_prizes
 from stand_common.games.basket import rules as basket_rules
 from stand_common.games.cross import rules as cross_rules
 from stand_common.games.drive import rules as drive_rules
@@ -180,6 +180,18 @@ def get(event):
         except game_forms.FormError as exc:
             return _resp(exc.status, {"error": exc.code})
         if params.get("configuration") == "true":
+            try:
+                payload.update(game_styles.resolve(item["gameType"], item))
+            except ValueError as exc:
+                return _resp(409, {"error": str(exc)})
+            if item.get("visualScenario") is not None or item.get("visualAssets"):
+                from stand_common import custom_assets
+                try:
+                    payload.update(custom_assets.present_visuals(
+                        item, owner_user_id, resources.prize_s3, resources.USER_MEDIA_BUCKET,
+                    ))
+                except ValueError as exc:
+                    return _resp(409, {"error": str(exc)})
             payload["thumbnail"] = event_thumbnail.describe(item)
             payload["configuration"] = (item.get("type") or {}).get(item.get("gameType"), {})
             payload["rewardConditionsRevision"] = reward_conditions.revision(item.get("prizeCatalog") or {})

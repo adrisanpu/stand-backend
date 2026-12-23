@@ -7,6 +7,7 @@ import time
 import uuid
 
 from botocore.exceptions import ClientError
+from stand_common import game_styles
 from stand_common.games.empareja2 import catalog as empareja2_catalog
 from stand_common.prizes import MAX_PRIZE_IMAGE_BYTES, validate_png
 from stand_common.utils import _iso_now, log
@@ -29,12 +30,18 @@ def _token(value):
     return value
 
 
+def _staged_prefix(owner, game_id, visibility):
+    if visibility not in ("private", "shared"):
+        raise CatalogError("InvalidVisibility")
+    return f"empareja2/staged/{owner}/{game_id}/" + ("private/" if visibility == "private" else "")
+
+
 def upload_url(s3, bucket, owner, game_id, body):
     contribution = _token(body.get("uploadId"))
     size = body.get("sizeBytes")
     if type(size) is not int or not 1 <= size <= MAX_PRIZE_IMAGE_BYTES:
         raise CatalogError("InvalidImageSize")
-    key = f"empareja2/staged/{owner}/{game_id}/{contribution}.png"
+    key = _staged_prefix(owner, game_id, body.get("visibility", "shared")) + contribution + ".png"
     result = s3.generate_presigned_post(
         Bucket=bucket, Key=key,
         Fields={"Content-Type": "image/png"},
@@ -83,13 +90,15 @@ def release_lock(catalog, key, token):
 def _publish(dynamo, games, catalog, s3, bucket, char_bucket, owner, game, body, items, op):
     pairs = body.get("pairs")
     num_pairs = body.get("numPairs")
+    visibility = body.get("visibility", "shared")
+    prefix = _staged_prefix(owner, game["gameId"], visibility)
+    select_new = body.get("selectNewPairs", False)
+    if type(select_new) is not bool:
+        raise CatalogError("InvalidSelectedPairIds")
     if not isinstance(pairs, list) or not 1 <= len(pairs) <= MAX_PAIRS:
         raise CatalogError("InvalidPairCount")
-    if type(num_pairs) is not int or not 1 <= num_pairs <= len(empareja2_catalog.group_items(items)):
-        raise CatalogError("InvalidDifficulty")
     normalized = []
     seen = set()
-    prefix = f"empareja2/staged/{owner}/{game['gameId']}/"
     for pair in pairs:
         if not isinstance(pair, list) or len(pair) != 2:
             raise CatalogError("EachPairRequiresTwoCharacters")
@@ -108,7 +117,11 @@ def _publish(dynamo, games, catalog, s3, bucket, char_bucket, owner, game, body,
             seen.add(key)
             chars.append({"name": name.strip(), "imageKey": key})
         normalized.append(chars)
-    digest = hashlib.sha256(json.dumps({"pairs": normalized, "numPairs": num_pairs}, sort_keys=True).encode()).hexdigest()
+    intent = {"pairs": normalized, "numPairs": num_pairs}
+    for option in ("visibility", "selectNewPairs", "selectedPairIds", "expectedRevision"):
+        if option in body:
+            intent[option] = body[option]
+    digest = hashlib.sha256(json.dumps(intent, sort_keys=True).encode()).hexdigest()
     marker_key = {"catalogId": META_ID, "pairId": f"OP#{owner}#{op}"}
 
     def committed():
@@ -116,11 +129,32 @@ def _publish(dynamo, games, catalog, s3, bucket, char_bucket, owner, game, body,
         if marker:
             if marker.get("digest") != digest or marker.get("gameId") != game["gameId"]:
                 raise CatalogError("ContributionIdConflict", 409)
-            return True
-        return False
+            return {"ok": True, "alreadyPublished": True, **marker.get("result", {})}
+        return None
 
-    if committed():
-        return {"ok": True, "alreadyPublished": True}
+    if previous := committed():
+        return previous
+    expected = body.get("expectedRevision")
+    if "expectedRevision" in body and (type(expected) is not int or expected != game.get("configRevision", 0)):
+        raise CatalogError("GameChanged", 409)
+    types = game.get("type") or {}
+    config = dict(types.get("EMPAREJA2") or {})
+    ids = body.get("selectedPairIds", config.get("selectedPairIds"))
+    if ids is not None:
+        try:
+            empareja2_catalog.selected_groups(ids, items, catalog, owner, allow_empty=select_new)
+        except ValueError as exc:
+            raise CatalogError("InvalidSelectedPairIds") from exc
+    else:
+        shared = empareja2_catalog.group_items(items)
+        if type(num_pairs) is not int or not 1 <= num_pairs <= len(shared):
+            raise CatalogError("InvalidDifficulty")
+        if select_new:
+            ids = [group for group, rows in shared[:num_pairs] if len(rows) == 2]
+        config.pop("selectedPairIds", None)
+    private = visibility == "private"
+    partition = empareja2_catalog.private_id(owner) if private else empareja2_catalog.SHARED_ID
+    group_prefix = empareja2_catalog.PRIVATE_PREFIX if private else "CONTRIB#"
     images = []
     for pair in normalized:
         for character in pair:
@@ -158,10 +192,26 @@ def _publish(dynamo, games, catalog, s3, bucket, char_bucket, owner, game, body,
         current = int(counter.get("value", 0)) if counter else 0
         if current < 0 or current + len(normalized) > 1_000_000_000:
             raise CatalogError("CatalogCapacityExceeded", 409)
-        types = game.get("type") or {}
-        next_types = {**types, "EMPAREJA2": {**(types.get("EMPAREJA2") or {}), "numPairs": num_pairs}}
+        new_ids = [f"{group_prefix}{current + index:020d}" for index in range(1, len(normalized) + 1)]
+        result = {}
+        if ids is not None:
+            config["selectedPairIds"] = ids + (new_ids if select_new else [])
+            num_pairs = len(config["selectedPairIds"])
+            result["selectedPairIds"] = config["selectedPairIds"]
+        next_types = {**types, "EMPAREJA2": {**config, "numPairs": num_pairs}}
         condition = "ownerUserId = :owner AND gameType = :gt AND attribute_not_exists(archivedAt) AND attribute_not_exists(deletedAt) AND attribute_not_exists(deletionStartedAt)"
         values = {":owner": owner, ":gt": "EMPAREJA2", ":next": next_types, ":now": _iso_now()}
+        values[":style"] = game_styles.resolve("EMPAREJA2", {})["gameStyle"]
+        update = "SET #type = :next, updatedAt = :now, gameStyle = if_not_exists(gameStyle, :style)"
+        if expected is not None or "configRevision" in game:
+            revision = int(game.get("configRevision", 0))
+            if "configRevision" in game:
+                condition += " AND configRevision = :revision"
+                values[":revision"] = revision
+            else:
+                condition += " AND attribute_not_exists(configRevision)"
+            update += ", configRevision = :nextRevision"
+            values[":nextRevision"] = result["configRevision"] = revision + 1
         if "type" in game:
             condition += " AND #type = :previous"
             values[":previous"] = game["type"]
@@ -169,10 +219,10 @@ def _publish(dynamo, games, catalog, s3, bucket, char_bucket, owner, game, body,
             condition += " AND attribute_not_exists(#type)"
         actions = [
             {"Update": {"TableName": games.name, "Key": {"gameId": game["gameId"]},
-                        "UpdateExpression": "SET #type = :next, updatedAt = :now",
+                        "UpdateExpression": update,
                         "ConditionExpression": condition, "ExpressionAttributeNames": {"#type": "type"},
                         "ExpressionAttributeValues": values}},
-            {"Put": {"TableName": catalog.name, "Item": {**marker_key, "digest": digest, "gameId": game["gameId"]},
+            {"Put": {"TableName": catalog.name, "Item": {**marker_key, "digest": digest, "gameId": game["gameId"], "result": result},
                      "ConditionExpression": "attribute_not_exists(catalogId)"}},
             {"Update": {"TableName": catalog.name, "Key": counter_key,
                         "UpdateExpression": "SET #v = :next",
@@ -181,9 +231,9 @@ def _publish(dynamo, games, catalog, s3, bucket, char_bucket, owner, game, body,
                         "ExpressionAttributeValues": {":next": current + len(normalized), **({":old": current} if counter else {})}}},
         ]
         for index, pair in enumerate(normalized, 1):
-            group = f"CONTRIB#{current + index:020d}"
+            group = new_ids[index - 1]
             for position, character in enumerate(pair, 1):
-                row = {"catalogId": "EMPAREJA2#CHARACTERS#v1", "pairId": f"{group}#CHAR#{position}",
+                row = {"catalogId": partition, "pairId": f"{group}#CHAR#{position}",
                        "pairGroupId": group, "characterId": -((current + index - 1) * 2 + position),
                        "characterName": character["name"],
                        "imageKey": character["destination"]}
@@ -191,13 +241,14 @@ def _publish(dynamo, games, catalog, s3, bucket, char_bucket, owner, game, body,
                                          "ConditionExpression": "attribute_not_exists(catalogId)"}})
         try:
             dynamo.meta.client.transact_write_items(TransactItems=actions)
-            return {"ok": True, "alreadyPublished": False}
+            return {"ok": True, "alreadyPublished": False, **result}
         except ClientError as exc:
             if exc.response.get("Error", {}).get("Code") != "TransactionCanceledException":
                 raise
-            if committed():
-                return {"ok": True, "alreadyPublished": True}
+            if previous := committed():
+                return previous
             latest = games.get_item(Key={"gameId": game["gameId"]}, ConsistentRead=True).get("Item")
-            if not latest or latest.get("type") != game.get("type") or latest.get("ownerUserId") != owner:
+            if (not latest or latest.get("type") != game.get("type") or latest.get("ownerUserId") != owner
+                    or latest.get("configRevision") != game.get("configRevision")):
                 raise CatalogError("GameChanged", 409) from exc
     raise CatalogError("CatalogBusy", 409)

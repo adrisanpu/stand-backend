@@ -2,7 +2,7 @@ import os
 
 import boto3
 
-from stand_common import event_runtime, game_forms, kivly_registration, kivly_rewards, auto_close as stack_auto_close, rewards as stack_prizes
+from stand_common import custom_assets, event_runtime, game_forms, game_styles, kivly_registration, kivly_rewards, auto_close as stack_auto_close, rewards as stack_prizes
 from stand_common.games.basket import rules as basket_rules
 from stand_common.games.cross import rules as cross_rules
 from stand_common.games.drive import rules as drive_rules
@@ -109,6 +109,10 @@ def get_game_info(event):
     if game_type not in GAMES:
         return _resp(400, {"error": "UnsupportedGameType"})
     try:
+        style = game_styles.resolve(game_type, item)
+    except ValueError as exc:
+        return _resp(400, {"ok": False, "error": str(exc)})
+    try:
         configured_fields = effective_participant_fields(item)
     except ValueError:
         return _resp(400, {"ok": False, "error": "InvalidParticipantFields"})
@@ -124,6 +128,7 @@ def get_game_info(event):
         "gameName": item.get("gameName"),
         "gameType": item.get("gameType"),
         "capabilities": GAMES[game_type].capabilities(),
+        **style,
         "isActive": bool(item.get("isActive", True)),
         **({"lifecycleState": item["lifecycleState"]} if item.get("lifecycleState") else {}),
         "playMode": access["playMode"],
@@ -134,6 +139,13 @@ def get_game_info(event):
         "joinUrl": _public_join_url(game_id, access["joinChannel"]),
         **game_forms.public_config(item),
     }
+    if item.get("visualScenario") is not None or item.get("visualAssets"):
+        try:
+            payload.update(custom_assets.present_visuals(
+                item, item.get("ownerUserId"), boto3.client("s3"), os.environ.get("USER_MEDIA_BUCKET"), public=True,
+            ))
+        except ValueError as exc:
+            return _resp(409, {"ok": False, "error": str(exc)})
     try:
         loyalty = kivly_registration.game_settings(item)
     except (kivly_registration.RegistrationError, kivly_registration.KivlyError) as exc:

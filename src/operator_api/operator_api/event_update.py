@@ -17,7 +17,7 @@ def command(event, route, method):
     body = event["body"]
     fields = set(body) - {"gameId"}
     if method == "PATCH" and route == "event/configuration":
-        if not fields or fields - {"settings", "prizeNotification", "participantFields",
+        if not fields or fields - {"settings", "gameStyle", "visualScenario", "visualAssets", "prizeNotification", "participantFields",
                                    "playMode", "joinChannel", "showRaffleOnHome"}:
             raise RequestError("InvalidConfiguration")
         revision = header(event, "if-match")
@@ -48,10 +48,15 @@ def command(event, route, method):
     return update(event)
 
 
+def _without_asset_references(item):
+    return {key: value for key, value in item.items()
+            if key not in {"visualAssets", "visualScenario", "prizeCatalog", "rewardProgram"}}
+
+
 def close_response(item, status):
     state = game_lifecycle.state(item)
     pending = state == "closing"
-    return _resp(status, {"ok": True, "game": item, "operationId": item.get("closeCycle"),
+    return _resp(status, {"ok": True, "game": _without_asset_references(item), "operationId": item.get("closeCycle"),
                           "status": "pending" if pending else "completed" if state == "inactive" else "failed",
                           "message": "Closing" if pending else "Game updated successfully"})
 
@@ -171,7 +176,7 @@ def _has_changes(body, settings):
         any(body.get(key) is not None for key in ("isActive", "participantFields", "joinChannel", "playMode"))
         or bool(settings)
         or bool(body.keys() & {
-            "showRaffleOnHome", "prizeNotification", "prizeCatalog", "archived",
+            "showRaffleOnHome", "gameStyle", "visualScenario", "visualAssets", "prizeNotification", "prizeCatalog", "archived",
             "rewardConditions", "form", "homeCanvas", "expectedHomeRevision", "setupReview",
         })
     )
@@ -188,7 +193,7 @@ def _exclusive_update(item, game_id, owner_user_id, body, settings):
             return _resp(400, {"error": "Unarchive requires only gameId and archived=false."})
         try:
             updated = game_lifecycle.unarchive(resources.dynamodb, item)
-            return _resp(200, _json_sanitize({"message": "Game unarchived successfully", "game": updated}))
+            return _resp(200, _json_sanitize({"message": "Game unarchived successfully", "game": _without_asset_references(updated)}))
         except stack_prizes.PrizeError as exc:
             return _resp(exc.status, {"error": exc.code})
     if item.get("archivedAt"):
@@ -212,7 +217,7 @@ def _exclusive_update(item, game_id, owner_user_id, body, settings):
             updated = game_lifecycle.change_active(resources.dynamodb, item, is_active)
             if not is_active:
                 return close_response(updated, 202)
-            return _resp(200, _json_sanitize({"message": "Game updated successfully", "game": updated}))
+            return _resp(200, _json_sanitize({"message": "Game updated successfully", "game": _without_asset_references(updated)}))
         except stack_prizes.PrizeError as exc:
             return _resp(exc.status, {"error": exc.code})
     if isinstance(prize_update, dict) and item.get("lifecycleState"):
@@ -229,7 +234,7 @@ def _exclusive_update(item, game_id, owner_user_id, body, settings):
                 return _resp(409, {"error": "AwardDeliveryCannotBeReversed"})
             try:
                 stack_prizes.redeem(resources.dynamodb, game_id, pid, award["id"])
-                public_item = dict(item)
+                public_item = _without_asset_references(item)
                 if "setupReview" in public_item:
                     public_item["setupReview"] = event_setup.review_for_client(public_item["setupReview"], 1)
                 return _resp(200, _json_sanitize({"message": "Game updated successfully", "game": public_item}))
@@ -309,7 +314,7 @@ def _updated_game(game_id, item, settings, prepared, prize_image_cleanup_pending
         log("Game read after update failed", {"gameId": game_id, "error": str(exc)})
         attrs = item
     if isinstance(attrs, dict):
-        attrs = {**attrs, **resolve_game_access(attrs)}
+        attrs = {**_without_asset_references(attrs), **resolve_game_access(attrs)}
         attrs = {key: value for key, value in attrs.items()
                  if key not in {"validationCodes", "validationCodesInitialized", "validationCodeCounter", "validationCodeOffset"}}
     payload = {"ok": True, "message": "Game updated successfully", "game": attrs, "configRevision": revision}
@@ -331,10 +336,6 @@ def _updated_game(game_id, item, settings, prepared, prize_image_cleanup_pending
             current_type["EMPAREJA2"] = empareja2
             attrs["type"] = current_type
         payload["prizeCatalog"] = prepared.response
-        # The public catalog is returned at the response top level, never as unsigned S3 data.
-        attrs = dict(attrs)
-        attrs.pop("prizeCatalog", None)
-        payload["game"] = attrs
     if prize_image_cleanup_pending:
         payload["warnings"] = ["PrizeImageCleanupPending"]
     return _resp(200, payload)

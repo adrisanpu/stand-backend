@@ -2,10 +2,10 @@ import uuid
 
 from botocore.exceptions import ClientError
 
-from stand_common import game_lifecycle, home_canvas
+from stand_common import custom_assets, game_lifecycle, game_styles, home_canvas, prize_inventory
 from stand_common.utils import _iso_now, _resp, log
 
-from operator_api import resources
+from operator_api import event_prizes, resources
 
 LEGACY_SETUP_REVIEW_SECTIONS = ("appearance", "configuration", "form", "questionnaire", "conditions", "prizes")
 SETUP_REVIEW_SECTIONS = ("appearance", "client", "form", "configuration", "questionnaire", "conditions", "prizes")
@@ -119,7 +119,26 @@ def save_setup_review(item, owner_user_id, body):
 
 def home_canvas_shape(item):
     canvas = home_canvas.resolved(item, item.get("ownerUserId"))
+    demo = {}
+    if any(widget["type"] == "demo" for side in ("landscape", "portrait") for widget in canvas[side]["items"]):
+        game_type = item["gameType"]
+        try:
+            demo = game_styles.resolve(game_type, item)
+            if item.get("visualScenario") or item.get("visualAssets"):
+                demo.update(custom_assets.present_visuals(
+                    item, item.get("ownerUserId"), resources.prize_s3, resources.USER_MEDIA_BUCKET, public=True,
+                ))
+        except ValueError as exc:
+            raise home_canvas.HomeCanvasError("InvalidGameStyle") from exc
+        if game_type in ("STACK", "CROSS", "RULETA"):
+            demo["settings"] = (item.get("type") or {}).get(game_type, {})
+        try:
+            demo["prizes"] = event_prizes.home_demo_prizes(item)
+        except (ClientError, prize_inventory.InventoryError) as exc:
+            log("Home demo inventory unavailable", {"gameId": item["gameId"], "error": str(exc)})
+            demo["prizes"] = []
     return {
+        **({"homeDemo": demo} if demo else {}),
         "homeCanvas": canvas,
         "homeRevision": item.get("homeRevision") or home_canvas.revision(canvas),
         "homeBackgroundUrls": home_canvas.background_urls(
@@ -202,6 +221,7 @@ def save_home_canvas(item, owner_user_id, body):
     values = {
         ":canvas": canvas,
         ":revision": next_revision,
+        ":template": home_canvas.TEMPLATE_VERSION,
         ":now": _iso_now(),
         ":owner": owner_user_id,
         ":active": True,
@@ -239,7 +259,7 @@ def save_home_canvas(item, owner_user_id, body):
     try:
         resources.games_table.update_item(
             Key={"gameId": item["gameId"]},
-            UpdateExpression="SET #homeCanvas = :canvas, #homeRevision = :revision, updatedAt = :now",
+            UpdateExpression="SET #homeCanvas = :canvas, #homeRevision = :revision, homeTemplateVersion = :template, updatedAt = :now",
             ConditionExpression=condition,
             ExpressionAttributeNames=names,
             ExpressionAttributeValues=values,

@@ -26,11 +26,17 @@ Estas tres consultas solo necesitan el evento. Errores comunes: **400** `Invalid
 Lee `gameType`, `capabilities`, `isActive`, `joinUrl`, `participantFields`, `formConfig`, contadores y configuración específica del juego. Según el evento incluye `ranking` (hasta 10), `recentPairs`, `loyalty`, `instagram`, `prizeCatalog` o `rewardRules`. Usa `capabilities.actions` para elegir la jugada, no para construir todas las URL automáticamente.
 
 `ABC123` → `{"ok":true,"gameId":"ABC123","gameType":"STACK","joinUrl":"/play/ABC123","capabilities":{"configVersion":1,"actions":["start","finish"],"attempts":true,"ranking":true},"playerCount":8}`.
-**400** `UnsupportedGameType`, `InvalidParticipantFields` o configuración inválida, por ejemplo `InvalidStackConfig`.
+El fondo y los elementos se leen de `gameStyle` (`scenario`, `assets`), salvo en CROSS (`crossConfig.scenario`, `crossConfig.character`) y STACK (`stackConfig.scenario`, `stackConfig.skin`). En estos dos juegos se usa la configuración del intento una vez iniciado. En instantáneas antiguas de STACK sin `scenario`, el fondo corresponde a `skin`.
+
+Solo se publican escenarios, elementos y modelos de premios integrados. Las referencias externas antiguas (`visualScenario`, `visualAssets`, `visualAsset`, `previewAsset`) no se emiten ni se aplican; se mantiene la variante original ya configurada y las parejas privadas seleccionadas para EMPAREJA2.
+
+**400** `UnsupportedGameType`, `InvalidParticipantFields` o configuración inválida, por ejemplo `InvalidGameStyle` o `InvalidStackConfig`.
 
 ### `GET /v2/public/events/{eventId}/catalog`
 
-Solo EMPAREJA2. Lista parejas, no premios. Consulta opcional: `offset` entero ≥ 0 (0), `limit` entero ≥ 1 (6; se recorta a 12). `total` respeta `numPairs` cuando está configurado. Cada pareja contiene dos personajes con `name` e `imageUrl` temporal o nula.
+Con `demo=home` devuelve únicamente las parejas compartidas fijas de la demostración, también en el editor de borradores. No consulta la selección del evento ni las parejas privadas. `expiresIn` indica la vigencia de las imágenes en segundos.
+
+Solo EMPAREJA2. Lista parejas, no premios. Consulta opcional: `offset` entero ≥ 0 (0), `limit` entero ≥ 1 (6; se recorta a 12). La lista y la asignación usan las parejas seleccionadas para el evento, incluidas las privadas elegidas, nunca el resto del catálogo privado. Sin selección explícita se usan las primeras `numPairs` compartidas o todas si no hay límite. Cada pareja contiene dos personajes con `name` e `imageUrl` temporal o nula. Una selección no disponible devuelve 409 `PairSelectionUnavailable`.
 
 `?offset=0&limit=1` → `{"pairs":[{"characters":[{"name":"Sol","imageUrl":null},{"name":"Luna","imageUrl":null}]}],"total":3,"offset":0,"limit":1,"hasMore":true,"expiresIn":120}`.
 **400** `InvalidPagination` o `InvalidGameType`.
@@ -172,6 +178,13 @@ Salida para CROSS → `{"ok":true,"attemptId":"ronda-7","status":"finished","sco
 Fuentes: [STACK y estados HTTP](../../layers/stand_common/python/stand_common/games/stack/rules.py), [BASKET](../../layers/stand_common/python/stand_common/games/basket/scoring.py), [tiros](../../layers/stand_common/python/stand_common/games/basket/rules.py), [distancia](../../layers/stand_common/python/stand_common/game_runtime/distance.py), [DRIVE](../../layers/stand_common/python/stand_common/games/drive/rules.py), [CROSS](../../layers/stand_common/python/stand_common/games/cross/rules.py), [pruebas de intento](../../tests/test_cross.py).
 
 ## 6. Premios, entrega y pases
+
+En `prizeCatalog`, `rewardRules[].prizes` y los premios concedidos, `modelId`
+identifica un modelo incluido. Para un estilo privado, `visualAsset` contiene
+`id`, `name`, `contentType` y `url` firmada durante una hora. Muestra un
+`image/png` directamente; para `model/gltf-binary`, usa el PNG de `previewAsset`
+en vistas estáticas o sin WebGL. Actualiza las URL mediante una nueva lectura.
+Sin estilo, muestra solo el nombre, nunca la foto histórica de `imageUrl`.
 
 ### `GET /v2/public/events/{eventId}/me/awards`
 

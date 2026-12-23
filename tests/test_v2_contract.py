@@ -55,6 +55,28 @@ def test_configuration_competing_edits_commit_one_complete_patch(monkeypatch):
     assert all(field in write["UpdateExpression"] for field in ("#type", "playMode", "showRaffleOnHome"))
 
 
+def test_scenario_configuration_route_checks_revision_and_owner_library(monkeypatch):
+    games, dynamo = MagicMock(), MagicMock()
+    games.get_item.return_value = {"Item": {
+        "gameId": "ABC123", "ownerUserId": "owner", "gameType": "T1MER", "isActive": True,
+        "configRevision": 4,
+    }}
+    asset_id = "a" * 32
+    key = f"custom-assets/committed/owner/{asset_id}/" + "b" * 64 + ".png"
+    dynamo.Table.return_value.get_item.return_value = {"Item": {"contentType": "image/png", "key": key}}
+    monkeypatch.setattr(resources, "games_table", games)
+    monkeypatch.setattr(resources, "dynamodb", dynamo)
+    monkeypatch.setattr(resources, "CUSTOM_ASSETS_TABLE", "assets")
+    request = event("PATCH", "/v2/events/ABC123/configuration", {"visualScenario": asset_id})
+    assert game.lambda_handler(request, None)["statusCode"] == 428
+    request["headers"] = {"If-Match": "4"}
+    assert game.lambda_handler(request, None)["statusCode"] == 200
+    dynamo.Table.return_value.get_item.assert_called_once_with(
+        Key={"ownerId": "owner", "assetId": asset_id}, ConsistentRead=True,
+    )
+    assert games.update_item.call_args.kwargs["ExpressionAttributeValues"][":visualScenario"]["key"] == key
+
+
 def test_cursor_cannot_cross_owner_filter_or_resource():
     table = MagicMock()
     table.query.return_value = {"Items": [], "LastEvaluatedKey": {"gameId": "ABC123"}}

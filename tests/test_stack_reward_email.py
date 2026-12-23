@@ -688,3 +688,19 @@ def test_stand_email_prize_image_loads_packaged_model_png_and_ignores_legacy_pho
         {"source": "kivly", "name": "VIP", "modelId": "entrada"},
     ).startswith(b"\x89PNG\r\n\x1a\n")
     s3.get_object.assert_not_called()
+
+
+def test_prize_email_ignores_stale_private_visuals_and_uses_original_model(rig, monkeypatch):
+    worker = delivery_module(monkeypatch, rig)
+    s3 = MagicMock()
+    monkeypatch.setattr(worker.boto3, "client", lambda service: s3)
+    monkeypatch.setenv("USER_MEDIA_BUCKET", "media")
+    png = {"id": "a" * 32, "name": "Cup", "contentType": "image/png",
+           "key": f"custom-assets/committed/owner/{'a' * 32}/{'b' * 64}.png"}
+    model = {"id": "c" * 32, "name": "Cup", "contentType": "model/gltf-binary",
+             "key": f"custom-assets/committed/owner/{'c' * 32}/{'d' * 64}.glb"}
+    for prize in [{"visualAsset": png}, {"visualAsset": model, "previewAsset": png}]:
+        assert worker._stand_prize_image(rig, {"ownerUserId": "owner"}, prize) is None
+        image = worker._stand_prize_image(rig, {"ownerUserId": "owner"}, {**prize, "modelId": "entrada"})
+        assert image.startswith(b"\x89PNG\r\n\x1a\n")
+        s3.get_object.assert_not_called()

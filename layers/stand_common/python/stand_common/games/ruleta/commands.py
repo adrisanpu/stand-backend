@@ -6,7 +6,7 @@ import secrets
 from decimal import Decimal
 
 from botocore.exceptions import ClientError
-from stand_common import prize_inventory, rewards as stack_prizes
+from stand_common import prize_inventory, prize_visuals, rewards as stack_prizes
 from stand_common.games.ruleta.rules import game_config, public_config
 from stand_common.utils import _iso_now, get_game_type_blob
 
@@ -108,7 +108,7 @@ def _build_award_row(meta: dict, player: dict, panel: dict, shared_prize: dict, 
             "name": shared_prize["name"],
             "imageKey": shared_prize.get("imageKey"),
             "sharedPrizeId": shared_prize["id"],
-            **({"modelId": shared_prize["modelId"]} if shared_prize.get("modelId") else {}),
+            **prize_visuals.snapshot(shared_prize),
         },
         "createdAt": created_at,
         "ownerUserId": meta["ownerUserId"],

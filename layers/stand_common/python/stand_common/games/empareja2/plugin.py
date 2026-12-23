@@ -1,4 +1,7 @@
+import boto3
+
 from stand_common.game_runtime.contracts import Game
+from . import catalog as pairs
 
 
 def assign(ctx):
@@ -23,6 +26,19 @@ def configure(raw, item, catalog):
         except (TypeError, ValueError):
             raise ValueError(f"settings.empareja2.{key} must be >= {minimum} or omitted.") from None
         merged[key] = value
+    if "selectedPairIds" in raw:
+        ids = raw["selectedPairIds"]
+        if ids is None:
+            merged.pop("selectedPairIds", None)
+        else:
+            owner = item.get("ownerUserId")
+            if not owner:
+                raise ValueError("Missing catalog owner")
+            table = boto3.resource("dynamodb").Table(pairs.TABLE_NAME)
+            pairs.selected_groups(ids, pairs.query_items(table), table, owner)
+            merged["selectedPairIds"] = ids
+    if "selectedPairIds" in merged:
+        merged["numPairs"] = len(merged["selectedPairIds"])
     return merged
 
 

@@ -122,3 +122,43 @@ def test_upload_policy_limits_image_size():
     result = contributions.upload_url(s3, "stage", "owner", "ABC123", {"uploadId": "a" * 32, "sizeBytes": 10})
     assert result["key"].startswith("empareja2/staged/owner/ABC123/")
     assert ["content-length-range", 1, contributions.MAX_PRIZE_IMAGE_BYTES] in s3.generate_presigned_post.call_args.kwargs["Conditions"]
+
+
+def test_private_publication_selects_new_pair_and_replays_result_without_republishing():
+    data = _setup()
+    dynamo, _, catalog, s3, game, body, _ = data
+    game["configRevision"] = 7
+    body.update(visibility="private", selectNewPairs=True, selectedPairIds=[], expectedRevision=7)
+    s3.generate_presigned_post.return_value = {"url": "https://s3", "fields": {}}
+    catalog.query.return_value = {"Items": []}
+    for character, token in zip(body["pairs"][0], ("a", "b")):
+        character["imageKey"] = contributions.upload_url(
+            s3, "stage", "owner", "ABC123", {"visibility": "private", "uploadId": token * 32, "sizeBytes": 10}
+        )["key"]
+    result = _publish(data)
+    operations = dynamo.meta.client.transact_write_items.call_args.kwargs["TransactItems"]
+    rows = [operation["Put"]["Item"] for operation in operations[3:]]
+    assert {row["catalogId"] for row in rows} == {"EMPAREJA2#PRIVATE#v1#owner"}
+    assert rows[0]["pairGroupId"] == rows[1]["pairGroupId"] == result["selectedPairIds"][0]
+    assert result["configRevision"] == 8
+    assert operations[0]["Update"]["ExpressionAttributeValues"][":next"]["EMPAREJA2"] == {
+        "selectedPairIds": result["selectedPairIds"], "numPairs": 1, "maxValidations": 4,
+    }
+    game["configRevision"] = 8
+    catalog.get_item.return_value = {"Item": operations[1]["Put"]["Item"]}
+    assert _publish(data) == {**result, "alreadyPublished": True}
+    assert dynamo.meta.client.transact_write_items.call_count == 1
+
+
+@pytest.mark.parametrize("change", [
+    {"visibility": "unknown"}, {"visibility": "private"}, {"expectedRevision": 4},
+    {"selectedPairIds": ["PRIVATE#foreign"]},
+])
+def test_rejects_invalid_scope_mismatched_upload_stale_game_or_foreign_pair_before_copy(change):
+    data = _setup()
+    data[2].query.return_value = {"Items": []}
+    data[5].update(change)
+    with pytest.raises(contributions.CatalogError):
+        _publish(data)
+    data[3].head_object.assert_not_called()
+    data[0].meta.client.transact_write_items.assert_not_called()

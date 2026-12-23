@@ -4,7 +4,8 @@ import uuid
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
-from stand_common.prize_models import normalize_model_id, valid_model_id
+from stand_common import prize_visuals
+from stand_common.prize_models import normalize_model_id
 
 
 MAX_SHARED_PRIZES = 100
@@ -77,6 +78,7 @@ def migrate(users_table, games_table, owner_id):
                         "id": by_identity[identity],
                         "name": prize["name"],
                         "imageKey": prize.get("imageKey"),
+                        **prize_visuals.snapshot(prize),
                     })
         if len(definitions) > MAX_SHARED_PRIZES:
             raise ValueError("The existing catalog exceeds the shared prize limit.")
@@ -161,13 +163,13 @@ def migrate(users_table, games_table, owner_id):
     return definitions
 
 
-def validate(raw):
+def validate(raw, owner=None, assets_table=None):
     if not isinstance(raw, list) or len(raw) > MAX_SHARED_PRIZES:
         raise ValueError("prizes must be a list with no more than 100 entries.")
     result = []
     ids = set()
     for prize in raw:
-        if not isinstance(prize, dict) or set(prize) - {"id", "name", "imageKey", "modelId"}:
+        if not isinstance(prize, dict) or set(prize) - {"id", "name", "imageKey", "modelId"} - prize_visuals.INPUT_FIELDS:
             raise ValueError("Invalid shared prize.")
         prize_id = prize.get("id")
         name = prize.get("name")
@@ -187,8 +189,16 @@ def validate(raw):
         entry = {"id": prize_id, "name": name.strip(), "imageKey": image_key}
         if model_id is not None:
             entry["modelId"] = model_id
+        entry.update(prize_visuals.bind(prize, owner, assets_table))
         result.append(entry)
     return result
+
+
+def _refresh(prize, shared):
+    return {
+        **prize_visuals.without_visual(prize), **prize_visuals.snapshot(shared),
+        "name": shared["name"], "imageKey": shared.get("imageKey"),
+    }
 
 
 def synchronize(games_table, owner_id, definitions):
@@ -203,38 +213,19 @@ def synchronize(games_table, owner_id, definitions):
                 if not isinstance(prize, dict):
                     continue
                 shared = by_id.get(prize.get("sharedPrizeId"))
-                shared_model = valid_model_id(shared.get("modelId")) if shared else None
-                if shared and (
-                    prize.get("name") != shared["name"]
-                    or prize.get("imageKey") != shared.get("imageKey")
-                    or prize.get("modelId") != shared_model
-                ):
-                    updated = {**prize, "name": shared["name"], "imageKey": shared.get("imageKey")}
-                    if shared_model is not None:
-                        updated["modelId"] = shared_model
-                    else:
-                        updated.pop("modelId", None)
-                    next_catalog[slot] = updated
+                if shared:
+                    next_catalog[slot] = _refresh(prize, shared)
         program = game.get("rewardProgram")
         next_program = None
         if isinstance(program, dict) and isinstance(program.get("catalog"), list):
             next_program = {**program, "catalog": [dict(prize) if isinstance(prize, dict) else prize
                 for prize in program["catalog"]]}
-            for prize in next_program["catalog"]:
+            for index, prize in enumerate(next_program["catalog"]):
                 if not isinstance(prize, dict) or prize.get("source") != "stand":
                     continue
                 shared = by_id.get(prize.get("sharedPrizeId"))
-                shared_model = valid_model_id(shared.get("modelId")) if shared else None
-                if shared and (
-                    prize.get("name") != shared["name"]
-                    or prize.get("imageKey") != shared.get("imageKey")
-                    or prize.get("modelId") != shared_model
-                ):
-                    prize.update({"name": shared["name"], "imageKey": shared.get("imageKey")})
-                    if shared_model is not None:
-                        prize["modelId"] = shared_model
-                    else:
-                        prize.pop("modelId", None)
+                if shared:
+                    next_program["catalog"][index] = _refresh(prize, shared)
         changes = {}
         if next_catalog is not None and next_catalog != catalog:
             changes["prizeCatalog"] = next_catalog

@@ -2,34 +2,21 @@ import os
 from decimal import Decimal
 
 import boto3
-from boto3.dynamodb.conditions import Key
 from botocore.exceptions import BotoCoreError, ClientError
 
+from stand_common import game_lifecycle
 from stand_common.games.empareja2 import catalog as empareja2_catalog
 from stand_common.utils import _resp, is_valid_join_code, log
 
 from participant_api import participants
 
-EMPAREJA2_CATALOG_ID = os.environ.get("EMPAREJA2_CATALOG_ID", "EMPAREJA2#CHARACTERS#v1")
 EMPAREJA2_PUBLIC_CATALOG_MAX_LIMIT = 12
 EMPAREJA2_PUBLIC_CATALOG_DEFAULT_LIMIT = 6
+HOME_DEMO_GROUPS = {"25", "34"}  # Romeo y Julieta; Don Quijote y Sancho Panza
 
 
 def _empareja2_catalog_items():
-    items = []
-    kwargs = {
-        "KeyConditionExpression": Key("catalogId").eq(EMPAREJA2_CATALOG_ID),
-        "ProjectionExpression": "pairId, pairGroupId, pairNumericId, characterId, characterName, imageKey",
-        "ConsistentRead": True,
-    }
-    while True:
-        resp = participants.catalog_table.query(**kwargs)
-        items.extend(resp.get("Items") or [])
-        lek = resp.get("LastEvaluatedKey")
-        if not lek:
-            break
-        kwargs["ExclusiveStartKey"] = lek
-    return items
+    return empareja2_catalog.query_items(participants.catalog_table)
 
 
 def _parse_bounded_int_param(raw, default: int, minimum: int, maximum: int | None = None) -> int | None:
@@ -70,13 +57,28 @@ def list_pairs(event):
     if (item.get("gameType") or "").upper() != "EMPAREJA2":
         return _resp(400, {"ok": False, "error": "InvalidGameType"})
 
-    grouped = [
-        items
-        for _group, items in empareja2_catalog.group_items(_empareja2_catalog_items())
-        if len(items) >= 2
-    ]
-
     empareja2_blob = (item.get("type") or {}).get("EMPAREJA2") or {}
+    if params.get("demo") == "home":
+        groups = empareja2_catalog.group_items(_empareja2_catalog_items())
+        demo = [rows for group, rows in groups if group in HOME_DEMO_GROUPS and len(rows) == 2]
+        return _page(demo, offset, limit, home_demo=True)
+    if "selectedPairIds" in empareja2_blob and (game_lifecycle.state(item) != "active" or item.get("archivedAt")):
+        return _resp(403, {"ok": False, "error": "GameInactive"})
+    shared = _empareja2_catalog_items()
+    if "selectedPairIds" in empareja2_blob:
+        try:
+            grouped = empareja2_catalog.selected_groups(
+                empareja2_blob["selectedPairIds"], shared, participants.catalog_table, item.get("ownerUserId"),
+            )
+        except ValueError:
+            return _resp(409, {"ok": False, "error": "PairSelectionUnavailable"})
+    else:
+        grouped = _legacy_pairs(shared, empareja2_blob)
+    return _page(grouped, offset, limit)
+
+
+def _legacy_pairs(shared, empareja2_blob):
+    grouped = [rows for _, rows in empareja2_catalog.group_items(shared) if len(rows) >= 2]
     num_pairs = empareja2_blob.get("numPairs")
     if (
         num_pairs is not None
@@ -88,6 +90,10 @@ def list_pairs(event):
     ):
         grouped = grouped[:min(int(num_pairs), len(grouped))]
 
+    return grouped
+
+
+def _page(grouped, offset, limit, *, home_demo=False):
     total = len(grouped)
     window = grouped[offset:offset + limit]
     bucket = os.environ.get("CHAR_BUCKET", "")
@@ -119,6 +125,7 @@ def list_pairs(event):
 
     return _resp(200, {
         "ok": True,
+        **({"demo": "home"} if home_demo else {}),
         "pairs": pairs,
         "total": total,
         "offset": offset,

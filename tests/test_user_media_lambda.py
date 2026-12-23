@@ -32,6 +32,54 @@ def _setup_tables():
     return table
 
 
+def test_private_asset_routes_require_configuration_and_scope_to_claims(monkeypatch):
+    table = _setup_tables()
+    monkeypatch.setattr(mod, "CUSTOM_ASSETS_TABLE", "")
+    response = mod.lambda_handler(_event("GET", qs={"action": "assets"}), None)
+    assert response["statusCode"] == 503
+    monkeypatch.setattr(mod, "CUSTOM_ASSETS_TABLE", "assets")
+    list_images = MagicMock(return_value={"ok": True, "items": [], "nextCursor": None})
+    monkeypatch.setattr(mod.custom_assets, "list_assets", list_images)
+    response = mod.lambda_handler(_event("GET", qs={"action": "assets"}), None)
+    assert response["statusCode"] == 200
+    list_images.assert_called_once_with(table, mod.s3, "bucket", "user-1", None)
+
+
+def test_private_asset_routes_reject_invalid_method(monkeypatch):
+    _setup_tables()
+    monkeypatch.setattr(mod, "CUSTOM_ASSETS_TABLE", "assets")
+    response = mod.lambda_handler(_event("DELETE", qs={"action": "assets"}), None)
+    assert response["statusCode"] == 405
+
+
+def test_private_pack_routes_use_claim_identity_and_pass_game_and_cursor(monkeypatch):
+    table = _setup_tables()
+    monkeypatch.setattr(mod, "CUSTOM_ASSETS_TABLE", "assets")
+    listing = MagicMock(return_value={"ok": True, "items": [], "nextCursor": None})
+    register = MagicMock(return_value={"id": "f" * 32})
+    monkeypatch.setattr(mod.custom_assets, "list_packs", listing)
+    monkeypatch.setattr(mod.custom_assets, "register_pack", register)
+    response = mod.lambda_handler(_event("GET", qs={"action": "asset-packs", "gameType": "CROSS", "cursor": "a" * 32}), None)
+    assert response["statusCode"] == 200
+    listing.assert_called_once_with(table, mod.s3, "bucket", "user-1", "CROSS", "a" * 32)
+    body = {"id": "f" * 32, "gameType": "STACK", "name": "Papel", "assets": {"piece": "a" * 32}, "ownerId": "other"}
+    response = mod.lambda_handler(_event("POST", body, {"action": "asset-pack-register"}), None)
+    assert response["statusCode"] == 410
+    register.assert_not_called()
+    assert json.loads(response["body"])["error"] == "CustomVisualsUnavailable"
+
+
+@pytest.mark.parametrize("action", ["asset-upload-url", "asset-register", "asset-pack-register"])
+def test_new_custom_visual_writes_are_unavailable(action, monkeypatch):
+    _setup_tables()
+    s3 = MagicMock()
+    monkeypatch.setattr(mod, "s3", s3)
+    response = mod.lambda_handler(_event("POST", {"name": "Custom"}, {"action": action}), None)
+    assert response["statusCode"] == 410
+    s3.generate_presigned_post.assert_not_called()
+    s3.put_object.assert_not_called()
+
+
 def test_upload_url_rejects_avatar_videos():
     _setup_tables()
     mod.s3 = MagicMock()

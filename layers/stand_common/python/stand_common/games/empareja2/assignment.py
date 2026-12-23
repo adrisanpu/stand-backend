@@ -3,14 +3,14 @@ import random
 from decimal import Decimal
 
 import boto3
-from boto3.dynamodb.conditions import Key
 
 from stand_common.utils import log
+from stand_common.games.empareja2 import catalog
 from stand_common.games.empareja2.catalog import group_id as _pair_group_id, group_sort_key
 
 # Catalog
-CATALOG_TABLE = os.environ.get("CATALOG_TABLE", "stand-prod-catalog-table")
-EMPAREJA2_CATALOG_ID = os.environ.get("EMPAREJA2_CATALOG_ID", "EMPAREJA2#CHARACTERS#v1")
+CATALOG_TABLE = catalog.TABLE_NAME
+EMPAREJA2_CATALOG_ID = catalog.SHARED_ID
 
 # Optional character images
 CHAR_BUCKET = os.environ.get("CHAR_BUCKET", "")
@@ -30,27 +30,7 @@ def _as_int(x):
 
 
 def _query_empareja2_catalog(dynamo_r):
-    catalog = dynamo_r.Table(CATALOG_TABLE)
-    items = []
-
-    kwargs = {
-        "KeyConditionExpression": Key("catalogId").eq(EMPAREJA2_CATALOG_ID),
-        "ProjectionExpression": "pairId, pairGroupId, pairNumericId, characterId, characterName, imageKey",
-        "ConsistentRead": True,
-    }
-
-    while True:
-        page = catalog.query(**kwargs)
-        items.extend(page.get("Items") or [])
-        lek = page.get("LastEvaluatedKey")
-        if not lek:
-            break
-        kwargs["ExclusiveStartKey"] = lek
-
-    if not items:
-        raise RuntimeError(f"No items found in catalog: {EMPAREJA2_CATALOG_ID}")
-
-    return items
+    return catalog.query_items(dynamo_r.Table(CATALOG_TABLE))
 
 
 def _pick_random_character(items):
@@ -91,6 +71,16 @@ def assign_empareja2(ctx: dict):
     dynamo_r = ctx["dynamo_r"]
 
     catalog_items = _query_empareja2_catalog(dynamo_r)
+    game_meta = ctx.get("gameMeta") or {}
+    empareja2_blob = (game_meta.get("type") or {}).get("EMPAREJA2") or {}
+    if "selectedPairIds" in empareja2_blob:
+        try:
+            selected = catalog.selected_groups(
+                empareja2_blob["selectedPairIds"], catalog_items, dynamo_r.Table(CATALOG_TABLE), game_meta.get("ownerUserId"),
+            )
+        except ValueError as exc:
+            raise RuntimeError("EMPAREJA2 pair selection unavailable") from exc
+        catalog_items = [row for pair in selected for row in pair]
     valid_items = [
         it for it in catalog_items
         if _as_int(it.get("characterId")) is not None and _pair_group_id(it) is not None
@@ -107,10 +97,8 @@ def assign_empareja2(ctx: dict):
             "total": len(catalog_items),
         })
 
-    game_meta = ctx.get("gameMeta") or {}
-    empareja2_blob = (game_meta.get("type") or {}).get("EMPAREJA2") or {}
     num_pairs = empareja2_blob.get("numPairs")
-    if num_pairs is not None:
+    if "selectedPairIds" not in empareja2_blob and num_pairs is not None:
         if (
             isinstance(num_pairs, bool)
             or not isinstance(num_pairs, (int, Decimal))

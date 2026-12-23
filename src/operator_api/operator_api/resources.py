@@ -13,6 +13,7 @@ EMAIL_VERIFICATION_TABLE = os.environ.get("EMAIL_VERIFICATION_TABLE", "")
 PLAYER_TOKEN_SECRET = os.environ.get("PLAYER_TOKEN_SECRET", "stand-dev-player-token-v1")
 CATALOG_TABLE = os.environ.get("CATALOG_TABLE", "stand-prod-catalog-table")
 USER_MEDIA_BUCKET = os.environ.get("USER_MEDIA_BUCKET", "")
+CUSTOM_ASSETS_TABLE = os.environ.get("CUSTOM_ASSETS_TABLE", "")
 GSI_OWNER = os.environ.get("GSI_OWNER", "gsi-ownerUserId")
 GSI_GAMENAME = os.environ.get("GSI_GAMENAME", "gsi-gameName")  # optional; only if you created it
 dynamodb = boto3.resource("dynamodb")
