@@ -12,7 +12,7 @@ from participant_api import participants
 
 EMPAREJA2_PUBLIC_CATALOG_MAX_LIMIT = 12
 EMPAREJA2_PUBLIC_CATALOG_DEFAULT_LIMIT = 6
-HOME_DEMO_GROUPS = {"25", "34"}  # Romeo y Julieta; Don Quijote y Sancho Panza
+HOME_DEMO_GROUPS = {"25", "31", "32", "33", "34"}  # Romeo y Julieta, Asterix, Mortadelo, Marty McFly, Don Quijote
 
 
 def _empareja2_catalog_items():

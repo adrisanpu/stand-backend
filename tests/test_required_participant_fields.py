@@ -158,7 +158,7 @@ def test_form_save_rejects_integration_phone_disabling_and_preserves_required(mo
     db = MagicMock()
     db.Table.return_value.query.return_value = {"Items": []}
     meta = {"gameId": "ABC123", "ownerUserId": "owner", "gameType": "T1MER",
-            "prizeNotification": {"play": True, "email": True}}
+            "prizeNotification": {"play": False, "email": True}}
     body = {"expectedRevision": game_forms.revision(meta), "formConfig": {},
             "questions": [], "participantFields": {"company": {"enabled": True, "required": True}}}
     with pytest.raises(game_forms.FormError, match="PrizeEmailPhoneRequired"):
@@ -172,7 +172,7 @@ def test_form_save_rejects_integration_phone_disabling_and_preserves_required(mo
 
 @pytest.mark.parametrize("integration,error", [
     ({"kivly": {"enabled": True}, "gameType": "STACK"}, "KivlyPhoneRequired"),
-    ({"prizeNotification": {"play": True, "email": True}}, "PrizeEmailPhoneRequired"),
+    ({"prizeNotification": {"play": False, "email": True}}, "PrizeEmailPhoneRequired"),
 ])
 def test_integration_public_schema_and_registration_force_phone(integration, error):
     meta = {"gameType": "T1MER", "participantFields": {"phone": {"enabled": False}}, **integration}
@@ -187,7 +187,7 @@ def test_native_email_activation_after_setup_forces_public_and_resume_phone(rig,
     meta = configure(rig)
     seed_returning_player(rig, phone=None)
     assert "challengeId" in response_body(resume_request())
-    meta["prizeNotification"] = {"play": True, "email": True}
+    meta["prizeNotification"] = {"play": False, "email": True}
     rig["dynamo"].seed("games", meta)
     monkeypatch.setattr(overview, "_client_appearance", lambda _: {})
     monkeypatch.setattr(overview, "_t1mer_ranking", lambda *_: [])
@@ -232,7 +232,7 @@ def test_prize_email_activated_after_challenge_rejects_missing_phone(rig):
     configure(rig)
     challenge = response_body(request_code())
     meta = rig["dynamo"].rows("games")[0]
-    meta["prizeNotification"] = {"play": True, "email": True}
+    meta["prizeNotification"] = {"play": False, "email": True}
     rig["dynamo"].seed("games", meta)
     response = join(rig, challenge["challengeId"], sent_code(rig))
     assert response["statusCode"] == 400
@@ -246,7 +246,7 @@ def test_game_update_rejects_disabling_integration_phone_before_other_changes(mo
     table = MagicMock()
     table.get_item.return_value = {"Item": {
         "gameId": "ABCDEF", "ownerUserId": "owner", "gameType": "T1MER",
-        "prizeNotification": {"play": True, "email": True},
+        "prizeNotification": {"play": False, "email": True},
     }}
     monkeypatch.setattr(resources, "games_table", table)
     response = event_update.update(operator_event({
@@ -264,16 +264,79 @@ def test_enabling_notification_without_rewriting_fields_immediately_changes_effe
             "participantFields": {"phone": {"enabled": False, "required": False}}}
     table.get_item.return_value = {"Item": meta}
     table.update_item.return_value = {"Attributes": {
-        **meta, "prizeNotification": {"play": True, "email": True},
+        **meta, "prizeNotification": {"play": False, "email": True},
     }}
     monkeypatch.setattr(resources, "games_table", table)
     response = event_update.update(operator_event({
-        "gameId": "ABCDEF", "prizeNotification": {"play": True, "email": True},
+        "gameId": "ABCDEF", "prizeNotification": {"play": False, "email": True},
     }))
     assert response["statusCode"] == 200
     updated = table.update_item.call_args.kwargs
     assert updated["ExpressionAttributeValues"][":notification"]["email"] is True
+    assert updated["ExpressionAttributeValues"][":legacyNotification"] == {"play": True, "email": False}
     assert effective_participant_fields({**meta, "prizeNotification": {"email": True}})["phone"]["required"]
+
+
+def test_unavailable_instagram_dm_cannot_be_enabled(monkeypatch):
+    table = MagicMock()
+    table.get_item.return_value = {"Item": {
+        "gameId": "ABCDEF", "ownerUserId": "owner", "gameType": "T1MER",
+    }}
+    monkeypatch.setenv("STACK_INSTAGRAM_DM_ENABLED", "false")
+    monkeypatch.setattr(resources, "games_table", table)
+    response = event_update.update(operator_event({
+        "gameId": "ABCDEF",
+        "prizeNotification": {"play": False, "email": False, "instagram": True},
+    }))
+    assert response["statusCode"] == 409
+    assert json.loads(response["body"])["error"] == "InstagramDmUnavailable"
+    table.update_item.assert_not_called()
+
+
+@pytest.mark.parametrize("connected,subscribed,error", [
+    (False, False, "InstagramNotConnected"),
+    (True, False, "InstagramWebhookNotSubscribed"),
+])
+def test_instagram_channel_requires_connected_subscribed_account(monkeypatch, connected, subscribed, error):
+    from stand_common import instagram
+    table = MagicMock()
+    table.get_item.return_value = {"Item": {
+        "gameId": "ABCDEF", "ownerUserId": "owner", "gameType": "T1MER",
+    }}
+    monkeypatch.setattr(resources, "games_table", table)
+    monkeypatch.setenv("STACK_INSTAGRAM_DM_ENABLED", "true")
+    monkeypatch.setattr(instagram, "get_connection", lambda *_: {
+        "status": "connected" if connected else "disconnected", "webhookSubscribed": subscribed,
+    })
+    response = event_update.update(operator_event({
+        "gameId": "ABCDEF", "prizeNotification": {"play": False, "email": False, "instagram": True},
+    }))
+    assert response["statusCode"] == 400
+    assert json.loads(response["body"])["error"] == error
+    table.update_item.assert_not_called()
+
+
+def test_instagram_channel_activates_metadata_in_same_conditional_write(monkeypatch):
+    from stand_common import instagram
+    table = MagicMock()
+    meta = {"gameId": "ABCDEF", "ownerUserId": "owner", "gameType": "T1MER"}
+    table.get_item.return_value = {"Item": meta}
+    monkeypatch.setattr(resources, "games_table", table)
+    monkeypatch.setenv("STACK_INSTAGRAM_DM_ENABLED", "true")
+    monkeypatch.setattr(instagram, "get_connection", lambda *_: {
+        "status": "connected", "webhookSubscribed": True, "igAccountId": "ig", "username": "brand",
+    })
+    monkeypatch.setattr(instagram, "prepare_event_activation", lambda *_args, **_kwargs: {
+        "enabled": True, "igAccountId": "ig", "username": "brand",
+    })
+    response = event_update.update(operator_event({
+        "gameId": "ABCDEF", "prizeNotification": {"play": False, "email": False, "instagram": True},
+    }))
+    assert response["statusCode"] == 200
+    write = table.update_item.call_args.kwargs
+    assert write["ExpressionAttributeValues"][":instagram"]["dmDeliveryEnabled"] is True
+    assert write["ExpressionAttributeValues"][":notification"]["instagram"] is True
+    assert "attribute_not_exists(#ig)" in write["ConditionExpression"]
 
 
 @pytest.mark.parametrize("game_type", [

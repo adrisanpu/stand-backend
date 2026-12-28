@@ -183,11 +183,15 @@ def test_native_validation_and_manual_raffle_preserve_collected_prizes(rig):
     "EMPAREJA2", "T1MER", "STACK", "RULETA", "LETRAS",
     "IMPOSTOR",
 ])
-def test_native_confirmed_award_is_durable_and_obeys_configured_limit(rig, monkeypatch, game_type):
+@pytest.mark.parametrize("channel", ["play", "email", "instagram"])
+def test_native_confirmed_award_is_durable_and_obeys_configured_limit(rig, monkeypatch, game_type, channel):
     from unittest.mock import MagicMock
 
     saved = meta(rig)
-    saved.update(gameType=game_type, prizeNotification={"play": True, "email": True}, prizeCatalog={
+    notification = {"play": channel == "play", "email": channel == "email"}
+    if channel == "instagram":
+        notification["instagram"] = True
+    saved.update(gameType=game_type, prizeNotification=notification, prizeCatalog={
         "validation": {"name": "Pair", "limit": 1},
     })
     participant = player(rig)
@@ -204,15 +208,24 @@ def test_native_confirmed_award_is_durable_and_obeys_configured_limit(rig, monke
 
     award = lifecycle.issue_native_award(object(), saved, participant, "validation")
 
-    assert award["state"] == "available"
-    assert award["emailState"] == "pending"
-    assert award["work"] == "pending"
-    assert award["dueAt"] == 0
+    assert award["deliveryChannels"] == notification
+    if channel == "instagram":
+        assert award["state"] == "instagram_required"
+        assert award["instagramDelivery"]["state"] == "available"
+    else:
+        assert award["state"] == "available"
+    if channel == "email":
+        assert award["emailState"] == "pending"
+        assert award["work"] == "pending"
+        assert award["dueAt"] == 0
     transaction.assert_called_once()
     update = transaction.call_args.args[1][0]["Update"]
     assert "nativePrizeClaim_" in update["ExpressionAttributeNames"]["#claim"]
     assert "#claim < :limit" in update["ConditionExpression"]
-    queued.assert_called_once_with(award)
+    if channel == "email":
+        queued.assert_called_once_with(award)
+    else:
+        queued.assert_not_called()
 
     monkeypatch.setattr(lifecycle.prizes, "award_records", lambda _dynamo, _game_id: [
         {"prize": award["prize"]},

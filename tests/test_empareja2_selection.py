@@ -58,14 +58,17 @@ def test_home_demo_only_signs_fixed_shared_pairs_even_in_draft(catalogs):
     game["type"]["EMPAREJA2"]["selectedPairIds"] = ["PRIVATE#3"]
     resources.catalog_table.query.side_effect = None
     resources.catalog_table.query.return_value = {"Items": (
-        _pair("25", ["A", "B"], "shared", 49) + _pair("34", ["C", "D"], "shared", 67)
+        _pair("25", ["A", "B"], "shared", 49) + _pair("31", ["C", "D"], "shared", 61)
+        + _pair("32", ["E", "F"], "shared", 63) + _pair("33", ["G", "H"], "shared", 65)
+        + _pair("34", ["I", "J"], "shared", 67)
         + _pair("1", ["X", "Y"], "shared", 1)
     )}
     params = {"gameId": "ABC123", "demo": "home"}
     data = json.loads(public_catalog.list_pairs({"queryStringParameters": params})["body"])
     assert data["demo"] == "home"
+    assert data["total"] == 5
     assert [card["imageUrl"] for pair in data["pairs"] for card in pair["characters"]] == [
-        f"signed:shared/{name}.png" for name in "ABCD"
+        f"signed:shared/{name}.png" for name in "ABCDEFGHIJ"
     ]
     assert resources.catalog_table.query.call_args.kwargs["KeyConditionExpression"] == catalog.SHARED_ID
     assert resources.catalog_table.query.call_count == 1

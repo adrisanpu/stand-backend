@@ -334,7 +334,8 @@ def participant_phone_requirement(meta: dict) -> str | None:
             and isinstance(meta.get("kivly"), dict) and meta["kivly"].get("enabled") is True):
         return "KivlyPhoneRequired"
     notification = meta.get("prizeNotification")
-    if isinstance(notification, dict) and notification.get("email") is True:
+    if (isinstance(notification, dict) and notification.get("email") is True
+            and notification.get("play") is not True and notification.get("instagram") is not True):
         return "PrizeEmailPhoneRequired"
     return None
 

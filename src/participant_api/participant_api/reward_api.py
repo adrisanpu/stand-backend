@@ -448,7 +448,7 @@ def instagram_check(event):
     if not player:
         return _resp(404, {"ok": False, "error": "PlayerNotFound"})
     from stand_common import instagram
-    if not instagram.public_game_instagram(meta):
+    if not instagram.public_player_instagram(meta, player):
         return _resp(400, {"ok": False, "error": "InstagramNotEnabledForGame"})
     stack_prizes.release_instagram_awards(participants.dynamo_r, meta, player)
     refreshed = participants.get_player(claims["gameId"], claims["playerId"]) or player

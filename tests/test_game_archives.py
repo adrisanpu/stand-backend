@@ -109,9 +109,12 @@ def test_restore_preserves_everything_but_the_archive_marker(archived):
     restored = response_body(result)["game"]
     assert restored["isActive"] is False and restored["lifecycleState"] == "inactive"
     assert "archivedAt" not in restored
+    assert "rewardProgram" not in restored
+    persisted = meta(archived)
+    assert "archivedAt" not in persisted
     for key, value in before.items():
         if key != "archivedAt":
-            assert restored[key] == value
+            assert persisted[key] == value
     assert player(archived) == participant
     assert prizes.records(archived, "ABC123") == original_rows
     assert response_body(invoke(archived, "GET"))["count"] == 1

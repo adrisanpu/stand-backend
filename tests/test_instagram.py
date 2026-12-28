@@ -477,6 +477,47 @@ def test_prizes_are_reserved_until_follow_is_verified_at_claim(env, monkeypatch)
     assert next(r for r in rows3 if r["id"].startswith("award_") and r["playerId"] == 3)["state"] == "instagram_required"
 
 
+def test_global_instagram_delivery_requires_follow(env):
+    dynamo, sm = env
+    game = _seed_connected_game(dynamo, sm)
+    game["prizeNotification"] = {"play": False, "email": False, "instagram": True}
+    rule = {"id": "rule-ig", "condition": "completed"}
+    prize = {"id": "p1", "source": "stand", "name": "Camiseta", "stockTotal": 10}
+    allocation = {"prizeId": "p1", "quantity": 1, "deliveryChannel": "instagram"}
+
+    row = stack_prizes.award_units(game, {"gameId": "GAME01", "playerId": 11},
+                                   rule, prize, 1, "claim-job", allocation)[0]
+
+    assert row["state"] == "instagram_required"
+    assert row["emailState"] == "blocked"
+    assert "work" not in row
+
+
+def test_legacy_rule_follow_condition_is_not_overridden_by_prize_channel(env):
+    dynamo, sm = env
+    game = _seed_connected_game(dynamo, sm)
+    rule = {"id": "rule", "condition": "completed", "requireInstagramFollow": True}
+    prize = {"id": "p1", "source": "stand", "name": "Camiseta", "stockTotal": 10}
+    allocation = {"prizeId": "p1", "quantity": 1, "deliveryChannel": "web"}
+    row = stack_prizes.award_units(game, {"gameId": "GAME01", "playerId": 11},
+                                   rule, prize, 1, "claim-job", allocation)[0]
+    assert row["state"] == "instagram_required"
+
+
+def test_event_recognizes_native_and_per_prize_instagram():
+    assert instagram.event_requires_instagram({
+        "prizeCatalog": {"validation": {"deliveryChannel": "instagram"}}
+    })
+    assert instagram.event_requires_instagram({
+        "rewardProgram": {"rules": [{"groups": [{"allocations": [
+            {"prizeId": "p1", "quantity": 1, "deliveryChannel": "instagram"}
+        ]}]}]}
+    })
+    assert not instagram.event_requires_instagram({
+        "prizeCatalog": {"validation": {"deliveryChannel": "web"}}
+    })
+
+
 def test_claim_rechecks_follow_even_if_recently_verified(env, monkeypatch):
     dynamo, sm = env
     game = _seed_connected_game(dynamo, sm)
@@ -508,7 +549,7 @@ def test_claim_rechecks_follow_even_if_recently_verified(env, monkeypatch):
 def test_instagram_claim_restores_delivery_once_without_reserving_stock_again(env, monkeypatch, source, email, inventory):
     dynamo, sm = env
     game = _seed_connected_game(dynamo, sm)
-    game["prizeNotification"] = {"play": True, "email": email}
+    game["prizeNotification"] = {"play": not email, "email": email}
     rule = game["rewardProgram"]["rules"][0]
     prize = {"id": "p1", "source": source, "name": "Camiseta", "stockTotal": 10,
              "locationId": "loc", "rewardId": "reward"}
@@ -683,6 +724,8 @@ def dm(env, monkeypatch, request):
     monkeypatch.setenv("USER_MEDIA_BUCKET", "test-media")
     game = _seed_connected_game(dynamo, sm)
     game["gameType"] = getattr(request, "param", "STACK")
+    game["prizeNotification"] = {"play": False, "email": False, "instagram": True}
+    game["instagram"]["dmDeliveryEnabled"] = True
     if game["gameType"] == "BASKET":
         game["rewardProgram"]["rules"][0].update(condition="top_finish", topX=3)
     dynamo.Table("games").put_item(Item=game)
@@ -725,6 +768,7 @@ def dm(env, monkeypatch, request):
 @pytest.mark.parametrize("dm,order", [
     ("STACK", "together"), ("STACK", "ref_first"), ("STACK", "message_first"),
     ("BASKET", "together"), ("DRIVE", "ref_first"), ("CROSS", "message_first"),
+    ("RULETA", "together"), ("T1MER", "together"),
 ], indirect=["dm"])
 def test_dm_releases_only_with_keyword_and_sends_one_redeemable_qr(dm, order, monkeypatch):
     from stand_common import instagram_delivery
@@ -774,13 +818,13 @@ def test_dm_releases_only_with_keyword_and_sends_one_redeemable_qr(dm, order, mo
         stack_prizes.redeem(dm.db, "GAME01", 4, claims["awardId"])
 
 
-def test_dm_test_game_does_not_change_web_claims_for_other_events(dm, monkeypatch):
+def test_disabling_dm_does_not_change_channel_of_existing_award(dm, monkeypatch):
     monkeypatch.setenv("STACK_INSTAGRAM_DM_TEST_GAME", "ANOTHER")
     dm.event(message={"text": "PREMIO", "mid": "first", "referral": {"ref": dm.ref}})
     assert not dm.jobs and not dm.graph.called
-    assert not stack_prizes.public_awards(dm.db, dm.game, dm.player(), lambda _: "token").get("instagramDm")
+    assert stack_prizes.public_awards(dm.db, dm.game, dm.player(), lambda _: "token")["instagramDm"]
     stack_prizes.release_instagram_awards(dm.db, dm.game, dm.player())
-    assert dm.award()["state"] == "available"
+    assert dm.award()["state"] == "instagram_required"
     assert "instagramDmState" not in dm.award()
 
 
@@ -847,6 +891,86 @@ def test_dm_unconfirmed_send_keeps_web_qr_and_does_not_resend(dm):
     assert view["awards"][0]["instagramDmState"] == "uncertain"
 
 
+def test_dm_expiry_without_send_does_not_enable_web_fallback(dm):
+    from stand_common import instagram_delivery
+    dm.event(message={"text": "PREMIO", "mid": "first", "referral": {"ref": dm.ref}})
+    job = dm.jobs[0]
+    stack_prizes.release_instagram_awards(dm.db, dm.game, dm.player(), dm_job=job)
+    assert dm.award()["instagramDmState"] == "pending"
+    assert instagram_delivery._process(dm.db, {**job, "expiresAt": 1}, lambda *_: None) == "expired"
+    assert dm.award()["instagramDmState"] == "expired"
+    assert stack_prizes.public_awards(dm.db, dm.game, dm.player(), lambda _: "signed")["awards"][0]["token"] is None
+
+
+def test_dm_preparation_failure_is_visible_without_web_fallback(dm, monkeypatch):
+    from stand_common import instagram_delivery
+
+    def fail(*_args):
+        raise stack_prizes.PrizeError("ImageUnavailable")
+
+    monkeypatch.setattr(instagram_delivery, "_qr_url", fail)
+    dm.event(message={"text": "PREMIO", "mid": "first", "referral": {"ref": dm.ref}})
+    job = dm.jobs[0]
+    for _ in range(3):
+        stack_prizes.task_table(dm.db).rows[("GAME01", job["id"])]["dueAt"] = 0
+        dm.run()
+    assert dm.award()["instagramDmState"] == "resolution_failed"
+    assert stack_prizes.public_awards(dm.db, dm.game, dm.player(), lambda _: "signed")["awards"][0]["token"] is None
+    assert not dm.graph.called
+
+
+def test_award_channel_snapshot_takes_precedence_over_current_instagram_setting(dm):
+    row = dm.award()
+    row["deliveryChannels"] = {"play": True, "email": False}
+    assert not stack_prizes.award_uses_instagram_dm(dm.game, row)
+    row["deliveryChannels"] = {"play": False, "email": False, "instagram": True}
+    assert stack_prizes.award_uses_instagram_dm({**dm.game, "prizeNotification": {"play": True, "email": False}}, row)
+
+
+def test_dm_prompt_failure_allows_web_without_following(dm):
+    dm.game["prizeNotification"] = {"play": False, "email": False, "instagram": True}
+    dm.db.Table("games").put_item(Item=dm.game)
+    award = dm.award()
+    award["deliveryChannels"] = dm.game["prizeNotification"]
+    stack_prizes.table(dm.db).put_item(Item=award)
+    dm.follow.return_value = {"isFollowing": False}
+    dm.graph.side_effect = instagram.InstagramTransientError()
+    dm.event(message={"text": "PREMIO", "mid": "first", "referral": {"ref": dm.ref}})
+    dm.run()
+    assert dm.award()["state"] == "available"
+    assert dm.award()["instagramDmState"] == "failed"
+    assert stack_prizes.public_awards(dm.db, dm.game, dm.player(), lambda _: "signed")["awards"][0]["token"] == "signed"
+
+
+def test_kivly_dm_waits_for_confirmed_award_before_sending_wallet(dm, monkeypatch):
+    dm.game["prizeNotification"] = {"play": False, "email": False, "instagram": True}
+    dm.db.Table("games").put_item(Item=dm.game)
+    award = dm.award()
+    award["deliveryChannels"] = dm.game["prizeNotification"]
+    award["prize"] = {"id": "p1", "source": "kivly", "name": "Club", "locationId": "loc"}
+    award["instagramDelivery"] = {"state": "queued", "work": "pending", "dueAt": 0}
+    award["customerId"] = "customer"
+    stack_prizes.table(dm.db).put_item(Item=award)
+    worker = _load_module("dm_wallet_worker", "src/reward_worker/lambda_function.py")
+    monkeypatch.setattr(worker, "dynamo", dm.db)
+    monkeypatch.setattr(worker, "_instagram_wallet_link", lambda *_: "https://club.kivly.store/add-to-wallet?customer_id=private")
+    dm.event(message={"text": "PREMIO", "mid": "first", "referral": {"ref": dm.ref}})
+    job = dm.jobs[0]
+    worker.lambda_handler({"gameId": job["gameId"], "id": job["id"]}, None)
+    assert dm.award()["state"] == "queued"
+    assert not dm.graph.called
+    saved = dm.award()
+    saved["state"] = "confirmed"
+    stack_prizes.table(dm.db).put_item(Item=saved)
+    stack_prizes.task_table(dm.db).rows[("GAME01", job["id"])]["dueAt"] = 0
+    worker.lambda_handler({"gameId": job["gameId"], "id": job["id"]}, None)
+    worker.lambda_handler({"gameId": job["gameId"], "id": job["id"]}, None)
+    assert dm.graph.call_count == 1
+    assert "https://club.kivly.store/add-to-wallet?" in dm.graph.call_args.kwargs["json_body"]["message"]["text"]
+    assert dm.award()["instagramDmState"] == "accepted"
+    assert stack_prizes.public_awards(dm.db, dm.game, dm.player(), lambda _: "signed")["walletUrl"] is None
+
+
 @pytest.mark.parametrize("dm", ["STACK", "CROSS"], indirect=True)
 def test_dm_recovery_and_mixed_rules_do_not_automatically_grant_kivly(dm):
     other = dm.award()
@@ -862,7 +986,7 @@ def test_dm_recovery_and_mixed_rules_do_not_automatically_grant_kivly(dm):
     stack_prizes.task_table(dm.db).rows[("GAME01", dm.jobs[0]["id"])]["dueAt"] = 0
     dm.run()
     assert dm.award()["state"] == "available"
-    assert table.rows[("GAME01", other["id"])]["state"] == "instagram_required"
+    assert table.rows[("GAME01", other["id"])]["state"] == "connection_required"
     stack_prizes.release_instagram_awards(dm.db, dm.game, dm.player())
     assert table.rows[("GAME01", other["id"])]["state"] == "connection_required"
 

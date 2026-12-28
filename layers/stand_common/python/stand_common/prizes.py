@@ -76,7 +76,7 @@ def validate_prize_catalog(catalog, game_type: str, raffles_enabled: bool,
     for slot, prize in catalog.items():
         if not isinstance(prize, dict):
             raise ValueError(f"prizeCatalog.{slot} must be an object.")
-        allowed_fields = {"name", "limit", "imageKey", "sharedPrizeId", "modelId"}
+        allowed_fields = {"name", "limit", "imageKey", "sharedPrizeId", "modelId", "deliveryChannel"}
         if slot == "ranking":
             allowed_fields.add("topX")
         if set(prize) - allowed_fields:
@@ -98,6 +98,9 @@ def validate_prize_catalog(catalog, game_type: str, raffles_enabled: bool,
         if limit is not None and (type(limit) is not int or limit < 0):
             raise ValueError(f"prizeCatalog.{slot}.limit must be a non-negative integer or null.")
         existing_prize = existing_catalog.get(slot) or {}
+        delivery_channel = prize.get("deliveryChannel", existing_prize.get("deliveryChannel"))
+        if delivery_channel is not None and delivery_channel not in ("web", "instagram"):
+            raise ValueError(f"prizeCatalog.{slot}.deliveryChannel must be web or instagram.")
         previous_visual = {} if existing_prize.get("sharedPrizeId") else existing_prize
         visual = prize_visuals.snapshot(shared_prize or previous_visual)
         if not shared_prize and "modelId" in prize:
@@ -114,6 +117,8 @@ def validate_prize_catalog(catalog, game_type: str, raffles_enabled: bool,
         if image_key is not None and shared_prize is None and not (key_is_committed or key_is_staged):
             raise ValueError(f"prizeCatalog.{slot}.imageKey is not a valid uploaded image for this game.")
         normalized_prize = {"name": name, "limit": limit, "imageKey": image_key, **visual}
+        if delivery_channel is not None:
+            normalized_prize["deliveryChannel"] = delivery_channel
         if shared_prize:
             normalized_prize["sharedPrizeId"] = shared_id
         if slot == "ranking":
@@ -133,6 +138,8 @@ def validate_prize_catalog(catalog, game_type: str, raffles_enabled: bool,
                 "limit": previous.get("limit"),
                 "imageKey": previous.get("imageKey"),
             }
+            if previous.get("deliveryChannel") is not None:
+                previous_prize["deliveryChannel"] = previous["deliveryChannel"]
             previous_prize.update(prize_visuals.snapshot(previous))
             if previous.get("sharedPrizeId") is not None:
                 previous_prize["sharedPrizeId"] = previous["sharedPrizeId"]

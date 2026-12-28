@@ -1,7 +1,7 @@
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
-from stand_common import event_runtime, game_forms, game_lifecycle, game_styles, home_canvas, reward_conditions, rewards as stack_prizes
+from stand_common import event_runtime, game_forms, game_lifecycle, game_styles, home_canvas, instagram, reward_conditions, rewards as stack_prizes
 from stand_common.games.basket import rules as basket_rules
 from stand_common.games.cross import rules as cross_rules
 from stand_common.games.drive import rules as drive_rules
@@ -43,6 +43,9 @@ def _public_game_shape(item: dict, include_prize_catalog: bool = True) -> dict:
 
 def _operator_game_shape(item: dict, include_prize_catalog: bool = True, review_version: int = 1) -> dict:
     shape = _public_game_shape(item, include_prize_catalog)
+    shape["instagramDmAvailable"] = instagram.dm_enabled({
+        **item, "prizeNotification": {"instagram": True},
+    })
     if "setupReview" in item:
         shape["setupReview"] = event_setup.review_for_client(item["setupReview"], review_version)
     return shape
@@ -145,7 +148,8 @@ def get(event):
         if (item.get("ownerUserId") or "") != owner_user_id:
             return _resp(403, {"error": "Forbidden", "detail": "Not owner of this game."})
 
-        if item.get("archivedAt"):
+        if item.get("archivedAt") and not (params.get("configuration") == "true" and params.get("thumbnailPreview") == "true"
+                                           and not item.get("deletionStartedAt")):
             return _resp(404, {"error": "GameNotFound", "gameId": game_id})
         if params.get("home") == "true":
             try:
@@ -180,6 +184,14 @@ def get(event):
         except game_forms.FormError as exc:
             return _resp(exc.status, {"error": exc.code})
         if params.get("configuration") == "true":
+            if item.get("gameType") == "EMPAREJA2":
+                payload["empareja2PackId"] = item.get("empareja2PackId")
+                payload["empareja2ScenarioPackId"] = item.get(
+                    "empareja2ScenarioPackId", item.get("empareja2PackId"),
+                )
+                payload["empareja2ElementsPackId"] = item.get(
+                    "empareja2ElementsPackId", item.get("empareja2PackId"),
+                )
             try:
                 payload.update(game_styles.resolve(item["gameType"], item))
             except ValueError as exc:
@@ -194,6 +206,9 @@ def get(event):
                     return _resp(409, {"error": str(exc)})
             payload["thumbnail"] = event_thumbnail.describe(item)
             payload["configuration"] = (item.get("type") or {}).get(item.get("gameType"), {})
+            if item.get("gameType") == "RULETA":
+                from stand_common.games.ruleta.rules import game_config
+                payload["configuration"] = game_config(item)
             payload["rewardConditionsRevision"] = reward_conditions.revision(item.get("prizeCatalog") or {})
         if "rewardProgram" in item and item.get("gameType") in ATTEMPT_GAMES:
             payload["prizeCatalog"] = {}

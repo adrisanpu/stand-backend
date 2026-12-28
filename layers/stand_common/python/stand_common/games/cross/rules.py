@@ -20,6 +20,8 @@ def validate_config(raw, *, base=None):
 
 
 def game_config(game):
+    if "type" not in game or (isinstance(game["type"], dict) and "CROSS" not in game["type"]):
+        return validate_config({})
     return validate_config(get_game_type_blob(game, "CROSS"), base={})
 
 

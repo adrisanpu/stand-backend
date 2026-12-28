@@ -73,22 +73,44 @@ def task_checkpoint(dynamo, row, *, due_at=None, changes=None, remove=(), error=
     )
 
 
-def notification_channels(meta):
-    """Effective prize notification channels; /play only unless the operator opted into email."""
+def legacy_notification_channels(meta):
+    """Resolve the historical web/email settings without discarding either channel."""
     raw = (meta or {}).get("prizeNotification")
     raw = raw if isinstance(raw, dict) else {}
+    if raw.get("instagram") is True:
+        return {"play": False, "email": False, "instagram": True}
     play = raw.get("play", True) is not False
     email = raw.get("email") is True
     return {"play": play or not email, "email": email}
 
 
+def notification_channels(meta):
+    """Resolve the single channel used for future awards."""
+    channels = legacy_notification_channels(meta)
+    if channels["play"] and channels["email"]:
+        return {"play": True, "email": False}
+    return channels
+
+
+def award_notification_channels(meta, award):
+    """Keep the channels in effect when an award was created."""
+    snapshot = award.get("deliveryChannels")
+    if not isinstance(snapshot, dict):
+        snapshot = (meta or {}).get("legacyPrizeNotification")
+    if isinstance(snapshot, dict):
+        return legacy_notification_channels({"prizeNotification": snapshot})
+    return legacy_notification_channels(meta)
+
+
 def validate_notification(value):
-    if (not isinstance(value, dict) or set(value) - {"play", "email"}
-            or type(value.get("play")) is not bool or type(value.get("email")) is not bool):
+    if (not isinstance(value, dict) or set(value) - {"play", "email", "instagram"}
+            or type(value.get("play")) is not bool or type(value.get("email")) is not bool
+            or ("instagram" in value and type(value["instagram"]) is not bool)):
         raise PrizeError("InvalidPrizeNotification", 400)
-    if not value["play"] and not value["email"]:
+    instagram = value.get("instagram", False)
+    if sum((value["play"], value["email"], instagram)) != 1:
         raise PrizeError("PrizeNotificationChannelRequired", 400)
-    return {"play": value["play"], "email": value["email"]}
+    return {"play": value["play"], "email": value["email"], **({"instagram": True} if instagram else {})}
 
 
 def enqueue(row):
@@ -234,12 +256,19 @@ def game_update(meta, expression, values=None, names=None, extra=""):
     vals = {":next": revision + 1, **(values or {})}
     if revision != 0:
         vals[":revision"] = revision
+    attribute_names = dict(names or {})
+    attribute_names["#prizeNotification"] = "prizeNotification"
+    if "prizeNotification" in meta:
+        condition += " AND #prizeNotification = :prizeNotification"
+        vals[":prizeNotification"] = meta["prizeNotification"]
+    else:
+        condition += " AND attribute_not_exists(#prizeNotification)"
     return {"Update": {
         "TableName": os.environ["GAMES_TABLE"], "Key": {"gameId": meta["gameId"]},
         "UpdateExpression": "SET rewardRevision = :next" + expression,
         "ConditionExpression": "attribute_exists(gameId) AND " + condition + extra,
         "ExpressionAttributeValues": vals,
-        **({"ExpressionAttributeNames": names} if names else {}),
+        "ExpressionAttributeNames": attribute_names,
     }}
 
 
@@ -457,9 +486,12 @@ def validate_program(raw, meta, conn, rewards, raffles_enabled, shared_catalog=N
                 raise PrizeError("InvalidStackRulePrizes", 400)
             allocations = group["allocations"]
             if (not isinstance(allocations, list) or not 1 <= len(allocations) <= 8
-                    or any(not isinstance(a, dict) or set(a) != {"prizeId", "quantity"}
+                    or any(not isinstance(a, dict)
+                           or set(a) - {"prizeId", "quantity", "deliveryChannel"}
+                           or not {"prizeId", "quantity"} <= set(a)
                            or not isinstance(a.get("prizeId"), str) or a["prizeId"] not in ids
                            or type(a.get("quantity")) is not int or not 1 <= a["quantity"] <= 10
+                           or ("deliveryChannel" in a and a["deliveryChannel"] not in ("web", "instagram"))
                            for a in allocations)
                     or len({a["prizeId"] for a in allocations}) != len(allocations)):
                 raise PrizeError("InvalidStackRulePrizes", 400)
@@ -669,11 +701,21 @@ def award_rows(meta, player, program, conditions, rank=None, score=None):
             if prize.get("limit") == 0 or (prize.get("limit") is not None and rank is not None and rank > prize["limit"]):
                 continue
             rows.extend(award_units(meta, player, rule, prize, min(
-                allocation["quantity"], stock[pid]["remaining"])))
+                allocation["quantity"], stock[pid]["remaining"]), allocation=allocation))
     return rows
 
 
-def award_units(meta, player, rule, prize, quantity, job_id=None):
+def reserve_for_instagram(row):
+    if row["state"] == "delivered":
+        return
+    row["instagramDelivery"] = {
+        field: row.pop(field) for field in ("state", "emailState", "work", "dueAt") if field in row
+    }
+    row["state"] = "instagram_required"
+    row["emailState"] = "blocked"
+
+
+def award_units(meta, player, rule, prize, quantity, job_id=None, allocation=None):
     if (meta.get("gameType") or "").upper() == "BASKET" and prize.get("source") != "stand":
         raise PrizeError("InvalidBasketPrizeSource", 400)
     if (type(quantity) not in (int, Decimal)
@@ -688,7 +730,7 @@ def award_units(meta, player, rule, prize, quantity, job_id=None):
         row = {"gameId": meta["gameId"], "id": "award_" + identity,
                "playerId": int(player["playerId"]), "ruleId": rule["id"],
                "condition": rule["condition"], "prize": prize, "createdAt": _iso_now(),
-               "ownerUserId": meta["ownerUserId"],
+               "ownerUserId": meta["ownerUserId"], "deliveryChannels": notification_channels(meta),
                "state": "available" if prize["source"] == "stand" else "queued"}
         legacy_blob = get_game_type_blob(player, meta.get("gameType", "STACK"))
         if prize["id"] == "legacy_ranking" and legacy_blob.get("rankingPrizeDelivered"):
@@ -709,12 +751,8 @@ def award_units(meta, player, rule, prize, quantity, job_id=None):
             row["emailState"] = "pending"
             row["work"] = "pending"
             row["dueAt"] = 0
-        if rule.get("requireInstagramFollow") is True and row["state"] != "delivered":
-            row["instagramDelivery"] = {
-                field: row.pop(field) for field in ("state", "emailState", "work", "dueAt") if field in row
-            }
-            row["state"] = "instagram_required"
-            row["emailState"] = "blocked"
+        if notification_channels(meta).get("instagram") or rule.get("requireInstagramFollow") is True:
+            reserve_for_instagram(row)
         rows.append(row)
     return rows
 
@@ -851,7 +889,7 @@ def allocate_rule(dynamo, meta, player, program, rule, job_id, rank=None, existi
             global_remaining[global_pid] -= quantity
         new_stock[pid] = {"total": local_stock.get(pid, {}).get("total", prize["stockTotal"]),
                           "remaining": local_stock[pid]["remaining"] - quantity}
-        units.extend(award_units(meta, player, rule, prize, quantity, job_id))
+        units.extend(award_units(current_meta, player, rule, prize, quantity, job_id, allocation))
     grouped = {}
     for row in units:
         pid = row["prize"]["id"]
@@ -1055,26 +1093,45 @@ def wallet_link(dynamo, meta, player):
     })
 
 
-def release_instagram_awards(dynamo, meta, player, *, dm_job=None):
+def award_uses_instagram_dm(meta, row):
+    from stand_common import instagram
+    channels = row.get("deliveryChannels")
+    if isinstance(channels, dict):
+        return channels.get("instagram") is True
+    return instagram.dm_enabled(meta) and row["prize"]["source"] == "stand"
+
+
+def award_available_on_web(meta, row):
+    channels = award_notification_channels(meta, row)
+    if channels["play"]:
+        return True
+    state = row.get("instagramDmState")
+    return state in ("failed", "uncertain") or (bool(state) and not channels.get("instagram"))
+
+
+def release_instagram_awards(dynamo, meta, player, *, dm_job=None, technical_failure=False):
     """Release reserved awards only after server-side follow verification."""
     from stand_common import instagram
     if any(meta.get(key) for key in ("archivedAt", "deletionStartedAt", "deletedAt")):
         raise PrizeError("GameNotFound", 404)
-    dm_enabled = instagram.dm_enabled(meta)
+    if technical_failure and dm_job is None:
+        raise PrizeError("InstagramFallbackRequiresJob", 400)
     pending = [row for row in player_records(dynamo, meta["gameId"], player["playerId"])
                if row.get("id", "").startswith("award_") and row.get("playerId") == player["playerId"]
                and row.get("state") == "instagram_required"
-               and (dm_enabled and row["prize"]["source"] == "stand") == (dm_job is not None)
+               and award_uses_instagram_dm(meta, row) == (dm_job is not None)
                and (dm_job is None or row["id"] in dm_job["awardIds"])]
     if not pending:
         return None
-    check = instagram.verify_player_follow(dynamo, meta, player, force_live=True)
+    check = ({"eligible": True, "status": "dm_failed"} if technical_failure
+             else instagram.verify_player_follow(dynamo, meta, player, force_live=True))
     if not check["eligible"]:
         return check
     for row in pending:
         resume = dict(row["instagramDelivery"])
         if dm_job:
-            resume.update(instagramDmState="pending", instagramDmJob=dm_job["id"])
+            resume.update(instagramDmState="failed" if technical_failure else "pending",
+                          instagramDmJob=dm_job["id"])
         names = {f"#f{i}": field for i, field in enumerate(resume)}
         values = {f":v{i}": value for i, value in enumerate(resume.values())}
         assignments = [f"#f{i} = :v{i}" for i in range(len(resume))]
@@ -1119,28 +1176,36 @@ def public_awards(dynamo, meta, player, issue_token):
         if not row["id"].startswith("award_") or row["playerId"] != player["playerId"]:
             continue
         prize = row["prize"]
+        channels = award_notification_channels(meta, row)
         awards.append({"id": row["id"], "source": prize["source"], "name": prize["name"],
                        "imageUrl": image_url(prize, meta),
                        **prize_visuals.present(prize, meta.get("ownerUserId")),
                        "condition": row["condition"], "state": row["state"],
                        **({"instagramDmState": row["instagramDmState"]} if row.get("instagramDmState") else {}),
+                       "deliveryChannels": channels,
                        "deliveryChannel": "wallet",
                        "emailState": email_delivery_state(row), "emailError": row.get("emailError"),
-                       "token": issue_token(row["id"]) if prize["source"] == "stand" and row["state"] == "available" else None})
+                       "token": issue_token(row["id"]) if prize["source"] == "stand" and row["state"] == "available"
+                       and award_available_on_web(meta, row) else None})
     channel = "wallet"
     closing = meta.get("lifecycleState") == "closing"
     program = meta.get("rewardProgram") or legacy_program(meta)
     if (meta.get("gameType") or "").upper() == "BASKET":
         _validate_basket_program(upgrade_program(program))
     pending = any(row.get("kind") == "grant" for row in rows) or any(a["state"] == "queued" for a in awards)
-    dm = instagram.dm_enabled(meta) and any(
-        a["source"] == "stand" and a["state"] == "instagram_required" for a in awards)
-    return {"awards": awards, "walletUrl": wallet_link(dynamo, meta, player), "deliveryChannel": channel,
+    dm = any(row.get("state") == "instagram_required" and award_uses_instagram_dm(meta, row) for row in rows
+             if row.get("id", "").startswith("award_") and row.get("playerId") == player["playerId"])
+    kivly_awards = [row for row in rows if row.get("id", "").startswith("award_")
+                    and row.get("playerId") == player["playerId"] and (row.get("prize") or {}).get("source") == "kivly"]
+    hide_wallet = bool(kivly_awards) and not any(
+        row.get("state") == "confirmed" and award_available_on_web(meta, row) for row in kivly_awards
+    ) and any(not award_notification_channels(meta, row)["play"] for row in kivly_awards)
+    return {"awards": awards, "walletUrl": None if hide_wallet else wallet_link(dynamo, meta, player), "deliveryChannel": channel,
             **({"instagramDm": True, "instagramStatus": (player.get("instagram") or {}).get("followStatus")}
                if dm else {}),
             "instagramUsername": (meta.get("instagram") or {}).get("username"),
             "inventoryReasons": reasons, "pending": pending,
-            "walletExpected": False if (meta.get("gameType") or "").upper() == "BASKET" else (
+            "walletExpected": False if hide_wallet or (meta.get("gameType") or "").upper() == "BASKET" else (
                 bool((player.get("kivly") or {}).get("membership")) or any(
                     p["source"] == "kivly" for p in program["catalog"])),
             "state": "closing" if closing else meta.get("rewardState", "open"),

@@ -112,12 +112,15 @@ def _build_award_row(meta: dict, player: dict, panel: dict, shared_prize: dict, 
         },
         "createdAt": created_at,
         "ownerUserId": meta["ownerUserId"],
+        "deliveryChannels": stack_prizes.notification_channels(meta),
         "state": "available",
     }
     if stack_prizes.notification_channels(meta)["email"]:
         row["emailState"] = "pending"
         row["work"] = "pending"
         row["dueAt"] = 0
+    if stack_prizes.notification_channels(meta).get("instagram"):
+        stack_prizes.reserve_for_instagram(row)
     return row
 
 

@@ -28,7 +28,7 @@ Lee `gameType`, `capabilities`, `isActive`, `joinUrl`, `participantFields`, `for
 `ABC123` → `{"ok":true,"gameId":"ABC123","gameType":"STACK","joinUrl":"/play/ABC123","capabilities":{"configVersion":1,"actions":["start","finish"],"attempts":true,"ranking":true},"playerCount":8}`.
 El fondo y los elementos se leen de `gameStyle` (`scenario`, `assets`), salvo en CROSS (`crossConfig.scenario`, `crossConfig.character`) y STACK (`stackConfig.scenario`, `stackConfig.skin`). En estos dos juegos se usa la configuración del intento una vez iniciado. En instantáneas antiguas de STACK sin `scenario`, el fondo corresponde a `skin`.
 
-Solo se publican escenarios, elementos y modelos de premios integrados. Las referencias externas antiguas (`visualScenario`, `visualAssets`, `visualAsset`, `previewAsset`) no se emiten ni se aplican; se mantiene la variante original ya configurada y las parejas privadas seleccionadas para EMPAREJA2.
+EMPAREJA2 puede incluir `visualScenario` y `visualAssets.card` con URL temporales del paquete privado seleccionado al crear la partida. No se publica la biblioteca del organizador. En los demás casos se usan los originales. Las referencias externas antiguas no se emiten ni se aplican; se mantienen las parejas privadas seleccionadas para EMPAREJA2.
 
 **400** `UnsupportedGameType`, `InvalidParticipantFields` o configuración inválida, por ejemplo `InvalidGameStyle` o `InvalidStackConfig`.
 

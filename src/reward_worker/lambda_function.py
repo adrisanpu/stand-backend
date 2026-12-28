@@ -68,7 +68,7 @@ def _email_disabled(row):
     meta = dynamo.Table(os.environ["GAMES_TABLE"]).get_item(
         Key={"gameId": row["gameId"]}, ConsistentRead=True,
     ).get("Item") or {}
-    if not meta or prizes.notification_channels(meta)["email"]:
+    if not meta or prizes.award_notification_channels(meta, row)["email"]:
         return False
     try:
         prizes.table(dynamo).update_item(
@@ -146,6 +146,24 @@ def _customer_by_confirmed_id(client, conn, row, player):
             or customer.get("is_active") is not True):
         return None
     return customer
+
+
+def _instagram_wallet_link(row, game, player):
+    if not _confirmed_membership(player, row):
+        raise prizes.PrizeError("KivlyMembershipRequired")
+    try:
+        conn = registration.connection(dynamo, row["ownerUserId"])
+        if not conn or conn["locationId"] != row["prize"]["locationId"]:
+            raise prizes.PrizeError("KivlyConnectionChanged")
+        client = registration._client(conn)
+        customer = _customer_by_confirmed_id(client, conn, row, player)
+        if not customer:
+            raise prizes.PrizeError("KivlyCustomerInvalid")
+        return _kivly_wallet_link(dynamo, row, conn, client.get_context(), customer)
+    except (registration.RegistrationError, registration.KivlyError) as exc:
+        raise prizes.PrizeError(exc.code) from exc
+    except RewardEmailAssetError as exc:
+        raise prizes.PrizeError("KivlyWalletUnavailable") from exc
 
 
 def _selected_logo(dynamo, owner, *, required=True):
@@ -468,9 +486,12 @@ def deliver(row):
             ":stage": stage,
             ":http": getattr(failure, "http_status", None),
         })
-    else:
+    elif prizes.award_notification_channels(meta, row)["email"]:
         update = "SET #s = :s, emailState = :pending, #w = :pending, dueAt = :now REMOVE emailError, redemptionId, lastError, lastErrorStage, lastErrorHttpStatus"
         values = {":s": state, ":pending": "pending", ":now": 0}
+    else:
+        update = "SET #s = :s REMOVE #w, dueAt, emailState, emailError, redemptionId, lastError, lastErrorStage, lastErrorHttpStatus"
+        values = {":s": state}
     prizes.prize_inventory.update_delivery(dynamo, row, state, {
         "Key": key, "UpdateExpression": update,
         "ExpressionAttributeNames": {"#s": "state", "#w": "work"},
@@ -674,7 +695,7 @@ def _process(key):
                 game_lifecycle.auto_close(dynamo, row)
             elif row.get("kind") == "instagram_claim":
                 from stand_common import instagram_delivery
-                instagram_delivery.process(dynamo, row)
+                instagram_delivery.process(dynamo, row, _instagram_wallet_link)
             elif _pause_if_archived(row):
                 return
             elif row.get("kind") == "lifecycle":

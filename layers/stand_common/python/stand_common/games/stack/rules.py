@@ -88,6 +88,8 @@ def _validate_complete_config(raw_config: dict) -> dict:
 
 
 def game_config(game: dict) -> dict:
+    if "type" not in game or (isinstance(game["type"], dict) and "STACK" not in game["type"]):
+        return validate_config(None)
     return _validate_complete_config(get_game_type_blob(game, "STACK"))
 
 

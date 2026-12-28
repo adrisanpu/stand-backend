@@ -175,6 +175,10 @@ def _player_response(meta: dict, player: dict, game_id: str, player_id: int, tok
     elif (meta.get("lifecycleState") or prize_inventory.enabled()
           or (game_type in mobile_gameplay.TYPES and meta.get("prizeCatalog"))
           or (game_type == "RULETA" and outcomes.has_ruleta_panel_prizes(meta))):
+        from stand_common import instagram
+        ig_state = instagram.public_player_instagram(meta, player)
+        if ig_state:
+            payload["instagram"] = ig_state
         awards = [row for row in stack_prizes.player_records(participants.dynamo_r, game_id, player_id)
                   if row.get("playerId") == player_id and row.get("id", "").startswith("award_")
                   and row["prize"].get("source") == "stand"]
@@ -182,13 +186,17 @@ def _player_response(meta: dict, player: dict, game_id: str, player_id: int, tok
         payload["nativePrizes"] = [{
             "id": row["id"], "name": row["prize"]["name"], "condition": row["condition"],
             "source": "stand", "state": row["state"],
+            "deliveryChannels": stack_prizes.award_notification_channels(meta, row),
+            **({"instagramDmState": row["instagramDmState"]} if row.get("instagramDmState") else {}),
             "emailState": stack_prizes.email_delivery_state(row),
             "emailError": row.get("emailError"),
             "imageUrl": stack_prizes.image_url(row["prize"], meta),
             **prize_visuals.present(row["prize"], meta.get("ownerUserId")),
             "token": issue_prize_token(game_id, player_id, "a", participants.PLAYER_TOKEN_SECRET, award_id=row["id"])
-            if row["state"] == "available" else None,
+            if row["state"] == "available" and stack_prizes.award_available_on_web(meta, row) else None,
         } for row in awards]
+        payload["instagramDm"] = any(row.get("state") == "instagram_required"
+                                     and stack_prizes.award_uses_instagram_dm(meta, row) for row in awards)
         payload["prizes"] = []
     def pending_calculations():
         if meta.get("lifecycleState") == "closing":
@@ -223,10 +231,6 @@ def _player_response(meta: dict, player: dict, game_id: str, player_id: int, tok
         )
     channels = stack_prizes.notification_channels(meta)
     payload["prizeNotification"] = channels
-    if not channels["play"]:
-        for award in payload.get("nativePrizes", []) + payload.get("rewardSummary", {}).get("awards", []):
-            if not award.get("instagramDmState"):
-                award["token"] = None
     if game_forms.pending(meta, player, "prize"):
         payload["quiz"]["prizePending"] = bool(
             payload.get("nativePrizes") or payload.get("rewardSummary", {}).get("awards") or payload.get("prizes"))

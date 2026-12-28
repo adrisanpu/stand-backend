@@ -12,12 +12,14 @@ from stand_common.utils import _resp, log
 from operator_api import resources
 
 
-_SOURCES = ("configRevision", "formRevision", "formConfig", "prizeCatalog", "gameType", "gameName", "maxPlayers", "type")
+_SOURCES = ("configRevision", "formRevision", "formConfig", "prizeCatalog", "gameType", "gameName", "maxPlayers", "type",
+            "gameStyle", "empareja2PackId", "empareja2ScenarioPackId", "empareja2ElementsPackId",
+            "visualScenario", "visualAssets")
 _STAGED = "<Tagging><TagSet><Tag><Key>staged</Key><Value>true</Value></Tag></TagSet></Tagging>"
 
 
 def _revision(item: dict) -> str:
-    return revision(["mobile-v1", *(item.get(field) for field in _SOURCES)])
+    return revision(["mobile-v2", *(item.get(field) for field in _SOURCES)])
 
 
 def _key(item: dict, image_id: str) -> str:
@@ -28,7 +30,7 @@ def describe(item: dict) -> dict:
     current = _revision(item)
     result = {"revision": current}
     saved = item.get("mobileThumbnail")
-    if saved and (saved["revision"] == current or item.get("archivedAt")):
+    if saved and saved["revision"] == current:
         try:
             result["url"] = resources.prize_s3.generate_presigned_url(
                 "get_object", Params={"Bucket": resources.USER_MEDIA_BUCKET, "Key": _key(item, saved["id"])},
@@ -49,11 +51,10 @@ def _remove(key: str) -> None:
 
 def _publish(item: dict, image: dict) -> None:
     # Check the same attributes used for the snapshot, including absent legacy fields.
-    conditions = ["ownerUserId = :owner", "attribute_not_exists(archivedAt)",
-                  "attribute_not_exists(deletionStartedAt)", "attribute_not_exists(deletedAt)"]
+    conditions = ["ownerUserId = :owner", "attribute_not_exists(deletionStartedAt)", "attribute_not_exists(deletedAt)"]
     values = {":owner": item["ownerUserId"], ":image": image}
     names = {}
-    for field in (*_SOURCES, "mobileThumbnail"):
+    for field in (*_SOURCES, "archivedAt", "mobileThumbnail"):
         names["#" + field] = field
         if field in item:
             conditions.append(f"#{field} = :{field}")
@@ -68,7 +69,7 @@ def _publish(item: dict, image: dict) -> None:
 
 
 def handle(item: dict, method: str, body: dict) -> dict:
-    if item.get("archivedAt") or item.get("deletionStartedAt"):
+    if item.get("deletionStartedAt"):
         raise RequestError("GameArchived", 409)
     current = _revision(item)
     if body.get("revision") != current:

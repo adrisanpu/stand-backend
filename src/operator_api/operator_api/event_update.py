@@ -17,7 +17,8 @@ def command(event, route, method):
     body = event["body"]
     fields = set(body) - {"gameId"}
     if method == "PATCH" and route == "event/configuration":
-        if not fields or fields - {"settings", "gameStyle", "visualScenario", "visualAssets", "prizeNotification", "participantFields",
+        if not fields or fields - {"settings", "gameStyle", "empareja2PackId", "empareja2ScenarioPackId",
+                                   "empareja2ElementsPackId", "visualScenario", "visualAssets", "prizeNotification", "participantFields",
                                    "playMode", "joinChannel", "showRaffleOnHome"}:
             raise RequestError("InvalidConfiguration")
         revision = header(event, "if-match")
@@ -50,7 +51,8 @@ def command(event, route, method):
 
 def _without_asset_references(item):
     return {key: value for key, value in item.items()
-            if key not in {"visualAssets", "visualScenario", "prizeCatalog", "rewardProgram"}}
+            if key not in {"empareja2PackId", "empareja2ScenarioPackId", "empareja2ElementsPackId",
+                           "visualAssets", "visualScenario", "prizeCatalog", "rewardProgram"}}
 
 
 def close_response(item, status):
@@ -176,7 +178,8 @@ def _has_changes(body, settings):
         any(body.get(key) is not None for key in ("isActive", "participantFields", "joinChannel", "playMode"))
         or bool(settings)
         or bool(body.keys() & {
-            "showRaffleOnHome", "gameStyle", "visualScenario", "visualAssets", "prizeNotification", "prizeCatalog", "archived",
+            "showRaffleOnHome", "gameStyle", "empareja2PackId", "empareja2ScenarioPackId", "empareja2ElementsPackId",
+            "visualScenario", "visualAssets", "prizeNotification", "prizeCatalog", "archived",
             "rewardConditions", "form", "homeCanvas", "expectedHomeRevision", "setupReview",
         })
     )

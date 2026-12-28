@@ -58,6 +58,8 @@ La consulta distingue varios usos de **la misma ruta**:
 
 ### Recursos personalizados privados
 
+**Excepción EMPAREJA2.** Solo cuentas con `empareja2StylesEnabled: true` pueden usar `/v2/user/media?action=empareja2-styles`. GET devuelve paquetes con `scenario`, `assets.card`, `selectedId` y paginación por `cursor`. POST `{sizeBytes}` prepara la subida privada de un PNG (5 MiB, 1024 px por lado como máximo); tras la subida, POST `{id,name,slot}` lo registra (`scenario` o `card`). POST `{id,name,scenario,assets:{card}}` agrupa ambos identificadores. PUT `{selectedId}` conserva la antigua preferencia de cuenta por compatibilidad, pero ya no determina el estilo de las partidas nuevas: este se elige [por partida](organizador.md#qué-se-puede-editar).
+
 La importación visual externa está aplazada en la rama local `feat/external-asset-packs` de frontend y backend. En `dev` se muestran los originales ya configurados, sin desplegables, prompts ni importadores. Las acciones `asset-upload-url`, `asset-register` y `asset-pack-register` devuelven 410 `CustomVisualsUnavailable`.
 
 Se conserva la infraestructura privada, sin eliminar tablas. Las lecturas `GET /v2/user/media?action=assets` y `action=asset-packs&gameType=STACK` mantienen su ámbito por organizador y paginación (`items`, `nextCursor`, `cursor`), pero no permiten aplicar recursos a partidas ni premios. Sin tabla o bucket configurados devuelven 503 `AssetLibraryUnavailable`.

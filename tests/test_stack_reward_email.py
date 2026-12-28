@@ -28,7 +28,7 @@ TEST_LOGO_PNG = (
 def test_prize_notification_email_requires_phone_independent_of_legacy_channel(channel, phone, error):
     game = {"gameType": "STACK", "participantFields": {"phone": {"enabled": False}},
             "rewardProgram": {**PROGRAM, "deliveryChannel": channel},
-            "prizeNotification": {"play": True, "email": True}}
+            "prizeNotification": {"play": False, "email": True}}
     with pytest.raises(RegistrationError, match=error):
         registration_values(game, {"username": "Player", "email": "player@example.test", "phone": phone})
     assert effective_participant_fields(game)["phone"] == {
@@ -70,6 +70,9 @@ def test_legacy_email_channel_is_normalized_to_wallet(rig):
 
 @pytest.fixture
 def email_rig(rig, monkeypatch):
+    game = meta(rig)
+    game["prizeNotification"] = {"play": False, "email": True}
+    rig.Table("games").put_item(Item=game)
     worker = delivery_module(monkeypatch, rig)
     monkeypatch.setenv("STACK_REWARD_EMAIL_ENABLED", "true")
     monkeypatch.setenv("EMAIL_SENDER_ADDRESS", "no-reply@example.test")
@@ -176,8 +179,8 @@ def test_email_is_sent_after_earn_once_with_kivly_wallet_link(email_rig, monkeyp
     assert "add-to-wallet?customer_id=customer&amp;location_id=loc" in html
     assert "cid:club-logo" not in html and "cid:reward-qr" not in html
     public = prizes.public_awards(rig, meta(rig), player(rig), lambda _: "token")
-    assert public["walletUrl"] == "https://example.kivly.store/add-to-wallet?customer_id=customer&location_id=loc"
-    assert public["walletExpected"] is True
+    assert public["walletUrl"] is None
+    assert public["walletExpected"] is False
     assert public["awards"][0]["emailState"] == "accepted"
     owner = json.loads(stack_prize_api.response(rig, meta(rig))["body"])
     assert owner["awards"][0]["emailAcceptedAt"] == stored(rig, row)["emailAcceptedAt"]
@@ -663,6 +666,26 @@ def test_email_wallet_link_requires_the_awarded_customer(rig, monkeypatch):
     )
     with pytest.raises(worker.RewardEmailAssetError):
         worker._kivly_wallet_link(rig, row, conn, context, {"id": "other"})
+
+
+def test_instagram_wallet_resolver_checks_membership_and_confirmed_customer(rig, monkeypatch):
+    worker = delivery_module(monkeypatch, rig)
+    row = {"gameId": "ABC123", "ownerUserId": "owner", "customerId": "customer",
+           "prize": {"locationId": "loc"}}
+    conn = {"locationId": "loc", "ownerId": "owner"}
+    client = MagicMock()
+    client.get_customer.return_value = {"id": "customer", "is_active": True}
+    client.get_context.return_value = MagicMock(location_id="loc", owner_id="owner")
+    monkeypatch.setattr(worker.registration, "connection", lambda *_: conn)
+    monkeypatch.setattr(worker.registration, "_client", lambda *_: client)
+    assert worker._instagram_wallet_link(row, meta(rig), player(rig)) == (
+        "https://example.kivly.store/add-to-wallet?customer_id=customer&location_id=loc"
+    )
+    client.get_customer.return_value = {"id": "other", "is_active": True}
+    with pytest.raises(prizes.PrizeError, match="KivlyCustomerInvalid"):
+        worker._instagram_wallet_link(row, meta(rig), player(rig))
+    with pytest.raises(prizes.PrizeError, match="KivlyMembershipRequired"):
+        worker._instagram_wallet_link(row, meta(rig), {**player(rig), "kivly": {}})
 
 
 def test_stand_email_prize_image_loads_packaged_model_png_and_ignores_legacy_photo(rig, monkeypatch):

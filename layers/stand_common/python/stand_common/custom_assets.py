@@ -116,8 +116,44 @@ def bind_game_assets(table, owner, game_type, assets):
     return {slot: bind_asset(table, owner, asset_id, slots[slot]) for slot, asset_id in assets.items()}
 
 
+def empareja2_snapshot(table, owner, pack_id):
+    pack = table.get_item(Key={"ownerId": owner, "assetId": _asset_id(pack_id)}, ConsistentRead=True).get("Item")
+    if (not pack or pack.get("kind") != "game-pack" or pack.get("gameType") != "EMPAREJA2"
+            or not pack.get("scenario") or set(pack.get("assets", {})) != {"card"}):
+        raise AssetError("AssetPackNotFound", 404)
+    scenario, card = pack["scenario"], pack["assets"]["card"]
+    for ref in (scenario, card):
+        if not _valid_key(ref.get("key"), owner, ref.get("id"), "image/png"):
+            raise AssetError("InvalidAssetPack")
+    if card.get("contentType") != "image/png":
+        raise AssetError("InvalidAssetPack")
+    return {"empareja2PackId": pack_id, "visualScenario": scenario, "visualAssets": {"card": card}}
+
+
 def present_visuals(item, owner, s3, bucket, *, public=False):
-    return {}
+    if item.get("gameType") != "EMPAREJA2":
+        return {}
+    scenario_ref = item.get("visualScenario")
+    asset_refs = item.get("visualAssets")
+    if asset_refs is None:
+        asset_refs = {}
+    if not isinstance(asset_refs, dict) or asset_refs.keys() - {"card"}:
+        raise ValueError("InvalidAssetPack")
+    result = {}
+    if scenario_ref is not None:
+        result["visualScenario"] = present_image(scenario_ref, owner, s3, bucket)
+    if "card" in asset_refs:
+        card = present_asset(asset_refs["card"], owner, s3, bucket)
+        if card["contentType"] != "image/png":
+            raise ValueError("InvalidAssetPack")
+        result["visualAssets"] = {"card": card}
+    if item.get("empareja2PackId") and ("visualScenario" not in result or "visualAssets" not in result):
+        raise ValueError("InvalidAssetPack")
+    if item.get("empareja2ScenarioPackId") and "visualScenario" not in result:
+        raise ValueError("InvalidAssetPack")
+    if item.get("empareja2ElementsPackId") and "visualAssets" not in result:
+        raise ValueError("InvalidAssetPack")
+    return result
 
 
 def prepare_asset(s3, bucket, owner, body):
@@ -246,6 +282,8 @@ def register_pack(table, s3, bucket, owner, body):
         "ownerId": owner, "assetId": pack_id, "kind": "game-pack", "gameType": game_type,
         "name": name.strip(), "assets": references, "createdAt": _iso_now(),
     }
+    if game_type == "EMPAREJA2" and "scenario" in body:
+        item["scenario"] = bind_image(table, owner, body.get("scenario"))
     try:
         table.put_item(Item=item, ConditionExpression="attribute_not_exists(ownerId)")
     except ClientError as exc:
@@ -253,7 +291,8 @@ def register_pack(table, s3, bucket, owner, body):
             raise
         existing = table.get_item(Key={"ownerId": owner, "assetId": pack_id}, ConsistentRead=True).get("Item")
         if (not existing or existing.get("kind") != "game-pack" or existing.get("name") != item["name"]
-                or existing.get("gameType") != game_type or existing.get("assets") != references):
+                or existing.get("gameType") != game_type or existing.get("assets") != references
+                or existing.get("scenario") != item.get("scenario")):
             raise AssetError("AssetIdConflict", 409) from exc
         item = existing
     return _present_pack(item, owner, s3, bucket)
@@ -271,6 +310,7 @@ def _present_pack(item, owner, s3, bucket):
     return {
         "id": item["assetId"], "name": item["name"], "gameType": game_type,
         "assets": assets, "createdAt": item["createdAt"],
+        **({"scenario": present_image(item["scenario"], owner, s3, bucket)} if "scenario" in item else {}),
     }
 
 

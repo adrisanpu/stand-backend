@@ -50,10 +50,22 @@ def test_publish_private_snapshot_and_reuse_only_current_revision(store):
     item["mobileThumbnail"] = update["ExpressionAttributeValues"][":image"]
     assert response_body(call("PUT", item, uploadId=upload["uploadId"])) == response_body(result)
     s3.put_object.assert_called_once()
-    for change in ({"formRevision": "new"}, {"configRevision": 4}, {"prizeCatalog": {"slot": {}}}):
+    for change in ({"formRevision": "new"}, {"configRevision": 4}, {"prizeCatalog": {"slot": {}}},
+                   {"gameStyle": {"scenario": "other"}}, {"empareja2PackId": "a" * 32},
+                   {"empareja2ScenarioPackId": "b" * 32}, {"empareja2ElementsPackId": "c" * 32},
+                   {"visualScenario": {"id": "scene"}}, {"visualAssets": {"card": {"id": "card"}}}):
         assert "url" not in event_thumbnail.describe({**item, **change})
+    for field in ("gameStyle", "empareja2PackId", "empareja2ScenarioPackId", "empareja2ElementsPackId",
+                  "visualScenario", "visualAssets"):
+        assert f"attribute_not_exists(#{field})" in update["ConditionExpression"]
     item["archivedAt"] = "2026-01-01"
     assert event_thumbnail.describe(item)["url"] == "https://media.example/private"
+    assert "url" not in event_thumbnail.describe({**item, "gameStyle": {"scenario": "changed"}})
+    assert call("POST", item)["statusCode"] == 200
+    s3.get_object.return_value["Body"] = io.BytesIO(png())
+    assert call("PUT", item, uploadId="b" * 32)["statusCode"] == 200
+    assert "#archivedAt = :archivedAt" in table.update_item.call_args.kwargs["ConditionExpression"]
+    item["deletionStartedAt"] = "2026-01-02"
     assert call("POST", item)["statusCode"] == 409
 
 

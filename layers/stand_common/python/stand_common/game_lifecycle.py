@@ -272,11 +272,14 @@ def issue_native_award(dynamo, meta, player, slot, _attempt=0):
         "gameId": meta["gameId"], "id": award_id,
         "playerId": int(player["playerId"]), "ruleId": "native_" + slot,
         "condition": slot, "ownerUserId": meta["ownerUserId"], "createdAt": _iso_now(),
+        "deliveryChannels": prizes.notification_channels(meta),
         "prize": {**prize, "id": identity, "source": "stand"},
         "state": "delivered" if blob.get(delivered_attr) else "available",
     }
     if award["state"] == "available" and prizes.notification_channels(meta)["email"]:
         award.update(emailState="pending", work="pending", dueAt=0)
+    if prizes.notification_channels(meta).get("instagram"):
+        prizes.reserve_for_instagram(award)
 
     claim_attribute = "nativePrizeClaim_" + identity
     expression = ", #claim = if_not_exists(#claim, :zero) + :one"
@@ -353,6 +356,10 @@ def settle_native(dynamo, meta):
             if available is not None and not available[identity]["remaining"]:
                 log("native_prize_not_awarded", {"gameId": meta["gameId"], "slot": slot, "reason": available[identity]["reason"]})
                 break
+            meta = current(dynamo, meta["gameId"])
+            if (meta.get("archivedAt") or meta.get("deletionStartedAt") or meta.get("deletedAt")
+                    or meta.get("closeCycle") != cycle or state(meta) != "closing"):
+                return
             blob = get_game_type_blob(player, game_type)
             delivered_attr = "validationPrizeDelivered" if slot == "validation" else "rankingPrizeDelivered" if slot == "ranking" else "prizeDelivered"
             award = {
@@ -360,15 +367,14 @@ def settle_native(dynamo, meta):
                     f"{identity}:{int(player['playerId'])}".encode()).hexdigest(),
                 "playerId": int(player["playerId"]), "ruleId": "native_" + slot,
                 "condition": slot, "ownerUserId": meta["ownerUserId"], "createdAt": _iso_now(),
+                "deliveryChannels": prizes.notification_channels(meta),
                 "prize": {**prize, "id": identity, "source": "stand"},
                 "state": "delivered" if blob.get(delivered_attr) else "available",
             }
             if award["state"] == "available" and prizes.notification_channels(meta)["email"]:
                 award.update(emailState="pending", work="pending", dueAt=0)
-            meta = current(dynamo, meta["gameId"])
-            if (meta.get("archivedAt") or meta.get("deletionStartedAt") or meta.get("deletedAt")
-                    or meta.get("closeCycle") != cycle or state(meta) != "closing"):
-                return
+            if prizes.notification_channels(meta).get("instagram"):
+                prizes.reserve_for_instagram(award)
             operations = [prizes.game_update(meta, ""), prizes.put(award)]
             if "type" in player:
                 operations.append({"Update": {

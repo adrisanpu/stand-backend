@@ -197,9 +197,14 @@ def _install_prize_mocks(monkeypatch, db, *, fail_once_with=None):
     monkeypatch.setattr(roulette.stack_prizes, "transact", fake_transact)
 
 
-def test_prize_linked_spin_creates_award_atomically_and_excludes_exhausted_panels(monkeypatch):
+@pytest.mark.parametrize("channel", ["play", "email", "instagram"])
+def test_prize_linked_spin_creates_award_atomically_and_excludes_exhausted_panels(monkeypatch, channel):
+    notification = {"play": channel == "play", "email": channel == "email"}
+    if channel == "instagram":
+        notification["instagram"] = True
     prize_meta = {
         **META,
+        "prizeNotification": notification,
         "type": {
             "RULETA": {
                 "panels": [
@@ -230,6 +235,10 @@ def test_prize_linked_spin_creates_award_atomically_and_excludes_exhausted_panel
     assert award["playerId"] == 1
     assert award["prize"]["sharedPrizeId"] == "prize-1"
     assert award["condition"] == "ruleta"
+    assert award["deliveryChannels"] == notification
+    assert award["state"] == ("instagram_required" if channel == "instagram" else "available")
+    if channel == "email":
+        assert award["emailState"] == "pending"
 
     # Second player spins: BOTH p1 and p2 share prize-1 (now exhausted -> 0 remaining),
     # so only text panel p3 (original visual index 4) is eligible!

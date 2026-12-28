@@ -45,7 +45,7 @@ def is_user_pro(user_item: dict) -> bool:
 
 
 def get_user(user_id: str):
-    resp = users_table.get_item(Key={"userId": user_id})
+    resp = users_table.get_item(Key={"userId": user_id}, ConsistentRead=True)
     return resp.get("Item")
 
 

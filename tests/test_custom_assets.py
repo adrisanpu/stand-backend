@@ -156,6 +156,33 @@ def test_listing_rejects_another_owners_key():
     s3.generate_presigned_url.assert_not_called()
 
 
+def test_present_visuals_supports_independent_empareja2_slots():
+    scenario_id, card_id = "a" * 32, "b" * 32
+    scenario = {"id": scenario_id, "key": f"custom-assets/committed/owner/{scenario_id}/{'c' * 64}.png"}
+    card = {
+        "id": card_id, "key": f"custom-assets/committed/owner/{card_id}/{'d' * 64}.png",
+        "contentType": "image/png",
+    }
+    s3 = MagicMock()
+    s3.generate_presigned_url.side_effect = ["https://scene", "https://card", "https://scene", "https://card"]
+    result = custom_assets.present_visuals({
+        "gameType": "EMPAREJA2", "visualScenario": scenario, "visualAssets": {"card": card},
+        "empareja2ScenarioPackId": "e" * 32, "empareja2ElementsPackId": "f" * 32,
+    }, "owner", s3, "bucket")
+    assert result == {
+        "visualScenario": {"id": scenario_id, "url": "https://scene"},
+        "visualAssets": {"card": {"id": card_id, "name": "", "contentType": "image/png", "url": "https://card"}},
+    }
+    scene_only = custom_assets.present_visuals(
+        {"gameType": "EMPAREJA2", "visualScenario": scenario}, "owner", s3, "bucket",
+    )
+    assert "visualScenario" in scene_only and "visualAssets" not in scene_only
+    card_only = custom_assets.present_visuals(
+        {"gameType": "EMPAREJA2", "visualAssets": {"card": card}}, "owner", s3, "bucket",
+    )
+    assert "visualScenario" not in card_only and "visualAssets" in card_only
+
+
 def _pack_setup(game_type):
     table, s3 = _setup()
     members = {}

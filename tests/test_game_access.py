@@ -110,14 +110,130 @@ def operator_event(body, **query):
     }
 
 
-def _create(body):
+def _create(body, user=None):
     table = MagicMock()
     with patch.object(resources, "games_table", table), \
-         patch.object(resources, "get_user", return_value={}), \
+         patch.object(resources, "get_user", return_value=user or {}), \
          patch.object(resources, "is_user_pro", return_value=True), \
          patch.object(events, "_new_join_code", return_value="ABCDEF"), \
          patch.object(events, "_load_default_quiz_from_catalog", return_value=(None, None)):
         return events.create(operator_event(body)), table
+
+
+def test_empareja2_creation_uses_original_style_even_with_legacy_private_default():
+    user = {"empareja2StylesEnabled": True, "empareja2PackId": "a" * 32}
+    with patch.object(resources, "CUSTOM_ASSETS_TABLE", "assets"), patch.object(resources, "USER_MEDIA_BUCKET", "bucket"), \
+            patch.object(resources, "dynamodb") as dynamo:
+        lookup = dynamo.Table.return_value.get_item
+        response, table = _create({"gameType": "EMPAREJA2"}, user)
+        assert response["statusCode"] == 201
+        lookup.assert_not_called()
+        item = table.put_item.call_args.kwargs["Item"]
+        assert "visualScenario" not in item
+        assert "empareja2PackId" not in item
+
+
+def test_empareja2_private_style_is_owner_scoped_atomic_and_can_be_cleared():
+    pack_id = "a" * 32
+    def ref(letter):
+        asset_id = letter * 32
+        return {"id": asset_id, "key": f"custom-assets/committed/owner/{asset_id}/" + "f" * 64 + ".png"}
+    pack = {"kind": "game-pack", "gameType": "EMPAREJA2", "scenario": ref("b"),
+            "assets": {"card": {**ref("c"), "contentType": "image/png"}}}
+    item = {"gameId": "ABCDEF", "ownerUserId": "owner", "gameType": "EMPAREJA2", "configRevision": 4}
+    table, dynamo = MagicMock(), MagicMock()
+    table.get_item.return_value = {"Item": item}
+    assets = dynamo.Table.return_value
+    assets.get_item.return_value = {"Item": pack}
+    with patch.object(resources, "games_table", table), patch.object(resources, "dynamodb", dynamo), \
+            patch.object(resources, "CUSTOM_ASSETS_TABLE", "assets"), \
+            patch.object(resources, "USER_MEDIA_BUCKET", "bucket"), \
+            patch.object(resources, "get_user", return_value={"empareja2StylesEnabled": True}):
+        select = operator_event({"gameId": "ABCDEF", "empareja2PackId": pack_id})
+        assert event_update.update(select, 3)["statusCode"] == 412
+        table.update_item.assert_not_called()
+        assert event_update.update(select, 4)["statusCode"] == 200
+        assets.get_item.assert_called_once_with(Key={"ownerId": "owner", "assetId": pack_id}, ConsistentRead=True)
+        write = table.update_item.call_args.kwargs
+        assert "configRevision = :expected" in write["ConditionExpression"]
+        assert write["ExpressionAttributeValues"][":visualScenario"] == pack["scenario"]
+        assert write["ExpressionAttributeValues"][":visualAssets"] == {"card": pack["assets"]["card"]}
+        assert write["ExpressionAttributeValues"][":empareja2PackId"] == pack_id
+        table.update_item.reset_mock()
+        pack["scenario"]["key"] = pack["scenario"]["key"].replace("/owner/", "/other/")
+        assert event_update.update(select, 4)["statusCode"] == 400
+        table.update_item.assert_not_called()
+        with patch.object(resources, "get_user", return_value={"empareja2StylesEnabled": False}):
+            assert event_update.update(select, 4)["statusCode"] == 403
+            assert event_update.update(operator_event({"gameId": "ABCDEF", "empareja2PackId": None}), 4)["statusCode"] == 200
+        assert "REMOVE empareja2PackId, visualScenario, visualAssets" in table.update_item.call_args.kwargs["UpdateExpression"]
+
+
+def test_empareja2_scene_and_elements_can_use_different_private_packs():
+    scenario_pack_id, elements_pack_id = "a" * 32, "d" * 32
+
+    def ref(letter):
+        asset_id = letter * 32
+        return {"id": asset_id, "key": f"custom-assets/committed/owner/{asset_id}/" + "f" * 64 + ".png"}
+
+    scenario_pack = {"kind": "game-pack", "gameType": "EMPAREJA2", "scenario": ref("b"),
+                     "assets": {"card": {**ref("c"), "contentType": "image/png"}}}
+    elements_pack = {"kind": "game-pack", "gameType": "EMPAREJA2", "scenario": ref("e"),
+                     "assets": {"card": {**ref("f"), "contentType": "image/png"}}}
+    item = {"gameId": "ABCDEF", "ownerUserId": "owner", "gameType": "EMPAREJA2", "configRevision": 4,
+            "empareja2PackId": "9" * 32}
+    games, dynamo = MagicMock(), MagicMock()
+    games.get_item.return_value = {"Item": item}
+    assets = dynamo.Table.return_value
+    assets.get_item.side_effect = [{"Item": scenario_pack}, {"Item": elements_pack}]
+    with patch.object(resources, "games_table", games), patch.object(resources, "dynamodb", dynamo), \
+            patch.object(resources, "CUSTOM_ASSETS_TABLE", "assets"), \
+            patch.object(resources, "USER_MEDIA_BUCKET", "bucket"), \
+            patch.object(resources, "get_user", return_value={"empareja2StylesEnabled": True}):
+        request = operator_event({
+            "gameId": "ABCDEF",
+            "empareja2ScenarioPackId": scenario_pack_id,
+            "empareja2ElementsPackId": elements_pack_id,
+        })
+        assert event_update.update(request, 4)["statusCode"] == 200
+    write = games.update_item.call_args.kwargs
+    values = write["ExpressionAttributeValues"]
+    assert values[":empareja2ScenarioPackId"] == scenario_pack_id
+    assert values[":empareja2ElementsPackId"] == elements_pack_id
+    assert values[":visualScenario"] == scenario_pack["scenario"]
+    assert values[":visualAssets"] == {"card": elements_pack["assets"]["card"]}
+    assert "REMOVE empareja2PackId" in write["UpdateExpression"]
+    assert assets.get_item.call_count == 2
+
+
+@pytest.mark.parametrize("game_type", ["EMPAREJA2", "LETRAS", "IMPOSTOR", "STACK", "CROSS", "RULETA", "BASKET", "DRIVE"])
+def test_new_games_persist_playable_default_configuration(game_type):
+    response, table = _create({"gameType": game_type})
+    assert response["statusCode"] == 201
+    assert isinstance(table.put_item.call_args.kwargs["Item"]["type"][game_type], dict)
+
+
+def test_absent_legacy_stack_and_cross_configurations_have_defaults_but_invalid_configs_do_not():
+    from stand_common.games.stack import rules as stack
+    from stand_common.games.cross import rules as cross
+    for rules, name in ((stack, "STACK"), (cross, "CROSS")):
+        assert rules.game_config({"gameType": name}) == rules.DEFAULT_CONFIG
+        with pytest.raises(ValueError):
+            rules.game_config({"gameType": name, "type": {name: {}}})
+
+
+def test_archived_configuration_is_readable_only_for_thumbnail_generation_by_owner():
+    _, created = _create({"gameType": "T1MER"})
+    item = {**created.put_item.call_args.kwargs["Item"], "archivedAt": "2026-01-01"}
+    table = MagicMock()
+    table.get_item.return_value = {"Item": item}
+    with patch.object(resources, "games_table", table), \
+            patch.object(event_read.event_runtime, "counts", return_value={"playerCount": 0, "validatedCount": 0}):
+        assert event_read.get(operator_event({}, gameId=item["gameId"], configuration="true"))["statusCode"] == 404
+        preview = operator_event({}, gameId=item["gameId"], configuration="true", thumbnailPreview="true")
+        assert event_read.get(preview)["statusCode"] == 200
+        item["deletionStartedAt"] = "2026-01-02"
+        assert event_read.get(preview)["statusCode"] == 404
 
 
 def test_style_is_stored_on_create_and_resolved_without_mutating_legacy_events():

@@ -450,6 +450,35 @@ def _handle_get(table, user_id: str):
     )
 
 
+def _empareja2_styles(event, method, table, owner):
+    user = table.get_item(Key={"userId": owner}, ConsistentRead=True,
+                          ProjectionExpression="empareja2StylesEnabled").get("Item") or {}
+    if user.get("empareja2StylesEnabled") is not True:
+        return _resp(403, {"error": "CustomVisualsUnavailable"})
+    if not CUSTOM_ASSETS_TABLE or not USER_MEDIA_BUCKET:
+        return _resp(503, {"error": "AssetLibraryUnavailable"})
+    assets = dynamodb.Table(CUSTOM_ASSETS_TABLE)
+    if method == "GET":
+        cursor = (event.get("queryStringParameters") or {}).get("cursor")
+        page = custom_assets.list_packs(assets, s3, USER_MEDIA_BUCKET, owner, "EMPAREJA2", cursor)
+        page["items"] = [pack for pack in page["items"] if pack.get("scenario")]
+        return _resp(200, page)
+    body = _read_json_body(event)
+    if not isinstance(body, dict):
+        return _resp(400, {"error": "InvalidBody"})
+    if method == "POST":
+        if set(body) == {"sizeBytes"}:
+            return _resp(200, custom_assets.prepare_asset(s3, USER_MEDIA_BUCKET, owner, body))
+        if set(body) == {"id", "name", "slot"} and body["slot"] in ("card", "scenario"):
+            asset = custom_assets.register_asset(assets, s3, USER_MEDIA_BUCKET, owner, body)
+            return _resp(200, {"id": asset["assetId"]})
+        if set(body) == {"id", "name", "assets", "scenario"}:
+            return _resp(200, custom_assets.register_pack(
+                assets, s3, USER_MEDIA_BUCKET, owner, {**body, "gameType": "EMPAREJA2"},
+            ))
+    return _resp(400, {"error": "InvalidStyleRequest"})
+
+
 @endpoint
 def lambda_handler(event, context):
     if not USERS_TABLE:
@@ -468,6 +497,8 @@ def lambda_handler(event, context):
     action = ((event.get("queryStringParameters") or {}).get("action") or "").strip().lower()
 
     try:
+        if action == "empareja2-styles":
+            return _empareja2_styles(event, method, table, user_id)
         if action in {"asset-upload-url", "asset-register", "assets", "asset-pack-register", "asset-packs"}:
             if action in {"asset-upload-url", "asset-register", "asset-pack-register"}:
                 return _resp(410, {"error": "CustomVisualsUnavailable"})

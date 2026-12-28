@@ -121,14 +121,16 @@ Para probar la comprobación web con `StackInstagramDmEnabled=false`:
 5. Intentar reutilizar la misma cuenta de Instagram con un segundo participante en el mismo evento y confirmar estado `conflict`.
 6. Cerrar el evento y revisar **Admin > Analíticas** para confirmar seguidores iniciales, finales, variación neta y participantes verificados por separado.
 
-## 5. QR por DM: premios Stand de STACK, BASKET, DRIVE y CROSS
+## 5. Entrega por Instagram DM
 
-`StackInstagramDmEnabled=false` conserva la comprobación web. Con `true`, las
-reglas que exigen Instagram reservan sus premios Stand hasta recibir
-**PREMIO** (sin distinguir mayúsculas y con espacios exteriores opcionales).
+`StackInstagramDmEnabled` está desactivado por defecto. Cuando está activo y la
+cuenta está conectada y suscrita al webhook, el organizador puede seleccionar
+Instagram como canal global para los nuevos premios de todos los juegos. Los
+premios ya adjudicados mantienen su canal. Los premios Instagram quedan reservados
+hasta recibir **PREMIO** (sin distinguir mayúsculas y con espacios exteriores opcionales).
 No se solicita el usuario de Instagram en el formulario. La referencia vincula
-al participante del evento, no a un contacto nuevo en un CRM externo. Kivly
-mantiene la comprobación web, incluso en una adjudicación mixta.
+al participante del evento, no a un contacto nuevo en un CRM externo. Los premios
+Kivly envían el enlace de cartera por DM solo después de confirmar la concesión.
 
 El webhook firmado empareja `ref` y mensaje por cuenta profesional, remitente
 y marcas de tiempo, con un margen de 10 minutos y sin guardar el texto del chat.
@@ -142,18 +144,16 @@ enviar PREMIO. Las condiciones pendientes del formulario siguen vigentes.
 Tras verificar, antes de cada QR se envía una felicitación con el nombre del
 premio y la indicación de mostrar el código al personal del evento. Si falla
 ese mensaje, se registra `instagram_prize_message_failed` y se intenta enviar
-la imagen igualmente. El QR de la misma adjudicación aparece en `/play` incluso
-con notificaciones solo por email. La imagen para Meta es privada, con URL
+la imagen igualmente. La imagen para Meta es privada, con URL
 firmada de 5 minutos y regla de caducidad en S3 de un día. `instagramDmState`
-distingue `pending`, `accepted` (no implica lectura), `failed` y `uncertain`.
-No se reenvía automáticamente un QR cuyo envío puede haber tenido éxito:
-mostrar el QR web. Solo el escaneo válido cambia el premio a `delivered`.
+distingue `pending`, `accepted` (no implica lectura), `failed`, `uncertain`,
+`expired` y `resolution_failed` (premio no preparado para envío). Un fallo técnico de envío, incluido un resultado incierto, habilita
+el respaldo web sin reenviar automáticamente. No seguir la cuenta ni un fallo de
+verificación habilitan el respaldo. La caducidad de la ventana sin intento de
+envío requiere atención del equipo. Solo el escaneo válido cambia el premio a `delivered`.
 
-**Activación en dev**: con `StackInstagramDmEnabled=true`, dejar vacío
-`StackInstagramDmTestGame` para incluir todas las partidas actuales y futuras.
-También se aplica a las reservas pendientes, sin reenviar premios ya liberados.
-Para limitar las tres funciones a una partida, indicar su código en ese parámetro
-(`STACK_INSTAGRAM_DM_TEST_GAME`). Usar participantes autorizados en las pruebas.
+**Activación en dev**: configurar `StackInstagramDmEnabled=true` en el despliegue
+autorizado y usar participantes autorizados en las pruebas.
 Confirmar cuenta, permisos, acceso a mensajes, atención humana y suscripción
 del webhook antes de activar. En la app móvil probar chat nuevo y existente,
 un seguidor previo y otro nuevo, el botón tras seguir, mensajes ajenos sin
@@ -161,5 +161,5 @@ respuesta, QR web de respaldo y rechazo del segundo canje. Comprobar también
 el bloqueo por cuenta repetida y el circuito de un premio Kivly mixto.
 Revisar `instagram_claim_finished`, `instagram_claim_error` e
 `instagram_qr_send_failed` sin registrar mensajes, tokens ni enlaces.
-No activar en producción sin esa verificación. Para volver al flujo web,
-desactivar el parámetro y redesplegar: se conservan las reservas y los canjes.
+No activar en producción sin esa verificación. Desactivar la capacidad pausa los
+premios Instagram pendientes; no los convierte automáticamente a entrega web.

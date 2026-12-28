@@ -77,7 +77,41 @@ def _send_qr(dynamo, game, job, award_id):
     )
 
 
-def _process(dynamo, job):
+def _send_wallet(dynamo, game, player, job, award, wallet_resolver):
+    table = stack_prizes.table(dynamo)
+    key = {"gameId": job["gameId"], "id": award["id"]}
+    if (award.get("instagramDmJob") != job["id"] or award.get("state") != "confirmed"
+            or award.get("instagramDmState") != "pending"):
+        return
+    url = wallet_resolver(award, game, player)
+    try:
+        table.update_item(
+            Key=key, UpdateExpression="SET instagramDmState = :unknown",
+            ConditionExpression="instagramDmJob = :job AND instagramDmState = :pending AND #s = :confirmed",
+            ExpressionAttributeNames={"#s": "state"},
+            ExpressionAttributeValues={":job": job["id"], ":pending": "pending",
+                                       ":confirmed": "confirmed", ":unknown": "uncertain"},
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return
+        raise
+    try:
+        instagram.send_message(dynamo, game, job["igsid"], {
+            "text": f"🎉 ¡Enhorabuena! Tu premio: {award['prize']['name']}\n\nAñádelo a tu cartera: {url}",
+        })
+        state = "accepted"
+    except instagram.InstagramError as exc:
+        state = "uncertain" if isinstance(exc, instagram.InstagramTransientError) else "failed"
+        log("instagram_wallet_send_failed", {"gameId": job["gameId"], "code": exc.code, "state": state})
+    table.update_item(
+        Key=key, UpdateExpression="SET instagramDmState = :state",
+        ConditionExpression="instagramDmJob = :job AND instagramDmState = :unknown",
+        ExpressionAttributeValues={":job": job["id"], ":state": state, ":unknown": "uncertain"},
+    )
+
+
+def _process(dynamo, job, wallet_resolver):
     game = instagram._games_table(dynamo).get_item(
         Key={"gameId": job["gameId"]}, ConsistentRead=True,
     ).get("Item", {})
@@ -85,12 +119,33 @@ def _process(dynamo, job):
         Key={"gameId": job["gameId"], "playerId": job["playerId"]}, ConsistentRead=True,
     ).get("Item", {})
     linked = player.get("instagram") or {}
-    if (not instagram.dm_enabled(game) or job["expiresAt"] <= time.time()
+    if (not instagram.dm_enabled(game)
             or any(game.get(k) for k in ("archivedAt", "deletionStartedAt", "deletedAt"))
             or (game.get("instagram") or {}).get("igAccountId") != job["igAccountId"]
             or linked.get("ref") != job["ref"] or linked.get("igsid") != job["igsid"]
             or linked.get("followStatus") == "conflict" or game_forms.pending(game, player, "prize")):
         return "blocked"
+    if job["expiresAt"] <= time.time():
+        table = stack_prizes.table(dynamo)
+        waiting = False
+        for award_id in job["awardIds"]:
+            key = {"gameId": job["gameId"], "id": award_id}
+            award = table.get_item(Key=key, ConsistentRead=True).get("Item", {})
+            if (award.get("instagramDmJob") == job["id"] and award.get("instagramDmState") == "pending"
+                    and award.get("state") in ("queued", "sending")):
+                waiting = True
+            if (award.get("instagramDmJob") == job["id"] and award.get("instagramDmState") == "pending"
+                    and award.get("state") in ("available", "confirmed")):
+                try:
+                    table.update_item(
+                        Key=key, UpdateExpression="SET instagramDmState = :expired",
+                        ConditionExpression="instagramDmJob = :job AND instagramDmState = :pending",
+                        ExpressionAttributeValues={":job": job["id"], ":pending": "pending", ":expired": "expired"},
+                    )
+                except ClientError as exc:
+                    if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                        raise
+        return "waiting" if waiting else "expired"
     check = stack_prizes.release_instagram_awards(dynamo, game, player, dm_job=job)
     if check and not check["eligible"]:
         if check["status"] == "not_following":
@@ -98,25 +153,59 @@ def _process(dynamo, job):
                 _send_prompt(dynamo, game, job)
             except instagram.InstagramError as exc:
                 log("instagram_prompt_send_failed", {"gameId": job["gameId"], "code": exc.code})
-                return "prompt_unconfirmed"
+                stack_prizes.release_instagram_awards(dynamo, game, player, dm_job=job, technical_failure=True)
+                return "prompt_failed"
         return check["status"]
     # A retry can resume after release, without granting or reserving another unit.
+    waiting = False
     for award_id in job["awardIds"]:
-        _send_qr(dynamo, game, job, award_id)
-    return "processed"
+        award = stack_prizes.table(dynamo).get_item(
+            Key={"gameId": job["gameId"], "id": award_id}, ConsistentRead=True,
+        ).get("Item", {})
+        if award.get("instagramDmJob") != job["id"]:
+            continue
+        if (award.get("prize") or {}).get("source") == "kivly":
+            if award.get("state") == "confirmed":
+                _send_wallet(dynamo, game, player, job, award, wallet_resolver)
+            elif award.get("state") in ("queued", "sending"):
+                waiting = True
+        else:
+            _send_qr(dynamo, game, job, award_id)
+    return "waiting" if waiting else "processed"
 
 
-def process(dynamo, job):
-    attempt = int(job["attempts"])
+def process(dynamo, job, wallet_resolver):
+    attempt = int(job.get("claimErrors", 0)) + 1
     try:
-        result = _process(dynamo, job) if attempt <= 3 else "attempts_exhausted"
+        result = _process(dynamo, job, wallet_resolver) if attempt <= 3 else "attempts_exhausted"
     except (instagram.InstagramError, BotoCoreError, ClientError, stack_prizes.PrizeError) as exc:
         result = getattr(exc, "code", type(exc).__name__)
         log("instagram_claim_error", {"gameId": job["gameId"], "code": result, "attempt": attempt})
         if attempt < 3 and (not isinstance(exc, instagram.InstagramError)
                             or isinstance(exc, instagram.InstagramTransientError)):
-            stack_prizes.task_checkpoint(dynamo, job, due_at=int(time.time()) + 60, error=result)
+            stack_prizes.task_checkpoint(dynamo, job, changes={"claimErrors": attempt},
+                                         due_at=int(time.time()) + 60, error=result)
             return
+        for award_id in job["awardIds"]:
+            key = {"gameId": job["gameId"], "id": award_id}
+            award = stack_prizes.table(dynamo).get_item(Key=key, ConsistentRead=True).get("Item") or {}
+            if award.get("state") not in ("available", "confirmed"):
+                continue
+            try:
+                stack_prizes.table(dynamo).update_item(
+                    Key=key,
+                    UpdateExpression="SET instagramDmState = :error",
+                    ConditionExpression="instagramDmJob = :job AND instagramDmState = :pending AND #s = :expected",
+                    ExpressionAttributeNames={"#s": "state"},
+                    ExpressionAttributeValues={":job": job["id"], ":pending": "pending",
+                                               ":expected": award["state"], ":error": "resolution_failed"},
+                )
+            except ClientError as update_error:
+                if update_error.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                    raise
+    if result == "waiting":
+        stack_prizes.task_checkpoint(dynamo, job, due_at=int(time.time()) + 30)
+        return
     stack_prizes.task_checkpoint(
         dynamo, job, changes={"claimResult": result}, remove=("ref", "igsid"),
     )

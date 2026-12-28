@@ -176,8 +176,8 @@ def handle(event, method, dynamo, raffles_enabled, read_image):
         active_condition = "isActive = :active" if "isActive" in meta else "attribute_not_exists(isActive)"
         values = {":program": program, ":stock": stock, **({":active": True} if "isActive" in meta else {})}
         expression = ", rewardProgram = :program, rewardStock = :stock"
-        if any(rule.get("requireInstagramFollow") is True for rule in program["rules"]):
-            from stand_common import instagram
+        from stand_common import instagram
+        if instagram.event_requires_instagram({"rewardProgram": program}):
             ig_activation = instagram.prepare_event_activation(dynamo, meta)
             expression += ", instagram = :instagram"
             values[":instagram"] = ig_activation

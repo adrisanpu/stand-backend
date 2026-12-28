@@ -56,7 +56,7 @@ def test_form_phone_requirement_reason_matches_effective_integration(
     from stand_common import kivly_registration
     meta["gameType"] = game_type
     meta["participantFields"]["phone"] = {"enabled": False, "required": False}
-    meta["prizeNotification"] = {"play": True, "email": email}
+    meta["prizeNotification"] = {"play": not email, "email": email}
     conn = {"locationId": "location", "clubSettings": {
         "clubName": "Club", "privacyUrl": "https://club.test/privacy", "termsUrl": "https://club.test/terms",
     }} if connected else None
@@ -77,7 +77,7 @@ def test_manually_required_phone_has_no_integration_reason_and_save_returns_null
 
 
 def test_form_save_returns_prize_email_phone_requirement_reason(db, meta):
-    meta["prizeNotification"] = {"play": True, "email": True}
+    meta["prizeNotification"] = {"play": False, "email": True}
     request = draft(meta)
     db.Table.return_value.update_item.return_value = {"Attributes": meta}
     result = forms.save(db, meta, request)

@@ -639,20 +639,41 @@ def handle_account(event: dict, method: str, dynamo):
 
 def dm_enabled(game):
     test_game = os.environ.get("STACK_INSTAGRAM_DM_TEST_GAME")
-    return (game.get("gameType") in ATTEMPT_GAMES and os.environ.get("STACK_INSTAGRAM_DM_ENABLED") == "true"
+    global_instagram = ((game.get("prizeNotification") or {}).get("instagram") is True
+                        or (game.get("instagram") or {}).get("dmDeliveryEnabled") is True)
+    return ((game.get("gameType") in ATTEMPT_GAMES or global_instagram)
+            and os.environ.get("STACK_INSTAGRAM_DM_ENABLED") == "true"
             and (not test_game or game.get("gameId") == test_game))
 
 
 def event_requires_instagram(game: dict | None) -> bool:
     if not isinstance(game, dict):
         return False
+    if (game.get("prizeNotification") or {}).get("instagram") is True:
+        return True
+    catalog = game.get("prizeCatalog")
+    if isinstance(catalog, dict) and any(
+        isinstance(prize, dict) and prize.get("deliveryChannel") == "instagram"
+        for prize in catalog.values()
+    ):
+        return True
     program = game.get("rewardProgram")
     if not isinstance(program, dict):
         return False
     rules = program.get("rules")
     if not isinstance(rules, list):
         return False
-    return any(isinstance(r, dict) and r.get("requireInstagramFollow") is True for r in rules)
+    return any(
+        isinstance(rule, dict) and (
+            rule.get("requireInstagramFollow") is True
+            or any(
+                isinstance(allocation, dict) and allocation.get("deliveryChannel") == "instagram"
+                for group in rule.get("groups", []) if isinstance(group, dict)
+                for allocation in group.get("allocations", [])
+            )
+        )
+        for rule in rules
+    )
 
 
 def _cached_followers_count(dynamo, ig_account_id: str, access_token: str, *, allow_cache: bool = True) -> dict:
@@ -700,13 +721,13 @@ def _cached_followers_count(dynamo, ig_account_id: str, access_token: str, *, al
         return {"followersCount": None, "fetchedAt": _iso_now(), "status": "unavailable", "error": exc.code, "cached": False}
 
 
-def prepare_event_activation(dynamo, game: dict) -> dict:
+def prepare_event_activation(dynamo, game: dict, *, connection=None) -> dict:
     """Validate owner's connected IG account and prepare the event's `instagram` tracking map.
 
     Preserves the original `initialFollowersCount` / `activatedAt` if already activated for the same account.
     """
     owner_user_id = game.get("ownerUserId")
-    conn = get_connection(dynamo, owner_user_id)
+    conn = connection if connection is not None else get_connection(dynamo, owner_user_id)
     if not conn or conn.get("status") != "connected" or not conn.get("igAccountId") or not conn.get("username"):
         raise InstagramError("InstagramNotConnected", 400)
 
@@ -804,9 +825,10 @@ def public_game_instagram(game: dict | None) -> dict | None:
 
 
 def public_player_instagram(game: dict | None, player: dict | None) -> dict | None:
-    promo = public_game_instagram(game)
-    if not promo:
+    ig_meta = game.get("instagram") if isinstance(game, dict) else None
+    if not isinstance(ig_meta, dict) or not ig_meta.get("enabled") or not ig_meta.get("username"):
         return None
+    promo = {"username": ig_meta["username"]}
     p_ig = player.get("instagram") if isinstance(player, dict) and isinstance(player.get("instagram"), dict) else {}
     ref = p_ig.get("ref")
     chat_url = build_ig_me_url(promo["username"], ref) if isinstance(ref, str) and ref else None
@@ -826,7 +848,7 @@ def public_player_instagram(game: dict | None, player: dict | None) -> dict | No
 
 def create_participant_link(dynamo, game: dict, player: dict) -> dict:
     """Create or reuse an opaque referral link `https://ig.me/m/<username>?ref=<ref>` for a participant."""
-    promo = public_game_instagram(game)
+    promo = public_player_instagram(game, player)
     if not promo:
         raise InstagramError("InstagramNotEnabledForGame", 400)
     ig_meta = game["instagram"]
@@ -1247,10 +1269,10 @@ def process_webhook_payload(dynamo, payload: dict) -> dict:
             pending = [row for row in stack_prizes.player_records(dynamo, game_id, player_id)
                        if row.get("playerId") == player_id and row.get("state") == "instagram_required"]
             if ev.get("mid"):
-                dm_awards = [row["id"] for row in pending if row["prize"]["source"] == "stand"
+                dm_awards = [row["id"] for row in pending if stack_prizes.award_uses_instagram_dm(game, row)
                              and ("awardIds" not in ev or row["id"] in ev["awardIds"])]
             # A mixed allocation can still link its Kivly award through the web path.
-            if not dm_awards and not any(row["prize"]["source"] == "kivly" for row in pending):
+            if not dm_awards and not any(not stack_prizes.award_uses_instagram_dm(game, row) for row in pending):
                 continue
         if not dm_awards and (not event.get("ref") or ev.get("retry")):
             continue

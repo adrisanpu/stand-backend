@@ -179,11 +179,12 @@ to confirm the emailed phone QR works with the actual Kivly scanner. A setting
 or mocked test is not evidence that the Kivly reader accepts the QR.
 Keep production disabled until the controlled flow is accepted.
 
-Select Email in a STACK game's prize settings after enabling the environment.
-New attempts use that channel; existing attempts/awards retain their previous
+Select Email in the game's prize settings after enabling the environment.
+New awards use that channel; existing awards retain their previous
 channel. Name and verified email are always required. Phone defaults off but
-becomes enabled and required while club registration (STACK/CROSS) or `prizeNotification.email` is
-active, including activation after setup. Explicit conflicting field saves return
+becomes enabled and required while club registration (STACK/CROSS) or email is the selected
+prize channel, including activation after setup. Legacy web-and-email configurations use web
+for new awards; previously awarded prizes retain their channels. Explicit conflicting field saves return
 `KivlyPhoneRequired` or `PrizeEmailPhoneRequired` (HTTP 400). Public and form-editor
 metadata reflect this override; frontend clients must re-fetch after activation.
 Native STAND notices retain their signed award-token QR, not a phone QR. Native

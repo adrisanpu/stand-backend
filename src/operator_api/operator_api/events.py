@@ -231,7 +231,9 @@ def create(event):
             game_id = candidate
             public_item = {
                 key: value for key, value in item.items()
-                if key not in {"validationCodes", "validationCodesInitialized", "validationCodeCounter", "validationCodeOffset"}
+                if key not in {"validationCodes", "validationCodesInitialized", "validationCodeCounter", "validationCodeOffset",
+                               "visualScenario", "visualAssets", "empareja2PackId",
+                               "empareja2ScenarioPackId", "empareja2ElementsPackId"}
             }
             public_item["setupReview"] = event_setup.review_for_client(public_item["setupReview"], 1)
             return _resp(201, {"message": "Game created successfully", "game": public_item})

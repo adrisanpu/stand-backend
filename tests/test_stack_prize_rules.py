@@ -369,6 +369,9 @@ def test_storefront_rejects_unsafe_or_customer_specific_urls(url):
 
 
 def test_zero_score_finish_persists_grant_job_atomically(rig, monkeypatch):
+    game = meta(rig)
+    game["prizeNotification"] = {"play": False, "email": True}
+    rig.Table("games").put_item(Item=game)
     prizes.start(rig, meta(rig), player(rig), ATTEMPT)
     assert finish(rig) == 1
     rows = prizes.records(rig, "ABC123")
@@ -464,6 +467,9 @@ def test_enqueue_failure_keeps_successful_finish_and_recoverable_job(rig, monkey
 
 
 def test_allocation_immediately_enqueues_committed_delivery_and_email_awards(rig, monkeypatch):
+    game = meta(rig)
+    game["prizeNotification"] = {"play": False, "email": True}
+    rig.Table("games").put_item(Item=game)
     prizes.start(rig, meta(rig), player(rig), ATTEMPT)
     finish(rig)
     sent = []
@@ -512,6 +518,9 @@ def test_finish_without_completion_rules_does_not_enqueue(rig, monkeypatch):
 
 
 def test_finish_to_delivery_runs_from_queue_without_scheduler(rig, monkeypatch):
+    game = meta(rig)
+    game["prizeNotification"] = {"play": False, "email": True}
+    rig.Table("games").put_item(Item=game)
     worker = delivery_module(monkeypatch, rig)
     queue, client = MagicMock(), MagicMock()
     monkeypatch.setenv("REWARD_WORKER_FUNCTION", "delivery-fn")
@@ -675,9 +684,12 @@ def test_prize_notification_defaults_to_play_only_and_skips_email(rig):
         "play": True, "email": False}
     assert prizes.notification_channels({"prizeNotification": {"play": False, "email": True}}) == {
         "play": False, "email": True}
-    assert prizes.validate_notification({"play": True, "email": True}) == {"play": True, "email": True}
+    assert prizes.notification_channels({"prizeNotification": {"play": True, "email": True}}) == {
+        "play": True, "email": False}
+    assert prizes.validate_notification({"play": False, "email": False, "instagram": True}) == {
+        "play": False, "email": False, "instagram": True}
     for bad in ({"play": False, "email": False}, {"play": "yes", "email": True}, {"play": True}, [], None,
-                {"play": True, "email": False, "sms": True}):
+                {"play": True, "email": True}, {"play": True, "email": False, "sms": True}):
         with pytest.raises(prizes.PrizeError):
             prizes.validate_notification(bad)
     game = {k: v for k, v in meta(rig).items() if k != "prizeNotification"}
@@ -695,11 +707,54 @@ def test_disabled_email_channel_clears_pending_email_without_sending(rig, monkey
     stand = next(p for p in PROGRAM["catalog"] if p["source"] == "stand")
     row = prizes.award_units({**game, "prizeNotification": {"play": True, "email": True}}, player(rig),
                              {"id": "rule", "condition": "completed"}, stand, 1)[0]
+    row.pop("deliveryChannels")
     rig.Table("prizes").put_item(Item=row)
     monkeypatch.setattr(worker, "build_reward_message", lambda *_, **__: pytest.fail("email must not be built"))
     worker.notify(row)
     saved = rig.Table("prizes").get_item(Key={"gameId": "ABC123", "id": row["id"]})["Item"]
     assert "emailState" not in saved and "work" not in saved and saved["state"] == "available"
+
+
+def test_award_channels_survive_game_channel_change(rig, monkeypatch):
+    worker = delivery_module(monkeypatch, rig)
+    game = meta(rig)
+    stand = next(p for p in PROGRAM["catalog"] if p["source"] == "stand")
+    original = {**game, "prizeNotification": {"play": False, "email": True}}
+    row = prizes.award_units(original, player(rig), {"id": "rule", "condition": "completed"}, stand, 1)[0]
+    rig.Table("prizes").put_item(Item=row)
+    game["prizeNotification"] = {"play": True, "email": False}
+    rig.Table("games").put_item(Item=game)
+    assert worker._email_disabled(row) is False
+    assert prizes.award_notification_channels(game, row) == {"play": False, "email": True}
+    legacy = {key: value for key, value in row.items() if key != "deliveryChannels"}
+    game["legacyPrizeNotification"] = {"play": False, "email": True}
+    assert prizes.award_notification_channels(game, legacy) == {"play": False, "email": True}
+    game["legacyPrizeNotification"] = {"play": True, "email": True}
+    assert prizes.award_notification_channels(game, legacy) == {"play": True, "email": True}
+
+
+def test_award_transaction_rejects_stale_channel(rig):
+    game = meta(rig)
+    operation = prizes.game_update(game, "")
+    changed = {**game, "prizeNotification": {"play": False, "email": True}}
+    rig.Table("games").put_item(Item=changed)
+    with pytest.raises(prizes.PrizeError, match="StackPrizeConflict"):
+        prizes.transact(rig, [operation])
+    assert meta(rig)["prizeNotification"] == changed["prizeNotification"]
+
+
+def test_public_awards_use_their_own_channel(rig, monkeypatch):
+    monkeypatch.setattr(prizes.registration, "connection", lambda *_: None)
+    stand = next(p for p in PROGRAM["catalog"] if p["source"] == "stand")
+    rule = {"id": "rule", "condition": "completed"}
+    web = prizes.award_units({**meta(rig), "prizeNotification": {"play": True, "email": False}},
+                             player(rig), rule, stand, 1, job_id="web")[0]
+    email = prizes.award_units({**meta(rig), "prizeNotification": {"play": False, "email": True}},
+                               player(rig), rule, stand, 1, job_id="email")[0]
+    prizes.transact(rig, [prizes.put(web), prizes.put(email)])
+    awards = {a["id"]: a for a in prizes.public_awards(rig, meta(rig), player(rig), lambda _: "token")["awards"]}
+    assert awards[web["id"]]["token"] == "token"
+    assert awards[email["id"]]["token"] is None
 
 
 def test_public_awards_report_pending_until_grant_job_is_processed(rig, monkeypatch):
@@ -760,8 +815,8 @@ def test_success_ack_confirms_even_when_kivly_redemption_history_is_empty(rig, m
     current = rig.Table("prizes").get_item(Key={"gameId": row["gameId"], "id": row["id"]})["Item"]
     assert current["state"] == "confirmed"
     assert "redemptionId" not in current
-    assert current["work"] == "pending"
-    assert current["emailState"] == "pending"
+    assert "work" not in current
+    assert current.get("emailState") != "pending"
     client.customer_rewards.assert_not_called()
     assert client.earn_reward.call_count == 1
 

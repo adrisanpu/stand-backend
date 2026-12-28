@@ -45,6 +45,29 @@ def test_private_asset_routes_require_configuration_and_scope_to_claims(monkeypa
     list_images.assert_called_once_with(table, mod.s3, "bucket", "user-1", None)
 
 
+def test_empareja2_style_library_is_not_a_profile_default(monkeypatch):
+    table = _setup_tables()
+    monkeypatch.setattr(mod, "CUSTOM_ASSETS_TABLE", "assets")
+    query = {"action": "empareja2-styles"}
+    assert mod.lambda_handler(_event("PUT", {"selectedId": "a" * 32}, query), None)["statusCode"] == 403
+    table.get_item.return_value = {"Item": {"userId": "user-1", "empareja2StylesEnabled": True}}
+    listing = MagicMock(return_value={
+        "ok": True, "items": [{"id": "a" * 32, "scenario": {"url": "https://scene"}}], "nextCursor": None,
+    })
+    monkeypatch.setattr(mod.custom_assets, "list_packs", listing)
+    response = mod.lambda_handler(_event("GET", qs=query), None)
+    assert response["statusCode"] == 200
+    body = json.loads(response["body"])
+    assert "selectedId" not in body
+    assert body["items"][0]["id"] == "a" * 32
+    table.get_item.assert_called_with(
+        Key={"userId": "user-1"}, ConsistentRead=True, ProjectionExpression="empareja2StylesEnabled",
+    )
+    rejected = mod.lambda_handler(_event("PUT", {"selectedId": None}, query), None)
+    assert rejected["statusCode"] == 400
+    table.update_item.assert_not_called()
+
+
 def test_private_asset_routes_reject_invalid_method(monkeypatch):
     _setup_tables()
     monkeypatch.setattr(mod, "CUSTOM_ASSETS_TABLE", "assets")
