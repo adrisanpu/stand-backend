@@ -127,7 +127,8 @@ Para probar la comprobación web con `StackInstagramDmEnabled=false`:
 cuenta está conectada y suscrita al webhook, el organizador puede seleccionar
 Instagram como canal global para los nuevos premios de todos los juegos. Los
 premios ya adjudicados mantienen su canal. Los premios Instagram quedan reservados
-hasta recibir **PREMIO** (sin distinguir mayúsculas y con espacios exteriores opcionales).
+hasta recibir **PREMIO** (sin distinguir mayúsculas y con espacios exteriores opcionales)
+o una solicitud explícita mediante el botón, cuando esté activado.
 No se solicita el usuario de Instagram en el formulario. La referencia vincula
 al participante del evento, no a un contacto nuevo en un CRM externo. Los premios
 Kivly envían el enlace de cartera por DM solo después de confirmar la concesión.
@@ -137,9 +138,28 @@ y marcas de tiempo, con un margen de 10 minutos y sin guardar el texto del chat.
 El trabajo `instagram_claim` de la Lambda de premios se identifica por el
 mensaje; la recuperación programada permite hasta tres intentos dentro de la
 ventana de mensajería. Solo un `true` de Meta habilita el premio. Con `false`
-se envía «Ya sigo», vinculado al remitente y a los premios de la solicitud.
+se envía un mensaje breve con un botón adjunto «Ya sigo» (`button` template
+con `postback`), vinculado al remitente y a los premios de la solicitud.
+El botón queda en el mensaje para poder reintentar tras seguir la cuenta,
+dentro de la ventana vigente; siguen aceptándose las respuestas rápidas
+enviadas antes de este cambio. Repetir un webhook no duplica la entrega.
+Las instrucciones web muestran el paso esencial y dejan la ayuda desplegable.
 Un error de Meta no es un `false`. El usuario puede volver a abrir el enlace y
 enviar PREMIO. Las condiciones pendientes del formulario siguen vigentes.
+
+Los fallos de verificación, cuenta vinculada a otro participante, formulario
+pendiente y preparación o envío del premio también generan una respuesta breve
+en el chat con el siguiente paso. Un fallo transitorio avisa de que se está
+reintentando; agotar los intentos remite al equipo. Los avisos no conceden premios,
+no cambian sus condiciones ni reenvían QR o carteras con resultado incierto.
+Cada tipo de aviso se marca antes del envío en el trabajo `instagram_claim`,
+respetando su lease, para evitar duplicados al reintentar o repetir webhooks.
+Solo se intenta responder mientras siga vigente la ventana y coincidan la
+cuenta profesional, la referencia y el remitente actuales. Si Meta rechaza
+el propio aviso, se registra `instagram_error_notice_failed` sin datos personales
+ni detalles técnicos en el chat; no se reintenta en bucle y se mantiene el estado
+visible en la web. No se responde a conversaciones que no se puedan vincular
+de forma segura.
 
 Tras verificar, antes de cada QR se envía una felicitación con el nombre del
 premio y la indicación de mostrar el código al personal del evento. Si falla
@@ -163,3 +183,57 @@ Revisar `instagram_claim_finished`, `instagram_claim_error` e
 `instagram_qr_send_failed` sin registrar mensajes, tokens ni enlaces.
 No activar en producción sin esa verificación. Desactivar la capacidad pausa los
 premios Instagram pendientes; no los convierte automáticamente a entrega web.
+
+### Alternativa a escribir PREMIO: enlace y botón
+
+Según las guías oficiales de [ig.me](https://developers.facebook.com/documentation/business-messaging/instagram-messaging/features/ig-me-links)
+y [Ice Breakers](https://developers.facebook.com/documentation/business-messaging/instagram-messaging/features/ice-breakers):
+
+- En una conversación nueva, abrir el enlace no basta. Tocar un icebreaker
+  puede enviar un postback con la referencia del participante, sin escribir.
+  Meta indica configurar icebreakers también para recibir la referencia cuando
+  el usuario decide escribir un mensaje en vez de pulsarlos.
+- En una conversación existente, abrir el enlace puede producir un
+  `messaging_referral` con la referencia y reabrir la ventana de respuesta de
+  24 horas. Se puede responder con un botón «Recoger mi premio» sin esperar
+  a que el usuario escriba PREMIO.
+
+El soporte está preparado detrás de `StackInstagramClaimButtonEnabled`
+(`STACK_INSTAGRAM_CLAIM_BUTTON_ENABLED`), desactivado por defecto. Acepta el
+postback de icebreaker con payload exacto `stand_claim` y referencia válida
+como solicitud explícita de premio. Un referral independiente de tipo
+`OPEN_THREAD` y origen `SHORTLINK`/`SHORTLINKS` encola una respuesta con el botón
+«Recoger mi premio», cuyo payload `stand_claim:<nonce>` está vinculado al
+remitente, la cuenta, la referencia, los premios y la ventana vigentes.
+Recibir `ref` por sí solo no concede ni verifica premios. El trabajo vuelve a
+comprobar que haya premios pendientes antes de ofrecer el botón.
+
+El botón se intenta enviar una sola vez por evento, incluso si Meta devuelve
+un resultado incierto. PREMIO y «Ya sigo» siguen siendo compatibles. El campo
+público opcional `instagram.claimButtonEnabled` permite a la web mostrar
+«Pulsa Recoger mi premio; si no aparece, envía PREMIO» solo cuando está habilitado.
+No se responde a texto ajeno ni se liberan premios sin verificar el seguimiento.
+
+La configuración se ha validado con el SUAT de Unified Login y
+`graph.facebook.com/v27.0/<IG_ACCOUNT_ID>/messenger_profile`, sin Page Access
+Token. El POST usa `platform=instagram`, `ice_breakers` con `locale=default`
+y `call_to_actions`; la lectura devuelve `data[0].ice_breakers` como una lista
+de preguntas y payloads. Configurar icebreakers afecta a la experiencia de la
+cuenta de Instagram, no solo a una partida; requiere aprobación separada y
+conservar las opciones existentes.
+Ni los enlaces ig.me ni esos botones están soportados en Instagram Web.
+
+La activación autorizada en dev habilita `StackInstagramClaimButtonEnabled=true`
+y añade «Recoger mi premio» con payload `stand_claim` en `@playstand_`,
+conservando «JUGAR». La lectura posterior confirma ambas opciones y las
+suscripciones `messages`, `messaging_postbacks` y `messaging_referral`.
+El perfil dev de `samconfig.toml` conserva también `EnableWorkers=true` y
+`StackInstagramDmEnabled=true` para que un despliegue de CI no desactive el flujo.
+Los valores por defecto del template siguen desactivados y no se ha desplegado
+producción.
+
+Queda la prueba funcional desde la app móvil: chats nuevos y existentes,
+seguidores y no seguidores, PREMIO de respaldo, caducidad y duplicados.
+La configuración y suscripción verificadas no demuestran por sí solas la
+entrega de mensajes en un chat real. No quitar PREMIO ni activar producción
+sin esa comprobación.

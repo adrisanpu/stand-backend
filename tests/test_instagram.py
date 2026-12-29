@@ -765,6 +765,115 @@ def dm(env, monkeypatch, request):
     )
 
 
+@pytest.fixture
+def claim_dm(dm, monkeypatch):
+    monkeypatch.setenv("STACK_INSTAGRAM_CLAIM_BUTTON_ENABLED", "true")
+    return dm
+
+
+@pytest.mark.parametrize("following", [False, True])
+def test_icebreaker_claims_prize_without_typing_keyword(claim_dm, following):
+    dm = claim_dm
+    dm.follow.return_value = {"isFollowing": following}
+    postback = {"mid": "icebreaker-1", "payload": "stand_claim", "referral": {"ref": dm.ref}}
+    dm.event(postback=postback)
+    dm.event(postback=postback)
+    assert len(dm.jobs) == 1
+    assert dm.award()["state"] == "instagram_required"
+    dm.run()
+    dm.run()
+    assert dm.follow.call_count == 1
+    if following:
+        assert dm.graph.call_count == 2
+        assert dm.award()["instagramDmState"] == "accepted"
+    else:
+        assert dm.graph.call_count == 1
+        assert dm.award()["state"] == "instagram_required"
+        button = dm.graph.call_args.kwargs["json_body"]["message"]["attachment"]["payload"]["buttons"][0]
+        assert button["title"] == "Ya sigo"
+    assert instagram.public_player_instagram(dm.game, dm.player())["claimButtonEnabled"] is True
+
+
+def test_existing_thread_gets_bound_claim_button_before_follow_check(claim_dm):
+    dm = claim_dm
+    referral = {"ref": dm.ref, "source": "SHORTLINKS", "type": "OPEN_THREAD"}
+    dm.event(referral=referral)
+    dm.event(referral=referral)
+    assert len(dm.jobs) == 1
+    dm.run()
+    dm.run()
+    assert dm.graph.call_count == 1
+    assert not dm.follow.called
+    assert dm.award()["state"] == "instagram_required"
+    button = dm.graph.call_args.kwargs["json_body"]["message"]["attachment"]["payload"]["buttons"][0]
+    assert button["title"] == "Recoger mi premio"
+    assert button["payload"].startswith("stand_claim:")
+    dm.event(postback={"mid": "claim-1", "payload": button["payload"]})
+    dm.event(postback={"mid": "claim-1", "payload": button["payload"]})
+    assert len(dm.jobs) == 2
+    dm.run(1)
+    assert dm.follow.call_count == 1
+    assert dm.graph.call_count == 3
+    assert dm.award()["instagramDmState"] == "accepted"
+
+
+@pytest.mark.parametrize("invalid", ["sender", "expired", "account", "purpose", "missing_mid"])
+def test_claim_button_rejects_unbound_or_invalid_postbacks(claim_dm, invalid):
+    dm = claim_dm
+    dm.event(referral={"ref": dm.ref, "source": "SHORTLINKS", "type": "OPEN_THREAD"})
+    dm.run()
+    button = dm.graph.call_args.kwargs["json_body"]["message"]["attachment"]["payload"]["buttons"][0]
+    prompt_id = "ig_prompt#" + button["payload"].removeprefix("stand_claim:")
+    prompt = dm.db.Table("verifications").rows[(prompt_id,)]
+    postback = {"mid": "claim-1", "payload": button["payload"]}
+    if invalid == "expired":
+        prompt["expiresAt"] = 1
+    elif invalid == "account":
+        prompt["igAccountId"] = "another-account"
+    elif invalid == "purpose":
+        prompt["action"] = "follow"
+    elif invalid == "missing_mid":
+        postback.pop("mid")
+    dm.event(sender="456" if invalid == "sender" else "123", postback=postback)
+    assert len(dm.jobs) == 1
+    assert not dm.follow.called
+    assert dm.award()["state"] == "instagram_required"
+
+
+def test_claim_buttons_are_opt_in_and_ignore_unrelated_chat(claim_dm, monkeypatch):
+    dm = claim_dm
+    dm.event(message={"text": "hola", "mid": "hello", "referral": {"ref": dm.ref}})
+    assert not dm.jobs and not dm.graph.called
+    monkeypatch.delenv("STACK_INSTAGRAM_CLAIM_BUTTON_ENABLED")
+    dm.event(referral={"ref": dm.ref, "source": "SHORTLINKS", "type": "OPEN_THREAD"})
+    dm.event(postback={"mid": "icebreaker", "payload": "stand_claim", "referral": {"ref": dm.ref}})
+    assert not dm.jobs and not dm.graph.called
+    assert not instagram.public_player_instagram(dm.game, dm.player()).get("claimButtonEnabled")
+
+
+def test_uncertain_claim_prompt_is_not_resent_or_used_to_bypass_follow(claim_dm):
+    dm = claim_dm
+    dm.graph.side_effect = [instagram.InstagramTransientError(), {"message_id": "notice"}]
+    dm.event(referral={"ref": dm.ref, "source": "SHORTLINKS", "type": "OPEN_THREAD"})
+    dm.run()
+    dm.run()
+    assert dm.graph.call_count == 2
+    assert not dm.follow.called
+    assert dm.award()["state"] == "instagram_required"
+    assert not dm.s3.put_object.called
+
+
+def test_stale_referral_job_does_not_prompt_for_an_already_delivered_prize(claim_dm):
+    dm = claim_dm
+    dm.event(referral={"ref": dm.ref, "source": "SHORTLINKS", "type": "OPEN_THREAD"})
+    award = dm.award()
+    award["state"] = "delivered"
+    stack_prizes.table(dm.db).put_item(Item=award)
+    dm.run()
+    assert not dm.graph.called and not dm.follow.called
+    assert dm.award()["state"] == "delivered"
+
+
 @pytest.mark.parametrize("dm,order", [
     ("STACK", "together"), ("STACK", "ref_first"), ("STACK", "message_first"),
     ("BASKET", "together"), ("DRIVE", "ref_first"), ("CROSS", "message_first"),
@@ -834,31 +943,133 @@ def test_dm_waits_for_prize_form_and_keeps_reservation_on_missing_consent(dm, mo
     with monkeypatch.context() as patch:
         patch.setattr(game_forms, "pending", lambda *_: True)
         dm.run()
-    assert not dm.follow.called and not dm.graph.called
+    dm.run()
+    assert not dm.follow.called
+    assert dm.graph.call_count == 1
+    assert "formulario" in dm.graph.call_args.kwargs["json_body"]["message"]["text"]
+    dm.graph.reset_mock()
     dm.follow.return_value = {"isFollowing": None}
     dm.event(message={"text": "PREMIO", "mid": "second"}, at=200)
     dm.run(1)
     assert dm.award()["state"] == "instagram_required"
     assert dm.player()["instagram"]["followStatus"] == "no_consent"
+    assert dm.graph.call_count == 1
+    text = dm.graph.call_args.kwargs["json_body"]["message"]["text"]
+    assert "comprobar" in text and "reservado" in text and "PREMIO" in text
+
+
+def test_dm_identity_conflict_is_explained_without_releasing_the_prize(dm):
+    assert instagram._claim_igsid_for_event(dm.db, "GAME01", "17840001", "123", 99)
+    dm.event(message={"text": "PREMIO", "mid": "conflict", "referral": {"ref": dm.ref}})
+    dm.run()
+    dm.run()
+    assert dm.award()["state"] == "instagram_required"
+    assert not dm.follow.called
+    assert dm.graph.call_count == 1
+    message = dm.graph.call_args.kwargs["json_body"]
+    assert message["recipient"] == {"id": "123"}
+    assert "otro participante" in message["message"]["text"]
+
+
+def test_dm_failed_error_notice_does_not_loop_or_release_reserved_prize(dm):
+    dm.follow.return_value = {"isFollowing": None}
+    dm.graph.side_effect = instagram.InstagramTransientError()
+    dm.event(message={"text": "PREMIO", "mid": "first", "referral": {"ref": dm.ref}})
+    dm.run()
+    dm.run()
+    assert dm.graph.call_count == 1
+    assert dm.award()["state"] == "instagram_required"
+    job = stack_prizes.task_table(dm.db).get_item(Key={"gameId": "GAME01", "id": dm.jobs[0]["id"]})["Item"]
+    assert job["claimResult"] == "no_consent"
+    assert "work" not in job
+
+
+@pytest.mark.parametrize("invalid", ["sender", "ref", "account", "expired", "lease"])
+def test_dm_error_notice_requires_current_bound_conversation_and_lease(dm, invalid):
+    from stand_common import instagram_delivery
+    dm.event(message={"text": "PREMIO", "mid": "first", "referral": {"ref": dm.ref}})
+    job = dict(dm.jobs[0])
+    if invalid == "expired":
+        job["expiresAt"] = 1
+    elif invalid == "lease":
+        saved = stack_prizes.task_table(dm.db).rows[("GAME01", job["id"])]
+        saved["leaseOwner"] = "another-worker"
+    elif invalid == "account":
+        dm.game["instagram"]["igAccountId"] = "different-account"
+        dm.db.Table("games").put_item(Item=dm.game)
+    else:
+        player = dm.player()
+        player["instagram"]["igsid" if invalid == "sender" else "ref"] = "different"
+        dm.db.Table("players").put_item(Item=player)
+    instagram_delivery._notify_error(dm.db, job, "no_consent")
     assert not dm.graph.called
+    assert dm.award()["state"] == "instagram_required"
 
 
-def test_dm_prompt_requires_bound_sender_and_fresh_follow_check(dm):
+@pytest.mark.parametrize("reply_kind", ["postback", "quick_reply"])
+def test_dm_prompt_requires_bound_sender_and_fresh_follow_check(dm, reply_kind):
     dm.follow.return_value = {"isFollowing": False}
     dm.event(message={"text": "PREMIO", "mid": "first", "referral": {"ref": dm.ref}})
     dm.run()
     assert dm.award()["state"] == "instagram_required"
     assert dm.graph.call_count == 1
-    button = dm.graph.call_args.kwargs["json_body"]["message"]["quick_replies"][0]
+    template = dm.graph.call_args.kwargs["json_body"]["message"]["attachment"]["payload"]
+    assert template["template_type"] == "button"
+    button = template["buttons"][0]
     assert button["title"] == "Ya sigo"
-    message = {"mid": "btn", "quick_reply": {"payload": button["payload"]}}
-    dm.event(sender="456", message=message)
+    assert button["type"] == "postback"
+    fields = (
+        {"postback": {"mid": "btn", "payload": button["payload"]}}
+        if reply_kind == "postback"
+        else {"message": {"mid": "btn", "quick_reply": {"payload": button["payload"]}}}
+    )
+    dm.event(sender="456", **fields)
     assert len(dm.jobs) == 1
     dm.follow.return_value = {"isFollowing": True}
-    dm.event(message=message)
+    dm.event(**fields)
+    dm.event(**fields)
+    assert len(dm.jobs) == 2
     dm.run(1)
     assert dm.follow.call_count == 2
     assert dm.award()["instagramDmState"] == "accepted"
+
+
+def test_dm_follow_button_can_be_reused_after_another_negative_check(dm):
+    dm.follow.return_value = {"isFollowing": False}
+    dm.event(message={"text": "PREMIO", "mid": "first", "referral": {"ref": dm.ref}})
+    dm.run()
+    button = dm.graph.call_args.kwargs["json_body"]["message"]["attachment"]["payload"]["buttons"][0]
+    dm.event(postback={"mid": "retry-1", "payload": button["payload"]})
+    dm.run(1)
+    assert dm.award()["state"] == "instagram_required"
+
+    dm.follow.return_value = {"isFollowing": True}
+    dm.event(postback={"mid": "retry-2", "payload": button["payload"]})
+    dm.run(2)
+    assert dm.follow.call_count == 3
+    assert dm.award()["instagramDmState"] == "accepted"
+
+
+@pytest.mark.parametrize("invalid", ["expired", "wrong_account", "missing_mid", "unknown_payload"])
+def test_dm_follow_postback_rejects_invalid_requests(dm, invalid):
+    dm.follow.return_value = {"isFollowing": False}
+    dm.event(message={"text": "PREMIO", "mid": "first", "referral": {"ref": dm.ref}})
+    dm.run()
+    button = dm.graph.call_args.kwargs["json_body"]["message"]["attachment"]["payload"]["buttons"][0]
+    prompt_id = "ig_prompt#" + button["payload"].removeprefix("stand_follow:")
+    prompt = dm.db.Table("verifications").rows[(prompt_id,)]
+    postback = {"mid": "retry", "payload": button["payload"]}
+    if invalid == "expired":
+        prompt["expiresAt"] = 1
+    elif invalid == "wrong_account":
+        prompt["igAccountId"] = "another-account"
+    elif invalid == "missing_mid":
+        postback.pop("mid")
+    else:
+        postback["payload"] = "unrelated"
+    dm.event(postback=postback)
+    assert len(dm.jobs) == 1
+    assert dm.award()["state"] == "instagram_required"
 
 
 def test_dm_ignores_unrelated_messages_expired_refs_and_echoes(dm):
@@ -881,14 +1092,36 @@ def test_dm_greeting_failure_does_not_block_qr(dm):
 
 
 def test_dm_unconfirmed_send_keeps_web_qr_and_does_not_resend(dm):
-    dm.graph.side_effect = [{"message_id": "greeting"}, instagram.InstagramTransientError()]
+    dm.graph.side_effect = [
+        {"message_id": "greeting"}, instagram.InstagramTransientError(), {"message_id": "error-notice"},
+    ]
     dm.event(message={"text": "PREMIO", "mid": "first", "referral": {"ref": dm.ref}})
     dm.run()
     dm.run()
-    assert dm.graph.call_count == 2
+    assert dm.graph.call_count == 3
+    notice = dm.graph.call_args.kwargs["json_body"]["message"]
+    assert "confirmar" in notice["text"] and "página del juego" in notice["text"]
+    assert "attachment" not in notice
     view = stack_prizes.public_awards(dm.db, dm.game, dm.player(), lambda _: "signed")
     assert view["awards"][0]["token"] == "signed"
     assert view["awards"][0]["instagramDmState"] == "uncertain"
+
+
+def test_dm_wallet_send_failure_reports_error_without_resending_wallet(dm):
+    from stand_common import instagram_delivery
+    dm.event(message={"text": "PREMIO", "mid": "first", "referral": {"ref": dm.ref}})
+    job = dm.jobs[0]
+    award = dm.award()
+    award.update(state="confirmed", instagramDmJob=job["id"], instagramDmState="pending")
+    award["prize"] = {"id": "p1", "source": "kivly", "name": "Club", "locationId": "loc"}
+    stack_prizes.table(dm.db).put_item(Item=award)
+    dm.graph.side_effect = [instagram.InstagramTransientError(), {"message_id": "notice"}]
+    resolver = lambda *_: "https://example.test/wallet"
+    instagram_delivery._send_wallet(dm.db, dm.game, dm.player(), job, award, resolver)
+    instagram_delivery._send_wallet(dm.db, dm.game, dm.player(), job, dm.award(), resolver)
+    assert dm.award()["instagramDmState"] == "uncertain"
+    assert dm.graph.call_count == 2
+    assert "página del juego" in dm.graph.call_args.kwargs["json_body"]["message"]["text"]
 
 
 def test_dm_expiry_without_send_does_not_enable_web_fallback(dm):
@@ -916,7 +1149,10 @@ def test_dm_preparation_failure_is_visible_without_web_fallback(dm, monkeypatch)
         dm.run()
     assert dm.award()["instagramDmState"] == "resolution_failed"
     assert stack_prizes.public_awards(dm.db, dm.game, dm.player(), lambda _: "signed")["awards"][0]["token"] is None
-    assert not dm.graph.called
+    assert dm.graph.call_count == 2
+    texts = [call.kwargs["json_body"]["message"]["text"] for call in dm.graph.call_args_list]
+    assert "reintentando" in texts[0] and "preparar" in texts[1]
+    assert all("ImageUnavailable" not in text for text in texts)
 
 
 def test_award_channel_snapshot_takes_precedence_over_current_instagram_setting(dm):
@@ -982,7 +1218,9 @@ def test_dm_recovery_and_mixed_rules_do_not_automatically_grant_kivly(dm):
     dm.follow.side_effect = [instagram.InstagramTransientError(), {"isFollowing": True}, {"isFollowing": True}]
     dm.event(message={"text": "PREMIO", "mid": "first", "referral": {"ref": dm.ref}})
     dm.run()
-    assert dm.award()["state"] == "instagram_required" and not dm.graph.called
+    assert dm.award()["state"] == "instagram_required"
+    assert dm.graph.call_count == 1
+    assert "reintentando" in dm.graph.call_args.kwargs["json_body"]["message"]["text"]
     stack_prizes.task_table(dm.db).rows[("GAME01", dm.jobs[0]["id"])]["dueAt"] = 0
     dm.run()
     assert dm.award()["state"] == "available"

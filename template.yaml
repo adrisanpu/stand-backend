@@ -80,6 +80,12 @@ Parameters:
     AllowedValues: ["true", "false"]
     Description: Enable PREMIO and QR delivery by Instagram DM for Stand prizes requiring a follow
 
+  StackInstagramClaimButtonEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Enable prize claim buttons after authorized Instagram account validation
+
   KivlyExternalWritesEnabled:
     Type: String
     Default: "true"
@@ -143,6 +149,7 @@ Globals:
         META_CREDENTIALS_STORE: !Ref MetaCredentialsStore
         INSTAGRAM_CREDENTIALS_STORE: !Ref InstagramCredentialsStore
         STACK_INSTAGRAM_DM_ENABLED: !Ref StackInstagramDmEnabled
+        STACK_INSTAGRAM_CLAIM_BUTTON_ENABLED: !Ref StackInstagramClaimButtonEnabled
         EMAIL_VERIFICATION_TABLE: !Ref StandEmailVerificationTable
         PLAYER_TOKEN_SECRET: !Ref PlayerTokenSecret
         AWARDS_TABLE: !Ref StandAwardsV2

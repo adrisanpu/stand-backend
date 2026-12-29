@@ -11,17 +11,102 @@ from stand_common.reward_email import qr_png
 from stand_common.utils import issue_prize_token, log
 
 
-def _send_prompt(dynamo, game, job):
+_ERROR_MESSAGES = {
+    "form_pending": ("Completa el formulario pendiente en la página del juego y vuelve a enviar PREMIO. "
+                     "Tu premio sigue reservado."),
+    "no_consent": ("Instagram no nos deja comprobar el seguimiento. Tu premio sigue reservado. "
+                   "Reabre el chat desde la página del juego y envía PREMIO. Si continúa, avisa al equipo."),
+    "conflict": ("Esta cuenta de Instagram ya está vinculada a otro participante. "
+                 "Abre tu enlace de premio con la cuenta correcta o avisa al equipo."),
+    "account_disconnected": ("No podemos comprobar Instagram ahora mismo. "
+                             "Tu premio sigue reservado. Avisa al equipo del evento."),
+    "verification_failed": ("No hemos podido verificar tu cuenta. Reabre el chat desde la página del juego "
+                            "y envía PREMIO. Si continúa, avisa al equipo."),
+    "retrying": ("No hemos podido completar la solicitud. Estamos reintentando automáticamente. "
+                 "Si no recibes el premio, avisa al equipo."),
+    "preparation_failed": ("No hemos podido preparar tu premio. No se ha marcado como recogido. "
+                           "Consulta al equipo del evento para recibir ayuda."),
+    "delivery_failed": ("No hemos podido confirmar el envío del premio. Si no lo ves en el chat, "
+                        "revisa tu premio en la página del juego o consulta al equipo."),
+}
+
+
+def _claim_chat_message(dynamo, job: dict, field: str) -> bool:
+    condition = "attribute_exists(id) AND attribute_not_exists(#notice)"
+    values = {":sent": True}
+    if job.get("leaseOwner"):
+        condition += " AND leaseOwner = :owner"
+        values[":owner"] = job["leaseOwner"]
+    else:
+        condition += " AND attribute_not_exists(leaseOwner)"
+    try:
+        stack_prizes.task_table(dynamo).update_item(
+            Key={"gameId": job["gameId"], "id": job["id"]},
+            UpdateExpression="SET #notice = :sent",
+            ConditionExpression=condition,
+            ExpressionAttributeNames={"#notice": field},
+            ExpressionAttributeValues=values,
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return False
+        raise
+    return True
+
+
+def _notify_error(dynamo, job: dict, reason: str) -> None:
+    """Best-effort feedback, once per reason and job, only to the current bound chat."""
+    try:
+        if job["expiresAt"] <= time.time():
+            return
+        game = instagram._games_table(dynamo).get_item(
+            Key={"gameId": job["gameId"]}, ConsistentRead=True,
+        ).get("Item", {})
+        player = instagram._players_table(dynamo).get_item(
+            Key={"gameId": job["gameId"], "playerId": job["playerId"]}, ConsistentRead=True,
+        ).get("Item", {})
+        linked = player.get("instagram") or {}
+        if (not instagram.dm_enabled(game)
+                or any(game.get(k) for k in ("archivedAt", "deletionStartedAt", "deletedAt"))
+                or (game.get("instagram") or {}).get("igAccountId") != job["igAccountId"]
+                or linked.get("ref") != job["ref"] or linked.get("igsid") != job["igsid"]):
+            return
+        reason = reason if reason in _ERROR_MESSAGES else "verification_failed"
+        # Claim before sending: an uncertain response must not trigger duplicate notices.
+        if not _claim_chat_message(dynamo, job, "chatNotice_" + reason):
+            return
+        instagram.send_message(dynamo, game, job["igsid"], {
+            "text": "Respuesta automática · " + _ERROR_MESSAGES[reason],
+        })
+    except (instagram.InstagramError, BotoCoreError, ClientError) as exc:
+        if isinstance(exc, ClientError) and exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return
+        log("instagram_error_notice_failed", {
+            "gameId": job["gameId"], "reason": reason, "code": getattr(exc, "code", type(exc).__name__),
+        })
+
+
+def _send_prompt(dynamo, game, job, *, claim=False):
     prompt = secrets.token_urlsafe(24)
     instagram._verification_table(dynamo).put_item(Item={
         "id": "ig_prompt#" + prompt, "ref": job["ref"], "igsid": job["igsid"],
         "igAccountId": job["igAccountId"], "awardIds": job["awardIds"], "expiresAt": job["expiresAt"],
+        "action": "claim" if claim else "follow",
     })
+    if claim and not _claim_chat_message(dynamo, job, "claimPromptAttempted"):
+        return
+    text = ("Respuesta automática · Pulsa «Recoger mi premio» para comprobarlo y recibirlo aquí."
+            if claim else "Respuesta automática · Premio reservado. "
+            f"Sigue a @{game['instagram']['username']} y pulsa «Ya sigo».")
     instagram.send_message(dynamo, game, job["igsid"], {
-        "text": ("Respuesta automática · Tu premio está reservado. Toca el nombre del chat, "
-                 f"sigue a @{game['instagram']['username']} y vuelve aquí. "
-                 "Si necesitas ayuda, habla con el equipo del evento."),
-        "quick_replies": [{"content_type": "text", "title": "Ya sigo", "payload": "stand_follow:" + prompt}],
+        "attachment": {"type": "template", "payload": {
+            "template_type": "button",
+            "text": text,
+            "buttons": [{
+                "type": "postback", "title": "Recoger mi premio" if claim else "Ya sigo",
+                "payload": ("stand_claim:" if claim else "stand_follow:") + prompt,
+            }],
+        }},
     })
 
 
@@ -75,6 +160,8 @@ def _send_qr(dynamo, game, job, award_id):
         ConditionExpression="instagramDmJob = :job",
         ExpressionAttributeValues={":job": job["id"], ":state": state},
     )
+    if state != "accepted":
+        _notify_error(dynamo, job, "delivery_failed")
 
 
 def _send_wallet(dynamo, game, player, job, award, wallet_resolver):
@@ -109,6 +196,8 @@ def _send_wallet(dynamo, game, player, job, award, wallet_resolver):
         ConditionExpression="instagramDmJob = :job AND instagramDmState = :unknown",
         ExpressionAttributeValues={":job": job["id"], ":state": state, ":unknown": "uncertain"},
     )
+    if state != "accepted":
+        _notify_error(dynamo, job, "delivery_failed")
 
 
 def _process(dynamo, job, wallet_resolver):
@@ -122,8 +211,13 @@ def _process(dynamo, job, wallet_resolver):
     if (not instagram.dm_enabled(game)
             or any(game.get(k) for k in ("archivedAt", "deletionStartedAt", "deletedAt"))
             or (game.get("instagram") or {}).get("igAccountId") != job["igAccountId"]
-            or linked.get("ref") != job["ref"] or linked.get("igsid") != job["igsid"]
-            or linked.get("followStatus") == "conflict" or game_forms.pending(game, player, "prize")):
+            or linked.get("ref") != job["ref"] or linked.get("igsid") != job["igsid"]):
+        return "blocked"
+    if linked.get("followStatus") == "conflict":
+        _notify_error(dynamo, job, "conflict")
+        return "blocked"
+    if game_forms.pending(game, player, "prize"):
+        _notify_error(dynamo, job, "form_pending")
         return "blocked"
     if job["expiresAt"] <= time.time():
         table = stack_prizes.table(dynamo)
@@ -146,6 +240,22 @@ def _process(dynamo, job, wallet_resolver):
                     if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
                         raise
         return "waiting" if waiting else "expired"
+    if job.get("action") == "prompt":
+        if not instagram.claim_buttons_enabled(game):
+            return "blocked"
+        awards = (stack_prizes.table(dynamo).get_item(
+            Key={"gameId": job["gameId"], "id": award_id}, ConsistentRead=True,
+        ).get("Item", {}) for award_id in job["awardIds"])
+        if not any(award.get("playerId") == job["playerId"] and award.get("state") == "instagram_required"
+                   and stack_prizes.award_uses_instagram_dm(game, award) for award in awards):
+            return "processed"
+        try:
+            _send_prompt(dynamo, game, job, claim=True)
+        except instagram.InstagramError as exc:
+            log("instagram_claim_prompt_failed", {"gameId": job["gameId"], "code": exc.code})
+            _notify_error(dynamo, job, "verification_failed")
+            return "prompt_failed"
+        return "prompted"
     check = stack_prizes.release_instagram_awards(dynamo, game, player, dm_job=job)
     if check and not check["eligible"]:
         if check["status"] == "not_following":
@@ -154,7 +264,10 @@ def _process(dynamo, job, wallet_resolver):
             except instagram.InstagramError as exc:
                 log("instagram_prompt_send_failed", {"gameId": job["gameId"], "code": exc.code})
                 stack_prizes.release_instagram_awards(dynamo, game, player, dm_job=job, technical_failure=True)
+                _notify_error(dynamo, job, "delivery_failed")
                 return "prompt_failed"
+        else:
+            _notify_error(dynamo, job, check["status"])
         return check["status"]
     # A retry can resume after release, without granting or reserving another unit.
     waiting = False
@@ -183,6 +296,7 @@ def process(dynamo, job, wallet_resolver):
         log("instagram_claim_error", {"gameId": job["gameId"], "code": result, "attempt": attempt})
         if attempt < 3 and (not isinstance(exc, instagram.InstagramError)
                             or isinstance(exc, instagram.InstagramTransientError)):
+            _notify_error(dynamo, job, "retrying")
             stack_prizes.task_checkpoint(dynamo, job, changes={"claimErrors": attempt},
                                          due_at=int(time.time()) + 60, error=result)
             return
@@ -203,6 +317,9 @@ def process(dynamo, job, wallet_resolver):
             except ClientError as update_error:
                 if update_error.response["Error"]["Code"] != "ConditionalCheckFailedException":
                     raise
+        _notify_error(dynamo, job, "preparation_failed")
+    if result == "attempts_exhausted":
+        _notify_error(dynamo, job, "preparation_failed")
     if result == "waiting":
         stack_prizes.task_checkpoint(dynamo, job, due_at=int(time.time()) + 30)
         return

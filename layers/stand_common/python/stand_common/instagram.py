@@ -646,6 +646,10 @@ def dm_enabled(game):
             and (not test_game or game.get("gameId") == test_game))
 
 
+def claim_buttons_enabled(game):
+    return dm_enabled(game) and os.environ.get("STACK_INSTAGRAM_CLAIM_BUTTON_ENABLED") == "true"
+
+
 def event_requires_instagram(game: dict | None) -> bool:
     if not isinstance(game, dict):
         return False
@@ -843,6 +847,7 @@ def public_player_instagram(game: dict | None, player: dict | None) -> dict | No
         "chatUrl": chat_url,
         "verifiedAt": p_ig.get("verifiedAt"),
         "checkedAt": p_ig.get("checkedAt"),
+        **({"claimButtonEnabled": True} if claim_buttons_enabled(game) else {}),
     }
 
 
@@ -1154,16 +1159,27 @@ def _messaging_events(payload: dict) -> list[dict]:
             if os.environ.get("STACK_INSTAGRAM_DM_ENABLED") == "true":
                 reply = message.get("quick_reply")
                 value = reply.get("payload") if isinstance(reply, dict) else None
+                if value is None:
+                    value = postback.get("payload")
                 retry = isinstance(value, str) and value.startswith("stand_follow:")
+                buttons = os.environ.get("STACK_INSTAGRAM_CLAIM_BUTTON_ENABLED") == "true"
+                claim_prompt = buttons and isinstance(value, str) and value.startswith("stand_claim:")
+                claim = buttons and (value == "stand_claim" or claim_prompt)
                 keyword = str(message.get("text") or "").strip().upper() == "PREMIO"
-                mid = message.get("mid")
+                mid = message.get("mid") or postback.get("mid")
                 timestamp = _as_int(item.get("timestamp"))
-                if (ref or keyword or retry) and timestamp and -30000 <= time.time() * 1000 - timestamp < 600000:
+                if (ref or keyword or retry or claim) and timestamp and -30000 <= time.time() * 1000 - timestamp < 600000:
                     ev["timestamp"] = timestamp
-                    if (keyword or retry) and isinstance(mid, str) and mid:
+                    if (keyword or retry or claim) and isinstance(mid, str) and mid:
                         ev["mid"] = mid
                         if retry:
                             ev["retry"] = value.removeprefix("stand_follow:")
+                        elif claim_prompt:
+                            ev["claimPrompt"] = value.removeprefix("stand_claim:")
+                    if (buttons and ref and not message and not postback
+                            and referral.get("source") in ("SHORTLINK", "SHORTLINKS")
+                            and referral.get("type") == "OPEN_THREAD"):
+                        ev["openThread"] = True
             if ref or ev.get("mid"):
                 events.append(ev)
     return events
@@ -1173,12 +1189,14 @@ def _match_chat(table, ev):
     """Instagram may send OPEN_THREAD separately, even after the message."""
     if "timestamp" not in ev:
         return ev
-    if "retry" in ev:
-        if not _STATE_RE.fullmatch(ev["retry"]):
+    if "retry" in ev or "claimPrompt" in ev:
+        token = ev.get("retry") if "retry" in ev else ev["claimPrompt"]
+        if not _STATE_RE.fullmatch(token):
             return None
-        prompt = table.get_item(Key={"id": "ig_prompt#" + ev["retry"]}, ConsistentRead=True).get("Item")
+        prompt = table.get_item(Key={"id": "ig_prompt#" + token}, ConsistentRead=True).get("Item")
+        action = "claim" if "claimPrompt" in ev else "follow"
         if (not prompt or prompt["expiresAt"] <= time.time() or prompt["igsid"] != ev["igsid"]
-                or prompt["igAccountId"] != ev["entryId"]):
+                or prompt["igAccountId"] != ev["entryId"] or prompt.get("action", "follow") != action):
             return None
         return {**ev, "ref": prompt["ref"], "awardIds": prompt["awardIds"]}
 
@@ -1207,14 +1225,17 @@ def _match_chat(table, ev):
     return ev if ev["ref"] and not ev.get("mid") else None
 
 
-def _queue_claim(dynamo, ev, game_id, player_id, awards):
+def _queue_claim(dynamo, ev, game_id, player_id, awards, *, prompt=False):
     from stand_common import rewards as stack_prizes
-    digest = hashlib.sha256(f"{ev['entryId']}:{ev['mid']}".encode()).hexdigest()
+    identity = (f"{ev['entryId']}:{ev['igsid']}:{ev['ref']}:{ev['timestamp']}" if prompt
+                else f"{ev['entryId']}:{ev['mid']}")
+    digest = hashlib.sha256(identity.encode()).hexdigest()
     job = {
-        "gameId": game_id, "id": "ig#" + digest, "kind": "instagram_claim",
+        "gameId": game_id, "id": ("ig_prompt#" if prompt else "ig#") + digest, "kind": "instagram_claim",
         "playerId": player_id, "ref": ev["ref"], "igsid": ev["igsid"], "igAccountId": ev["entryId"],
         "awardIds": awards, "expiresAt": ev["timestamp"] // 1000 + 24 * 3600,
         "work": "instagram_claim", "dueAt": 0, "attempts": 0, "createdAt": _iso_now(),
+        **({"action": "prompt"} if prompt else {}),
     }
     try:
         stack_prizes.task_table(dynamo).put_item(Item=job, ConditionExpression="attribute_not_exists(id)")
@@ -1264,17 +1285,18 @@ def process_webhook_payload(dynamo, payload: dict) -> dict:
             continue
 
         dm_awards = []
+        prompt_request = claim_buttons_enabled(game) and ev.get("openThread") and not ev.get("mid")
         if dm_enabled(game):
             from stand_common import rewards as stack_prizes
             pending = [row for row in stack_prizes.player_records(dynamo, game_id, player_id)
                        if row.get("playerId") == player_id and row.get("state") == "instagram_required"]
-            if ev.get("mid"):
+            if ev.get("mid") or prompt_request:
                 dm_awards = [row["id"] for row in pending if stack_prizes.award_uses_instagram_dm(game, row)
                              and ("awardIds" not in ev or row["id"] in ev["awardIds"])]
             # A mixed allocation can still link its Kivly award through the web path.
             if not dm_awards and not any(not stack_prizes.award_uses_instagram_dm(game, row) for row in pending):
                 continue
-        if not dm_awards and (not event.get("ref") or ev.get("retry")):
+        if not dm_awards and (not event.get("ref") or ev.get("retry") or ev.get("claimPrompt")):
             continue
         if (dm_enabled(game) and p_ig.get("igsid") and p_ig["igsid"] != ev["igsid"]
                 and p_ig.get("followStatus") != "conflict"):
@@ -1311,8 +1333,7 @@ def process_webhook_payload(dynamo, payload: dict) -> dict:
                     ).get("Item", {}).get("instagram", {})
                     if current.get("igsid") != ev["igsid"] or current.get("ref") != ev["ref"]:
                         continue
-            if claimed:
-                _queue_claim(dynamo, ev, game_id, player_id, dm_awards)
+            _queue_claim(dynamo, ev, game_id, player_id, dm_awards, prompt=bool(prompt_request))
             continue
         _persist_player_instagram(dynamo, game_id, player_id, next_ig)
         if not claimed:
