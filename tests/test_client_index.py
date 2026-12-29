@@ -294,8 +294,10 @@ def test_directory_returns_linked_accounts_for_owned_verified_participations_onl
     first = participant(instagram={"igsid": "101", "username": "Uno", "followStatus": "not_following"})
     second = participant(game_id="DEF456", player_id=2, instagram={"igsid": "102", "username": "dos"})
     third = participant(game_id="XYZ789", player_id=3, instagram={"igsid": "103"})
+    fourth = participant(game_id="CON123", player_id=4,
+                         instagram={"igsid": "104", "username": "conflicto", "followStatus": "conflict"})
     cid = client_index.client_id(SECRET, "owner", first["email"])
-    references = [{"gameId": p["gameId"], "playerId": p["playerId"]} for p in (first, second, third)]
+    references = [{"gameId": p["gameId"], "playerId": p["playerId"]} for p in (first, second, third, fourth)]
     profile = {"clientId": cid, "recordKey": "PROFILE", "ownerUserId": "owner",
                "name": "Ana", "email": "ana@example.com", "participationCount": 3}
     dynamo, games, players = MagicMock(), MagicMock(), MagicMock()
@@ -303,7 +305,7 @@ def test_directory_returns_linked_accounts_for_owned_verified_participations_onl
     table.query.side_effect = [{"Items": [profile]}, {"Items": references[:1], "LastEvaluatedKey": {"cursor": "1"}},
                                {"Items": references[1:]}]
     games.get_item.side_effect = lambda **kwargs: {"Item": {"ownerUserId": "owner"}}
-    indexed = {(p["gameId"], p["playerId"]): p for p in (first, second, third)}
+    indexed = {(p["gameId"], p["playerId"]): p for p in (first, second, third, fourth)}
     players.get_item.side_effect = lambda **kwargs: {
         "Item": indexed[(kwargs["Key"]["gameId"], kwargs["Key"]["playerId"])],
     }
@@ -313,6 +315,8 @@ def test_directory_returns_linked_accounts_for_owned_verified_participations_onl
     client = response_body(response)["clients"][0]
     assert client["instagramUsernames"] == ["dos", "Uno"]
     assert client["instagramUsernameUnavailable"] is True
+    assert client["instagramUsernameConflicts"] == ["conflicto"]
+    assert client["instagramConflictUnavailable"] is False
     assert "igsid" not in json.dumps(client)
 
     table.query.side_effect = [{"Items": [profile]}, {"Items": references[:1]}]

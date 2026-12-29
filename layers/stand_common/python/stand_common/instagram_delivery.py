@@ -200,6 +200,15 @@ def _send_wallet(dynamo, game, player, job, award, wallet_resolver):
         _notify_error(dynamo, job, "delivery_failed")
 
 
+def _refresh_username(dynamo, game, player, job):
+    try:
+        instagram.refresh_linked_username(dynamo, game, player)
+    except (instagram.InstagramError, BotoCoreError, ClientError) as exc:
+        log("instagram_claim_profile_deferred", {
+            "gameId": job["gameId"], "code": getattr(exc, "code", type(exc).__name__),
+        })
+
+
 def _process(dynamo, job, wallet_resolver):
     game = instagram._games_table(dynamo).get_item(
         Key={"gameId": job["gameId"]}, ConsistentRead=True,
@@ -215,6 +224,7 @@ def _process(dynamo, job, wallet_resolver):
         return "blocked"
     if linked.get("followStatus") == "conflict":
         _notify_error(dynamo, job, "conflict")
+        _refresh_username(dynamo, game, player, job)
         return "blocked"
     if game_forms.pending(game, player, "prize"):
         _notify_error(dynamo, job, "form_pending")
@@ -255,13 +265,7 @@ def _process(dynamo, job, wallet_resolver):
             log("instagram_claim_prompt_failed", {"gameId": job["gameId"], "code": exc.code})
             _notify_error(dynamo, job, "verification_failed")
             return "prompt_failed"
-        if not instagram.linked_username(player):
-            try:
-                instagram.verify_player_follow(dynamo, game, player, force_live=True)
-            except (instagram.InstagramError, BotoCoreError, ClientError) as exc:
-                log("instagram_claim_profile_deferred", {
-                    "gameId": job["gameId"], "code": getattr(exc, "code", type(exc).__name__),
-                })
+        _refresh_username(dynamo, game, player, job)
         return "prompted"
     check = stack_prizes.release_instagram_awards(dynamo, game, player, dm_job=job)
     if check and not check["eligible"]:

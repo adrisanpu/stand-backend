@@ -1026,6 +1026,20 @@ def _persist_player_instagram(dynamo, game_id: str, player_id: int, ig_state: di
         raise
 
 
+def refresh_linked_username(dynamo, game, player):
+    linked = player.get("instagram") if isinstance(player.get("instagram"), dict) else {}
+    account = (game.get("instagram") or {}).get("igAccountId")
+    if linked_username(player) or not linked.get("igsid") or not account or linked.get("igAccountId") != account:
+        return
+    conn = get_connection(dynamo, game.get("ownerUserId"))
+    if not conn or conn.get("status") != "connected" or conn.get("igAccountId") != account:
+        return
+    result = fetch_user_follow_status(linked["igsid"], _read_owner_token(conn))
+    if result.get("username"):
+        _persist_player_instagram(dynamo, game["gameId"], player["playerId"],
+                                  {**linked, "username": result["username"]}, expected=linked)
+
+
 def verify_player_follow(
     dynamo,
     game: dict,

@@ -979,6 +979,7 @@ def test_existing_thread_gets_bound_claim_button_and_linked_username(claim_dm):
     assert dm.graph.call_count == 1
     assert dm.follow.call_count == 1
     assert dm.player()["instagram"]["username"] == "fan"
+    assert dm.player()["instagram"]["followStatus"] == "linked_unverified"
     assert dm.award()["state"] == "instagram_required"
     button = dm.graph.call_args.kwargs["json_body"]["message"]["attachment"]["payload"]["buttons"][0]
     assert button["title"] == "Recoger mi premio"
@@ -1000,6 +1001,17 @@ def test_profile_lookup_failure_does_not_block_claim_button(claim_dm):
     assert dm.graph.call_count == 1
     assert dm.award()["state"] == "instagram_required"
     assert dm.graph.call_args.kwargs["json_body"]["message"]["attachment"]["payload"]["buttons"][0]["title"] == "Recoger mi premio"
+
+
+def test_conflicting_account_gets_username_without_clearing_conflict(claim_dm):
+    dm = claim_dm
+    claim = "ig_claim#GAME01#17840001#123"
+    dm.db.Table("verifications").put_item(Item={"id": claim, "playerId": 999})
+    dm.event(referral={"ref": dm.ref, "source": "SHORTLINKS", "type": "OPEN_THREAD"})
+    dm.run()
+    assert dm.player()["instagram"]["username"] == "fan"
+    assert dm.player()["instagram"]["followStatus"] == "conflict"
+    assert dm.award()["state"] == "instagram_required"
 
 
 @pytest.mark.parametrize("invalid", ["sender", "expired", "account", "purpose", "missing_mid"])
@@ -1149,7 +1161,8 @@ def test_dm_identity_conflict_is_explained_without_releasing_the_prize(dm):
     dm.run()
     dm.run()
     assert dm.award()["state"] == "instagram_required"
-    assert not dm.follow.called
+    assert dm.follow.call_count == 1
+    assert dm.player()["instagram"]["followStatus"] == "conflict"
     assert dm.graph.call_count == 1
     message = dm.graph.call_args.kwargs["json_body"]
     assert message["recipient"] == {"id": "123"}

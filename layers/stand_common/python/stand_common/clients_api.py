@@ -159,7 +159,9 @@ def _directory(params, dynamo, owner_id, games_table=None, players_table=None):
                                f"GAME#{game_id}#PLAYER#" if game_id else "GAME#"),
                            "ConsistentRead": True}
                 usernames = {}
+                conflicts = {}
                 missing = False
+                missing_conflict = False
                 while True:
                     references = table.query(**options)
                     for reference in references.get("Items") or []:
@@ -187,7 +189,12 @@ def _directory(params, dynamo, owner_id, games_table=None, players_table=None):
                         ig = player.get("instagram") if isinstance(player.get("instagram"), dict) else {}
                         if ig.get("igsid"):
                             username = instagram.linked_username(player)
-                            if username:
+                            if ig.get("followStatus") == "conflict":
+                                if username:
+                                    conflicts.setdefault(username.casefold(), username)
+                                else:
+                                    missing_conflict = True
+                            elif username:
                                 usernames.setdefault(username.casefold(), username)
                             else:
                                 missing = True
@@ -196,6 +203,8 @@ def _directory(params, dynamo, owner_id, games_table=None, players_table=None):
                     options["ExclusiveStartKey"] = references["LastEvaluatedKey"]
                 client["instagramUsernames"] = sorted(usernames.values(), key=str.casefold)
                 client["instagramUsernameUnavailable"] = missing
+                client["instagramUsernameConflicts"] = sorted(conflicts.values(), key=str.casefold)
+                client["instagramConflictUnavailable"] = missing_conflict
         except ClientError as exc:
             log("ClientIndexListFailed", {"error": str(exc), "ownerId": owner_id})
             return _resp(500, {"ok": False, "error": "ClientListFailed"})
@@ -314,6 +323,8 @@ def _detail(dynamo, owner_id, requested_id, games_table, players_table, selected
                 "phone": player.get("phone"),
                 "instagramUsername": instagram.linked_username(player),
                 "instagramLinked": bool((player.get("instagram") or {}).get("igsid"))
+                if isinstance(player.get("instagram"), dict) else False,
+                "instagramConflict": bool((player.get("instagram") or {}).get("followStatus") == "conflict")
                 if isinstance(player.get("instagram"), dict) else False,
                 "awards": awards,
             })
