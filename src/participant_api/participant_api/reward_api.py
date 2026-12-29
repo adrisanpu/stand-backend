@@ -427,7 +427,12 @@ def instagram_link(event):
     if not player:
         return _resp(404, {"ok": False, "error": "PlayerNotFound"})
     from stand_common import instagram
-    return _resp(200, _json_sanitize(instagram.create_participant_link(participants.dynamo_r, meta, player)))
+    purpose = body.get("purpose", "prize")
+    if purpose not in ("prize", "raffle"):
+        return _resp(400, {"ok": False, "error": "InvalidInstagramPurpose"})
+    return _resp(200, _json_sanitize(instagram.create_participant_link(
+        participants.dynamo_r, meta, player, purpose=purpose,
+    )))
 
 
 def instagram_check(event):

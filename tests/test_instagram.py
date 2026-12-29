@@ -363,6 +363,65 @@ def test_webhook_verification_signature_referral_and_uniqueness(env, monkeypatch
     saved_p2 = dynamo.Table("players").get_item(Key={"gameId": "GAME01", "playerId": 2})["Item"]
     assert saved_p2["instagram"]["followStatus"] == "conflict"
     assert saved_p2["instagram"]["isFollowing"] is False
+    monkeypatch.setattr(instagram, "fetch_user_follow_status", lambda igsid, tok: {
+        "username": None, "isFollowing": False,
+    })
+    relink = json.loads(raw_payload)
+    relink["entry"][0]["messaging"][0]["sender"]["id"] = "90004"
+    assert instagram.process_webhook_payload(dynamo, relink)["matched"] == 1
+    relinked = dynamo.Table("players").get_item(Key={"gameId": "GAME01", "playerId": 1})["Item"]
+    assert instagram.linked_username(relinked) is None
+
+
+def test_follow_verification_does_not_overwrite_concurrent_raffle_link(env, monkeypatch):
+    dynamo, sm = env
+    game = _seed_connected_game(dynamo, sm)
+    player = {"gameId": "GAME01", "playerId": 1,
+              "instagram": {"igAccountId": "17840001", "igsid": "90001", "ref": "prize-ref"}}
+    dynamo.Table("players").put_item(Item=player)
+
+    def follow_status(*_):
+        dynamo.Table("players").update_item(
+            Key={"gameId": "GAME01", "playerId": 1},
+            UpdateExpression="SET instagram = :ig",
+            ExpressionAttributeValues={":ig": {**player["instagram"], "raffleRef": "new-raffle-ref"}},
+        )
+        return {"username": "ana", "isFollowing": True}
+
+    monkeypatch.setattr(instagram, "fetch_user_follow_status", follow_status)
+    with pytest.raises(instagram.InstagramTransientError, match="InstagramStateChanged"):
+        instagram.verify_player_follow(dynamo, game, player)
+    saved = dynamo.Table("players").get_item(Key={"gameId": "GAME01", "playerId": 1})["Item"]
+    assert saved["instagram"]["raffleRef"] == "new-raffle-ref"
+    assert "verifiedAt" not in saved["instagram"]
+
+
+def test_webhook_does_not_overwrite_concurrent_raffle_link(env, monkeypatch):
+    dynamo, sm = env
+    game = _seed_connected_game(dynamo, sm)
+    player = {"gameId": "GAME01", "playerId": 1, "username": "Ana"}
+    dynamo.Table("players").put_item(Item=player)
+    ref = instagram.create_participant_link(dynamo, game, player)["instagram"]["chatUrl"].split("ref=")[1]
+    original_claim = instagram._claim_igsid_for_event
+
+    def claim_with_concurrent_update(*args):
+        table = dynamo.Table("players")
+        key = {"gameId": "GAME01", "playerId": 1}
+        saved = table.get_item(Key=key)["Item"]
+        table.update_item(
+            Key=key, UpdateExpression="SET instagram = :ig",
+            ExpressionAttributeValues={":ig": {**saved["instagram"], "raffleRef": "new-raffle-ref"}},
+        )
+        return original_claim(*args)
+
+    monkeypatch.setattr(instagram, "_claim_igsid_for_event", claim_with_concurrent_update)
+    payload = {"object": "instagram", "entry": [{"id": "17840001", "messaging": [{
+        "sender": {"id": "90001"}, "message": {"text": "hola", "referral": {"ref": ref}},
+    }]}]}
+    instagram.process_webhook_payload(dynamo, payload)
+    saved = dynamo.Table("players").get_item(Key={"gameId": "GAME01", "playerId": 1})["Item"]
+    assert saved["instagram"]["raffleRef"] == "new-raffle-ref"
+    assert "igsid" not in saved["instagram"]
 
 
 def test_referral_rejects_wrong_recipient_and_stale_reference(env, monkeypatch):
@@ -397,6 +456,22 @@ def test_referral_rejects_wrong_recipient_and_stale_reference(env, monkeypatch):
     assert instagram.process_webhook_payload(dynamo, payload("17840001", "17840001"))["matched"] == 0
     saved = dynamo.Table("players").get_item(Key={"gameId": "GAME01", "playerId": 1})["Item"]
     assert "igsid" not in saved["instagram"]
+
+
+def test_raffle_referral_is_separate_from_prize_referral_and_disabled_by_default(dm):
+    game = dm.game
+    with pytest.raises(instagram.InstagramError):
+        instagram.create_participant_link(dm.db, game, dm.player(), purpose="raffle")
+    game["raffleInstagramEnabledAt"] = "2026-12-29T12:00:00Z"
+    link = instagram.create_participant_link(dm.db, game, dm.player(), purpose="raffle")["chatUrl"]
+    raffle_ref = parse_qs(urlparse(link).query)["ref"][0]
+    saved = dm.player()
+    assert raffle_ref != dm.ref
+    assert saved["instagram"]["ref"] == dm.ref
+    assert saved["instagram"]["raffleRef"] == raffle_ref
+    ref_item = dm.db.Table("verifications").get_item(Key={"id": f"ig_ref#{raffle_ref}"})["Item"]
+    assert ref_item["purpose"] == "raffle"
+    assert instagram.create_participant_link(dm.db, game, saved, purpose="raffle")["chatUrl"] == link
 
 
 def test_prizes_are_reserved_until_follow_is_verified_at_claim(env, monkeypatch):
@@ -616,11 +691,11 @@ def test_event_analytics_separates_account_growth_and_verified_participants_and_
     game = _seed_connected_game(dynamo, sm, initial_followers=1000)
     dynamo.Table("players").put_item(Item={
         "gameId": "GAME01", "playerId": 1,
-        "instagram": {"igsid": "91", "followStatus": "following", "isFollowing": True},
+        "instagram": {"igsid": "91", "username": "primero", "followStatus": "following", "isFollowing": True},
     })
     dynamo.Table("players").put_item(Item={
         "gameId": "GAME01", "playerId": 2,
-        "instagram": {"igsid": "92", "followStatus": "not_following", "isFollowing": False},
+        "instagram": {"igsid": "92", "username": "segundo", "followStatus": "not_following", "isFollowing": False},
     })
     dynamo.Table("players").put_item(Item={
         "gameId": "GAME01", "playerId": 3,
@@ -640,6 +715,10 @@ def test_event_analytics_separates_account_growth_and_verified_participants_and_
     assert analytics["participants"] == {
         "total": 4, "linked": 3, "verifiedFollowers": 1, "notFollowing": 1, "conflicts": 1,
     }
+    assert analytics["linkedAccounts"] == [
+        {"username": "primero"}, {"username": "segundo"}, {"username": None},
+    ]
+    assert "igsid" not in json.dumps(analytics)
 
     # Missing initial snapshot must yield netChange=None (never fake 0).
     game_missing = {
@@ -769,6 +848,101 @@ def dm(env, monkeypatch, request):
 def claim_dm(dm, monkeypatch):
     monkeypatch.setenv("STACK_INSTAGRAM_CLAIM_BUTTON_ENABLED", "true")
     return dm
+
+
+def test_raffle_message_window_requires_recent_user_action_bound_to_account(dm, monkeypatch):
+    now = time.time()
+    player = {**dm.player(), "instagram": {"igAccountId": "17840001", "igsid": "123"}}
+    table = dm.db.Table("verifications")
+    instagram._match_chat(table, {"entryId": "17840001", "igsid": "123",
+                                  "ref": dm.ref, "timestamp": int(now * 1000)})
+    assert not instagram.raffle_message_window_open(dm.db, dm.game, player)
+    instagram._match_chat(table, {"entryId": "17840001", "igsid": "123", "ref": dm.ref,
+                                  "timestamp": int(now * 1000), "mid": "m1", "intent": "raffle"})
+    assert instagram.raffle_message_window_open(dm.db, dm.game, player)
+    assert not instagram.raffle_message_window_open(
+        dm.db, dm.game, {**player, "instagram": {**player["instagram"], "igAccountId": "other"}},
+    )
+    monkeypatch.setattr(instagram.time, "time", lambda: now + instagram.CHAT_WINDOW_SECONDS)
+    assert not instagram.raffle_message_window_open(dm.db, dm.game, player)
+
+
+@pytest.mark.parametrize("following", [False, True])
+def test_raffle_icebreaker_requires_follow_and_never_claims_prize(dm, following):
+    dm.game["raffleInstagramEnabledAt"] = "2026-12-29T12:00:00Z"
+    dm.db.Table("games").put_item(Item=dm.game)
+    link = instagram.create_participant_link(dm.db, dm.game, dm.player(), purpose="raffle")["chatUrl"]
+    raffle_ref = parse_qs(urlparse(link).query)["ref"][0]
+    dm.follow.return_value = {"username": "fan", "isFollowing": following}
+    action = {"mid": "raffle-postback", "payload": "stand_raffle", "referral": {"ref": raffle_ref}}
+    dm.event(postback=action)
+    dm.event(postback=action)
+    assert len(dm.jobs) == 1
+    dm.run()
+    player = dm.player()
+    assert dm.award()["state"] == "instagram_required"
+    if following:
+        assert player["raffleEnrollment"]["igsid"] == "123"
+        assert "Estás inscrito en el sorteo" in dm.graph.call_args.kwargs["json_body"]["message"]["text"]
+    else:
+        assert "raffleEnrollment" not in player
+        message = dm.graph.call_args.kwargs["json_body"]["message"]
+        assert message["attachment"]["payload"]["buttons"][0]["title"] == "Ya sigo"
+
+
+def test_raffle_link_cannot_be_used_to_claim_prize_or_subscribe_on_open(dm):
+    dm.game["raffleInstagramEnabledAt"] = "2026-12-29T12:00:00Z"
+    dm.db.Table("games").put_item(Item=dm.game)
+    link = instagram.create_participant_link(dm.db, dm.game, dm.player(), purpose="raffle")["chatUrl"]
+    raffle_ref = parse_qs(urlparse(link).query)["ref"][0]
+    dm.event(referral={"ref": raffle_ref, "source": "SHORTLINKS", "type": "OPEN_THREAD"})
+    dm.event(at=1, message={"mid": "prize-action", "text": "PREMIO", "referral": {"ref": raffle_ref}})
+    assert len(dm.jobs) == 1
+    dm.run()
+    assert "raffleEnrollment" not in dm.player()
+    assert dm.award()["state"] == "instagram_required"
+    message = dm.graph.call_args.kwargs["json_body"]["message"]
+    assert message["attachment"]["payload"]["buttons"][0]["title"] == "Participar sorteo"
+
+
+def test_out_of_order_raffle_action_keeps_intent_and_enrolls(dm):
+    dm.game["raffleInstagramEnabledAt"] = "2026-12-29T12:00:00Z"
+    dm.db.Table("games").put_item(Item=dm.game)
+    link = instagram.create_participant_link(dm.db, dm.game, dm.player(), purpose="raffle")["chatUrl"]
+    raffle_ref = parse_qs(urlparse(link).query)["ref"][0]
+    dm.event(at=1000, message={"mid": "raffle-first", "text": "SORTEO"})
+    assert not dm.jobs
+    dm.event(referral={"ref": raffle_ref, "source": "SHORTLINKS", "type": "OPEN_THREAD"})
+    assert len(dm.jobs) == 1
+    assert dm.jobs[0]["action"] == "join"
+    dm.run()
+    assert dm.player()["raffleEnrollment"]["igsid"] == "123"
+    assert dm.award()["state"] == "instagram_required"
+
+
+def test_out_of_order_raffle_action_never_claims_prize(dm):
+    dm.event(at=1000, message={"mid": "raffle-first", "text": "SORTEO"})
+    dm.event(referral={"ref": dm.ref, "source": "SHORTLINKS", "type": "OPEN_THREAD"})
+    assert not dm.jobs
+    assert dm.award()["state"] == "instagram_required"
+
+
+def test_raffle_follow_retry_enrolls_only_after_following(dm):
+    dm.game["raffleInstagramEnabledAt"] = "2026-12-29T12:00:00Z"
+    dm.db.Table("games").put_item(Item=dm.game)
+    link = instagram.create_participant_link(dm.db, dm.game, dm.player(), purpose="raffle")["chatUrl"]
+    raffle_ref = parse_qs(urlparse(link).query)["ref"][0]
+    dm.follow.return_value = {"username": "fan", "isFollowing": False}
+    dm.event(postback={"mid": "raffle-first", "payload": "stand_raffle", "referral": {"ref": raffle_ref}})
+    dm.run()
+    assert "raffleEnrollment" not in dm.player()
+    button = dm.graph.call_args.kwargs["json_body"]["message"]["attachment"]["payload"]["buttons"][0]
+    dm.follow.return_value = {"username": "fan", "isFollowing": True}
+    dm.event(postback={"mid": "raffle-follow", "payload": button["payload"]})
+    assert len(dm.jobs) == 2
+    dm.run(1)
+    assert dm.player()["raffleEnrollment"]["igsid"] == "123"
+    assert dm.award()["state"] == "instagram_required"
 
 
 @pytest.mark.parametrize("following", [False, True])

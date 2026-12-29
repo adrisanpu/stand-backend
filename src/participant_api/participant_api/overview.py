@@ -157,6 +157,25 @@ def get_game_info(event):
         )}
     if "prizeCatalog" in item:
         payload["prizeCatalog"] = participants.public_prize_catalog(item)
+    raffle_prize = (item.get("prizeCatalog") or {}).get("raffle") or {}
+    if not isinstance(raffle_prize, dict):
+        raffle_prize = {}
+    program = item.get("rewardProgram")
+    raffle_rules = program.get("rules") if isinstance(program, dict) else []
+    if not isinstance(raffle_rules, list):
+        raffle_rules = []
+    raffle_configured = (bool(raffle_prize.get("name")) and raffle_prize.get("limit") != 0
+                         or any(isinstance(rule, dict) and rule.get("condition") == "raffle"
+                                for rule in raffle_rules))
+    if raffle_configured and item.get("isActive", True):
+        from stand_common import instagram
+        notification = item.get("prizeNotification")
+        is_instagram = isinstance(notification, dict) and notification.get("instagram") is True
+        if not is_instagram or instagram.raffle_enabled(item):
+            payload["raffleEntry"] = {
+                "mode": "instagram" if is_instagram else "automatic",
+                "prizeName": raffle_prize.get("name"),
+            }
     if game_type in RANKING_GAMES:
         standings = _ranking(game_id, game_type, 10, item)
         payload["ranking"] = standings["results"]

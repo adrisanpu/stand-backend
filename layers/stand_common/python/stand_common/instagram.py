@@ -35,6 +35,7 @@ OAUTH_STATE_TTL_SECONDS = 600
 REF_TOKEN_TTL_SECONDS = 7 * 24 * 3600
 FOLLOWER_CACHE_TTL_SECONDS = 300
 CHECK_COOLDOWN_SECONDS = 5
+CHAT_WINDOW_SECONDS = 24 * 3600
 SUBSCRIBED_FIELDS = "messages,messaging_postbacks,messaging_referral"
 
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9._]{1,64}$")
@@ -95,6 +96,13 @@ def _clean_username(value) -> str | None:
     if not cleaned or not _USERNAME_RE.fullmatch(cleaned):
         return None
     return cleaned
+
+
+def linked_username(player: dict) -> str | None:
+    ig = player.get("instagram") if isinstance(player, dict) else None
+    if not isinstance(ig, dict) or not ig.get("igsid"):
+        return None
+    return _clean_username(ig.get("username"))
 
 
 def _clean_id(value) -> str | None:
@@ -650,6 +658,48 @@ def claim_buttons_enabled(game):
     return dm_enabled(game) and os.environ.get("STACK_INSTAGRAM_CLAIM_BUTTON_ENABLED") == "true"
 
 
+def raffle_enabled(game):
+    return bool(game.get("raffleInstagramEnabledAt") and dm_enabled(game)
+                and (game.get("prizeNotification") or {}).get("instagram") is True
+                and (game.get("instagram") or {}).get("enabled"))
+
+
+def raffle_enrolled(game, player):
+    """Determine enrollment only; live following and other event rules still apply."""
+    activated = _parse_iso(game.get("raffleInstagramEnabledAt"))
+    if not activated or activated.utcoffset() is None:
+        return False
+    meta = game.get("instagram") if isinstance(game.get("instagram"), dict) else {}
+    account = meta.get("igAccountId")
+    linked = player.get("instagram") if isinstance(player.get("instagram"), dict) else {}
+    if (not account or not linked.get("igsid") or linked.get("igAccountId") != account
+            or linked.get("followStatus") == "conflict"):
+        return False
+    enrollment = player.get("raffleEnrollment") if isinstance(player.get("raffleEnrollment"), dict) else {}
+    if (enrollment.get("igAccountId") == account and enrollment.get("igsid") == linked["igsid"]
+            and enrollment.get("enrolledAt")):
+        return True
+    verified = _parse_iso(linked.get("firstVerifiedAt") or linked.get("verifiedAt"))
+    return bool(verified and verified.utcoffset() is not None and verified <= activated)
+
+
+def raffle_message_window_open(dynamo, game, player):
+    """Only a recent user message or postback proves a usable messaging window."""
+    meta = game.get("instagram") if isinstance(game.get("instagram"), dict) else {}
+    linked = player.get("instagram") if isinstance(player.get("instagram"), dict) else {}
+    account, igsid = meta.get("igAccountId"), linked.get("igsid")
+    if not account or not igsid or linked.get("igAccountId") != account or linked.get("followStatus") == "conflict":
+        return False
+    chat = _verification_table(dynamo).get_item(
+        Key={"id": f"ig_chat#{account}#{igsid}"}, ConsistentRead=True,
+    ).get("Item") or {}
+    timestamp = _as_int(chat.get("midAt"))
+    if not timestamp or chat.get("intent") not in ("prize", "raffle"):
+        return False
+    age = time.time() - timestamp / 1000
+    return 0 <= age < CHAT_WINDOW_SECONDS - 60
+
+
 def event_requires_instagram(game: dict | None) -> bool:
     if not isinstance(game, dict):
         return False
@@ -851,8 +901,10 @@ def public_player_instagram(game: dict | None, player: dict | None) -> dict | No
     }
 
 
-def create_participant_link(dynamo, game: dict, player: dict) -> dict:
+def create_participant_link(dynamo, game: dict, player: dict, *, purpose: str = "prize") -> dict:
     """Create or reuse an opaque referral link `https://ig.me/m/<username>?ref=<ref>` for a participant."""
+    if purpose not in ("prize", "raffle") or (purpose == "raffle" and not raffle_enabled(game)):
+        raise InstagramError("InstagramNotEnabledForGame", 400)
     promo = public_player_instagram(game, player)
     if not promo:
         raise InstagramError("InstagramNotEnabledForGame", 400)
@@ -862,7 +914,8 @@ def create_participant_link(dynamo, game: dict, player: dict) -> dict:
     player_id = int(player["playerId"])
 
     p_ig = player.get("instagram") if isinstance(player.get("instagram"), dict) else {}
-    ref = p_ig.get("ref") if isinstance(p_ig.get("ref"), str) and p_ig.get("ref") else None
+    ref_field = "raffleRef" if purpose == "raffle" else "ref"
+    ref = p_ig.get(ref_field) if isinstance(p_ig.get(ref_field), str) and p_ig.get(ref_field) else None
     now_ts = int(time.time())
     vtable = _verification_table(dynamo)
 
@@ -873,6 +926,7 @@ def create_participant_link(dynamo, game: dict, player: dict) -> dict:
             or existing_ref.get("gameId") != game_id
             or _as_int(existing_ref.get("playerId")) != player_id
             or existing_ref.get("igAccountId") != ig_account_id
+            or existing_ref.get("purpose", "prize") != purpose
             or (_as_int(existing_ref.get("expiresAt")) or 0) <= now_ts + 3600
         ):
             ref = None
@@ -887,12 +941,13 @@ def create_participant_link(dynamo, game: dict, player: dict) -> dict:
             "playerId": player_id,
             "igAccountId": ig_account_id,
             "ownerUserId": game.get("ownerUserId"),
+            **({"purpose": "raffle"} if purpose == "raffle" else {}),
             "createdAt": now_iso,
             "expiresAt": now_ts + REF_TOKEN_TTL_SECONDS,
         })
         next_ig = {
             **p_ig,
-            "ref": ref,
+            ref_field: ref,
             "igAccountId": ig_account_id,
             "followStatus": p_ig.get("followStatus") or "not_linked",
         }
@@ -911,12 +966,16 @@ def create_participant_link(dynamo, game: dict, player: dict) -> dict:
                 Key={"gameId": game_id, "playerId": player_id}, ConsistentRead=True,
             ).get("Item")
             latest = (current or {}).get("instagram") or {}
-            if (latest.get("igAccountId") != ig_account_id or not latest.get("ref")
-                    or latest["ref"] == p_ig.get("ref")):
+            if (latest.get("igAccountId") != ig_account_id or not latest.get(ref_field)
+                    or latest[ref_field] == p_ig.get(ref_field)):
                 raise InstagramError("InstagramLinkChanged", 409) from exc
+            if purpose == "raffle":
+                return {"ok": True, "chatUrl": build_ig_me_url(promo["username"], latest[ref_field])}
             return {"ok": True, "instagram": public_player_instagram(game, current)}
         player = {**player, "instagram": next_ig}
 
+    if purpose == "raffle":
+        return {"ok": True, "chatUrl": build_ig_me_url(promo["username"], ref)}
     state = public_player_instagram(game, player)
     return {
         "ok": True,
@@ -949,12 +1008,22 @@ def _claim_igsid_for_event(dynamo, game_id: str, ig_account_id: str, igsid: str,
         raise
 
 
-def _persist_player_instagram(dynamo, game_id: str, player_id: int, ig_state: dict):
-    _players_table(dynamo).update_item(
-        Key={"gameId": game_id, "playerId": int(player_id)},
-        UpdateExpression="SET instagram = :ig",
-        ExpressionAttributeValues={":ig": ig_state},
-    )
+def _persist_player_instagram(dynamo, game_id: str, player_id: int, ig_state: dict, *, expected=None):
+    kwargs = {}
+    if expected is not None:
+        kwargs = {"ConditionExpression": "instagram = :previous",
+                  "ExpressionAttributeValues": {":ig": ig_state, ":previous": expected}}
+    else:
+        kwargs = {"ExpressionAttributeValues": {":ig": ig_state}}
+    try:
+        _players_table(dynamo).update_item(
+            Key={"gameId": game_id, "playerId": int(player_id)},
+            UpdateExpression="SET instagram = :ig", **kwargs,
+        )
+    except ClientError as exc:
+        if expected is not None and exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            raise InstagramTransientError("InstagramStateChanged") from exc
+        raise
 
 
 def verify_player_follow(
@@ -1011,7 +1080,7 @@ def verify_player_follow(
             "checkedAt": now_iso,
             "lastError": "InstagramIdentityConflict",
         }
-        _persist_player_instagram(dynamo, game_id, player_id, next_ig)
+        _persist_player_instagram(dynamo, game_id, player_id, next_ig, expected=p_ig)
         return {
             "eligible": False,
             "status": "conflict",
@@ -1061,7 +1130,7 @@ def verify_player_follow(
             "checkedAt": now_iso,
             "lastError": exc.code,
         }
-        _persist_player_instagram(dynamo, game_id, player_id, next_ig)
+        _persist_player_instagram(dynamo, game_id, player_id, next_ig, expected=p_ig)
         return {
             "eligible": False,
             "status": status,
@@ -1090,8 +1159,9 @@ def verify_player_follow(
         "lastError": None,
     }
     if is_following:
+        next_ig["firstVerifiedAt"] = p_ig.get("firstVerifiedAt") or p_ig.get("verifiedAt") or now_iso
         next_ig["verifiedAt"] = now_iso
-    _persist_player_instagram(dynamo, game_id, player_id, next_ig)
+    _persist_player_instagram(dynamo, game_id, player_id, next_ig, expected=p_ig)
     return {
         "eligible": is_following,
         "status": follow_status,
@@ -1166,17 +1236,22 @@ def _messaging_events(payload: dict) -> list[dict]:
                 claim_prompt = buttons and isinstance(value, str) and value.startswith("stand_claim:")
                 claim = buttons and (value == "stand_claim" or claim_prompt)
                 keyword = str(message.get("text") or "").strip().upper() == "PREMIO"
+                raffle_prompt = isinstance(value, str) and value.startswith("stand_raffle:")
+                raffle = value == "stand_raffle" or raffle_prompt or str(message.get("text") or "").strip().upper() == "SORTEO"
                 mid = message.get("mid") or postback.get("mid")
                 timestamp = _as_int(item.get("timestamp"))
-                if (ref or keyword or retry or claim) and timestamp and -30000 <= time.time() * 1000 - timestamp < 600000:
+                if (ref or keyword or retry or claim or raffle) and timestamp and -30000 <= time.time() * 1000 - timestamp < 600000:
                     ev["timestamp"] = timestamp
-                    if (keyword or retry or claim) and isinstance(mid, str) and mid:
+                    if (keyword or retry or claim or raffle) and isinstance(mid, str) and mid:
                         ev["mid"] = mid
+                        ev["intent"] = "raffle" if raffle else "prize"
                         if retry:
                             ev["retry"] = value.removeprefix("stand_follow:")
                         elif claim_prompt:
                             ev["claimPrompt"] = value.removeprefix("stand_claim:")
-                    if (buttons and ref and not message and not postback
+                        elif raffle_prompt:
+                            ev["rafflePrompt"] = value.removeprefix("stand_raffle:")
+                    if (ref and not message and not postback
                             and referral.get("source") in ("SHORTLINK", "SHORTLINKS")
                             and referral.get("type") == "OPEN_THREAD"):
                         ev["openThread"] = True
@@ -1189,16 +1264,16 @@ def _match_chat(table, ev):
     """Instagram may send OPEN_THREAD separately, even after the message."""
     if "timestamp" not in ev:
         return ev
-    if "retry" in ev or "claimPrompt" in ev:
-        token = ev.get("retry") if "retry" in ev else ev["claimPrompt"]
+    if "retry" in ev or "claimPrompt" in ev or "rafflePrompt" in ev:
+        token = ev.get("retry") if "retry" in ev else ev.get("claimPrompt", ev.get("rafflePrompt"))
         if not _STATE_RE.fullmatch(token):
             return None
         prompt = table.get_item(Key={"id": "ig_prompt#" + token}, ConsistentRead=True).get("Item")
-        action = "claim" if "claimPrompt" in ev else "follow"
+        action = "claim" if "claimPrompt" in ev else "raffle" if "rafflePrompt" in ev else "follow"
         if (not prompt or prompt["expiresAt"] <= time.time() or prompt["igsid"] != ev["igsid"]
                 or prompt["igAccountId"] != ev["entryId"] or prompt.get("action", "follow") != action):
             return None
-        return {**ev, "ref": prompt["ref"], "awardIds": prompt["awardIds"]}
+        return {**ev, "ref": prompt["ref"], **({"awardIds": prompt["awardIds"]} if action != "raffle" else {})}
 
     key = {"id": f"ig_chat#{ev['entryId']}#{ev['igsid']}"}
     # Save each half independently. Conditional timestamps prevent old webhook
@@ -1206,22 +1281,30 @@ def _match_chat(table, ev):
     for field in ("ref", "mid"):
         if not ev.get(field):
             continue
+        names = {"#field": field, "#at": field + "At"}
+        values = {":value": ev[field], ":at": ev["timestamp"],
+                  ":ttl": int(time.time()) + CHAT_WINDOW_SECONDS + 300}
+        update = "SET #field = :value, #at = :at, expiresAt = :ttl"
+        if field == "mid":
+            names["#intent"] = "intent"
+            values[":intent"] = ev["intent"]
+            update += ", #intent = :intent"
         try:
             table.update_item(
-                Key=key, UpdateExpression="SET #field = :value, #at = :at, expiresAt = :ttl",
+                Key=key, UpdateExpression=update,
                 ConditionExpression="attribute_not_exists(#at) OR #at <= :at",
-                ExpressionAttributeNames={"#field": field, "#at": field + "At"},
-                ExpressionAttributeValues={":value": ev[field], ":at": ev["timestamp"],
-                                           ":ttl": int(time.time()) + 600},
+                ExpressionAttributeNames=names, ExpressionAttributeValues=values,
             )
         except ClientError as exc:
             if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
                 raise
             return None
     chat = table.get_item(Key=key, ConsistentRead=True)["Item"]
-    if (chat.get("mid") and chat.get("ref") and 0 <= chat["midAt"] - chat["refAt"] <= 600000
+    if (chat.get("mid") and chat.get("ref") and chat.get("intent") in ("prize", "raffle")
+            and 0 <= chat["midAt"] - chat["refAt"] <= 600000
             and chat["midAt"] >= time.time() * 1000 - 600000):
-        return {**ev, "ref": chat["ref"], "mid": chat["mid"], "timestamp": int(chat["midAt"])}
+        return {**ev, "ref": chat["ref"], "mid": chat["mid"], "intent": chat.get("intent"),
+                "timestamp": int(chat["midAt"])}
     return ev if ev["ref"] and not ev.get("mid") else None
 
 
@@ -1243,6 +1326,26 @@ def _queue_claim(dynamo, ev, game_id, player_id, awards, *, prompt=False):
         if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
             raise
         return
+    stack_prizes.enqueue(job)
+
+
+def _queue_raffle(dynamo, ev, game_id, player_id, *, prompt=False):
+    from stand_common import rewards as stack_prizes
+    identity = (f"{ev['entryId']}:{ev['igsid']}:{ev['ref']}:{ev['timestamp']}" if prompt
+                else f"{ev['entryId']}:{ev['mid']}")
+    digest = hashlib.sha256(identity.encode()).hexdigest()
+    job = {
+        "gameId": game_id, "id": "ig_raffle#" + digest, "kind": "instagram_raffle",
+        "playerId": player_id, "ref": ev["ref"], "igsid": ev["igsid"], "igAccountId": ev["entryId"],
+        "expiresAt": ev["timestamp"] // 1000 + 24 * 3600, "work": "instagram_raffle", "dueAt": 0,
+        "attempts": 0, "createdAt": _iso_now(), "action": "prompt" if prompt else "join",
+    }
+    try:
+        stack_prizes.task_table(dynamo).put_item(Item=job, ConditionExpression="attribute_not_exists(id)")
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return
+        raise
     stack_prizes.enqueue(job)
 
 
@@ -1280,8 +1383,25 @@ def process_webhook_payload(dynamo, payload: dict) -> dict:
             continue
         game_ig = game.get("instagram") if isinstance(game.get("instagram"), dict) else {}
         p_ig = dict(player.get("instagram") or {}) if isinstance(player.get("instagram"), dict) else {}
-        if (game_ig.get("igAccountId") != expected_ig_id or p_ig.get("ref") != ev["ref"]
+        purpose = ref_item.get("purpose", "prize")
+        ref_field = "raffleRef" if purpose == "raffle" else "ref"
+        if (purpose not in ("prize", "raffle")
+                or game_ig.get("igAccountId") != expected_ig_id or p_ig.get(ref_field) != ev["ref"]
                 or game.get("ownerUserId") != ref_item.get("ownerUserId")):
+            continue
+
+        if purpose == "raffle":
+            if not raffle_enabled(game) or not game.get("isActive", True) or "timestamp" not in ev:
+                continue
+            prompt = bool(ev.get("openThread") and not ev.get("mid"))
+            if not prompt and (ev.get("intent") != "raffle" or not ev.get("mid")):
+                continue
+            if p_ig.get("igsid") and p_ig.get("igsid") != ev["igsid"]:
+                continue
+            matched += 1
+            _queue_raffle(dynamo, ev, game_id, player_id, prompt=prompt)
+            continue
+        if ev.get("intent") == "raffle":
             continue
 
         dm_awards = []
@@ -1314,6 +1434,10 @@ def process_webhook_payload(dynamo, payload: dict) -> dict:
             "isFollowing": None,
             "lastError": None,
         }
+        if p_ig.get("igsid") != ev["igsid"]:
+            next_ig.pop("username", None)
+            next_ig.pop("verifiedAt", None)
+            next_ig.pop("firstVerifiedAt", None)
         if not claimed:
             next_ig.update(followStatus="conflict", isFollowing=False, checkedAt=now_iso,
                            lastError="InstagramIdentityConflict")
@@ -1335,7 +1459,11 @@ def process_webhook_payload(dynamo, payload: dict) -> dict:
                         continue
             _queue_claim(dynamo, ev, game_id, player_id, dm_awards, prompt=bool(prompt_request))
             continue
-        _persist_player_instagram(dynamo, game_id, player_id, next_ig)
+        try:
+            _persist_player_instagram(dynamo, game_id, player_id, next_ig, expected=p_ig)
+        except InstagramTransientError:
+            log("instagram_webhook_link_changed", {"gameId": game_id, "playerId": player_id})
+            continue
         if not claimed:
             continue
         player["instagram"] = next_ig
@@ -1400,6 +1528,7 @@ def get_event_analytics(dynamo, game: dict) -> dict:
                 "notFollowing": 0,
                 "conflicts": 0,
             },
+            "linkedAccounts": [],
         }
 
     players = _query_event_players(dynamo, game["gameId"])
@@ -1407,10 +1536,12 @@ def get_event_analytics(dynamo, game: dict) -> dict:
     verified_followers = 0
     not_following = 0
     conflicts = 0
+    linked_accounts = []
     for p in players:
         p_ig = p.get("instagram") if isinstance(p.get("instagram"), dict) else {}
         if p_ig.get("igsid"):
             linked += 1
+            linked_accounts.append({"username": linked_username(p)})
         status = p_ig.get("followStatus")
         if status == "following" and p_ig.get("isFollowing") is True:
             verified_followers += 1
@@ -1477,6 +1608,7 @@ def get_event_analytics(dynamo, game: dict) -> dict:
             "notFollowing": not_following,
             "conflicts": conflicts,
         },
+        "linkedAccounts": linked_accounts,
     }
 
 

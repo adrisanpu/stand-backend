@@ -732,6 +732,8 @@ def award_units(meta, player, rule, prize, quantity, job_id=None, allocation=Non
                "condition": rule["condition"], "prize": prize, "createdAt": _iso_now(),
                "ownerUserId": meta["ownerUserId"], "deliveryChannels": notification_channels(meta),
                "state": "available" if prize["source"] == "stand" else "queued"}
+        if job_id:
+            row["grantJobId"] = job_id
         legacy_blob = get_game_type_blob(player, meta.get("gameType", "STACK"))
         if prize["id"] == "legacy_ranking" and legacy_blob.get("rankingPrizeDelivered"):
             row["state"] = "delivered"

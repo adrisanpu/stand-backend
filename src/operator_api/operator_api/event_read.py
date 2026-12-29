@@ -1,7 +1,7 @@
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
-from stand_common import event_runtime, game_forms, game_lifecycle, game_styles, home_canvas, instagram, reward_conditions, rewards as stack_prizes
+from stand_common import event_runtime, game_forms, game_lifecycle, game_styles, home_canvas, instagram, raffle_async, reward_conditions, rewards as stack_prizes
 from stand_common.games.basket import rules as basket_rules
 from stand_common.games.cross import rules as cross_rules
 from stand_common.games.drive import rules as drive_rules
@@ -43,6 +43,13 @@ def _public_game_shape(item: dict, include_prize_catalog: bool = True) -> dict:
 
 def _operator_game_shape(item: dict, include_prize_catalog: bool = True, review_version: int = 1) -> dict:
     shape = _public_game_shape(item, include_prize_catalog)
+    if raffle_async.enabled(item):
+        shape["raffleManualOnly"] = True
+    draw = item.get("raffleDraw")
+    if isinstance(draw, dict):
+        shape["raffleDraw"] = {key: draw[key] for key in
+                               ("id", "state", "checked", "eligible", "winners", "error", "startedAt", "completedAt")
+                               if key in draw}
     shape["instagramDmAvailable"] = instagram.dm_enabled({
         **item, "prizeNotification": {"instagram": True},
     })
@@ -77,7 +84,16 @@ def _raffle_winners_from_game(game_item: dict) -> list:
     winners = game_item.get("raffleWinners") or []
     if not isinstance(winners, list):
         return []
-    return [row for row in (_raffle_winner_row(w) for w in winners) if row is not None]
+    notices = game_item.get("raffleNotices") if isinstance(game_item.get("raffleNotices"), dict) else {}
+    result = []
+    for winner in winners:
+        row = _raffle_winner_row(winner)
+        if row is None:
+            continue
+        if winner.get("noticeRequired"):
+            row["noticeStatus"] = notices.get(str(row["playerId"]), "pending")
+        result.append(row)
+    return result
 
 
 def _get_player_prize_delivered(game_id: str, player_id: int, game_type: str) -> bool:
@@ -174,6 +190,7 @@ def get(event):
 
         game_shape = _operator_game_shape(item, include_prize_catalog=False, review_version=review_version)
         payload = {"ok": True, "game": game_shape, "configRevision": int(item.get("configRevision", 0)),
+                   "raffleWinners": _raffle_winners_from_game(item),
                    **event_runtime.counts(resources.dynamodb, game_id)}
         try:
             payload.update(event_setup.home_canvas_shape(item))

@@ -290,6 +290,37 @@ def test_directory_filters_by_owned_game_before_counting_and_paging(monkeypatch)
     dynamo.Table.assert_not_called()
 
 
+def test_directory_returns_linked_accounts_for_owned_verified_participations_only():
+    first = participant(instagram={"igsid": "101", "username": "Uno", "followStatus": "not_following"})
+    second = participant(game_id="DEF456", player_id=2, instagram={"igsid": "102", "username": "dos"})
+    third = participant(game_id="XYZ789", player_id=3, instagram={"igsid": "103"})
+    cid = client_index.client_id(SECRET, "owner", first["email"])
+    references = [{"gameId": p["gameId"], "playerId": p["playerId"]} for p in (first, second, third)]
+    profile = {"clientId": cid, "recordKey": "PROFILE", "ownerUserId": "owner",
+               "name": "Ana", "email": "ana@example.com", "participationCount": 3}
+    dynamo, games, players = MagicMock(), MagicMock(), MagicMock()
+    table = dynamo.Table.return_value
+    table.query.side_effect = [{"Items": [profile]}, {"Items": references[:1], "LastEvaluatedKey": {"cursor": "1"}},
+                               {"Items": references[1:]}]
+    games.get_item.side_effect = lambda **kwargs: {"Item": {"ownerUserId": "owner"}}
+    indexed = {(p["gameId"], p["playerId"]): p for p in (first, second, third)}
+    players.get_item.side_effect = lambda **kwargs: {
+        "Item": indexed[(kwargs["Key"]["gameId"], kwargs["Key"]["playerId"])],
+    }
+
+    response = clients_api._directory({"page": "1"}, dynamo, "owner", games, players)
+    assert response["statusCode"] == 200
+    client = response_body(response)["clients"][0]
+    assert client["instagramUsernames"] == ["dos", "Uno"]
+    assert client["instagramUsernameUnavailable"] is True
+    assert "igsid" not in json.dumps(client)
+
+    table.query.side_effect = [{"Items": [profile]}, {"Items": references[:1]}]
+    games.get_item.return_value = {"Item": {"ownerUserId": "other"}}
+    games.get_item.side_effect = None
+    assert clients_api._directory({"page": "1"}, dynamo, "owner", games, players)["statusCode"] == 409
+
+
 @pytest.mark.parametrize("params", [{"page": "0"}, {"page": "-1"}, {"page": "abc"},
                                     {"page": "9999999999"}, {"page": "1", "search": "x" * 201}])
 def test_directory_rejects_invalid_input_without_reading(params):
@@ -301,7 +332,7 @@ def test_directory_rejects_invalid_input_without_reading(params):
 def test_client_history_separates_kivly_assignment_from_stand_collection(monkeypatch):
     monkeypatch.setenv("CLIENT_INDEX_TABLE", "clients")
     monkeypatch.setenv("AWARDS_TABLE", "prizes")
-    participant_row = participant()
+    participant_row = participant(instagram={"igsid": "101", "username": "cuenta", "ref": "secret"})
     customer_id = client_index.client_id(SECRET, "owner", participant_row["email"])
     dynamo = MagicMock()
     dynamo.Table.return_value.query.return_value = {"Items": [
@@ -332,6 +363,9 @@ def test_client_history_separates_kivly_assignment_from_stand_collection(monkeyp
 
     assert response["statusCode"] == 200
     payload = response_body(response)
+    assert payload["participations"][0]["instagramUsername"] == "cuenta"
+    assert payload["participations"][0]["instagramLinked"] is True
+    assert "igsid" not in json.dumps(payload) and "secret" not in json.dumps(payload)
     indexed = {award["id"]: award for award in payload["participations"][0]["awards"]}
     assert indexed["award_kivly"]["kivlyAssignmentState"] == "confirmed"
     assert indexed["award_kivly"]["collected"] is False

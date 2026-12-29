@@ -7,7 +7,7 @@ import boto3
 from botocore.exceptions import ClientError
 from boto3.dynamodb.conditions import Key
 from stand_common.utils import (
-    log, _get_http_method, _read_legacy_body, _resp, _iso_now, _as_int, get_game_type_blob, _get_claims,
+    log, _get_http_method, _read_legacy_body, _resp, _iso_now, _parse_iso, _as_int, get_game_type_blob, _get_claims,
 )
 from stand_common import rewards as stack_prizes, game_lifecycle
 from stand_common.game_access import ATTEMPT_GAMES
@@ -175,6 +175,35 @@ def _is_quiz_completed(it: dict, game_type_upper: str) -> bool:
     return bool(tb.get("quizCompleted", False))
 
 
+def _instagram_raffle_candidates(game, players, *, remaining_ms=None):
+    """Recheck opted-in or previously verified accounts when this event enables the new flow."""
+    enabled_at = game.get("raffleInstagramEnabledAt")
+    if not enabled_at or not (game.get("prizeNotification") or {}).get("instagram"):
+        return players
+    from stand_common import instagram
+
+    activated = _parse_iso(enabled_at)
+    if not activated or activated.utcoffset() is None or not instagram.dm_enabled(game):
+        raise instagram.InstagramTransientError("InstagramVerificationUnavailable")
+    account = (game.get("instagram") or {}).get("igAccountId")
+    if not account:
+        raise instagram.InstagramTransientError("InstagramVerificationUnavailable")
+    eligible = []
+    for player in players:
+        if not instagram.raffle_enrolled(game, player):
+            continue
+        if remaining_ms is not None and remaining_ms() < 15000:
+            raise instagram.InstagramTransientError("InstagramDrawTimeBudgetExceeded")
+        result = instagram.verify_player_follow(dynamo_r, game, player, force_live=True)
+        status = result.get("status")
+        if (status not in ("following", "not_following", "conflict")
+                or (status == "following") != (result.get("eligible") is True)):
+            raise instagram.InstagramTransientError("InstagramVerificationUnavailable")
+        if result.get("eligible"):
+            eligible.append(player)
+    return eligible
+
+
 def _mark_winner(game_id: str, player_id: int, game_type_upper: str, win_ts: str):
     """
     Escribe en type.<g>:
@@ -237,10 +266,10 @@ def lambda_handler(event, context):
         raise RequestError("GameNotFound", 404)
     if game.get("ownerUserId") != owner:
         raise RequestError("Forbidden", 403)
-    return once(dynamo_r, event, "draw", lambda: draw(event))
+    return once(dynamo_r, event, "draw", lambda: draw(event, context))
 
 
-def draw(event):
+def draw(event, context=None):
     try:
         method, game_id, n_winners, only_validated = _parse_event(event)
 
@@ -264,11 +293,23 @@ def draw(event):
         if not game.get("isActive", True):
             return _resp(403, {"ok": False, "error": "GameInactive"})
 
+        remaining_ms = getattr(context, "get_remaining_time_in_millis", None)
+        if not callable(remaining_ms):
+            remaining_ms = None
+        body = _read_legacy_body(event) if method != "INVOKE" else event
+        from stand_common import raffle_async
+        if raffle_async.enabled(game) and body.get("manual") is not True:
+            return _resp(409, {"ok": False, "error": "ManualDrawRequired"})
+
         game_type = (game.get("gameType") or "").upper()
         if not game_type:
             return _resp(500, {"ok": False, "error": "MissingGameType"})
         if game_type == "BASKET":
             return _resp(400, {"ok": False, "error": "UnsupportedGameType"})
+
+        if raffle_async.enabled(game):
+            task = raffle_async.start(dynamo_r, game, n_winners, only_validated, body.get("eligibilityMode"))
+            return _resp(202, {"ok": True, "gameId": game_id, "drawId": task["id"], "state": "running"})
 
         if game_type in ATTEMPT_GAMES and "rewardProgram" in game:
             if _get_claims(event).get("sub") != game.get("ownerUserId"):
@@ -284,10 +325,17 @@ def draw(event):
                     and not game_forms.pending(game, p, "raffle")
                     and get_game_type_blob(p, game_type).get("attempt", {}).get("status") not in ("excluded", "expired") and (
                         not only_validated or game_forms.finished(game, p))]
+            from stand_common import instagram
+            try:
+                pool = _instagram_raffle_candidates(game, pool, remaining_ms=remaining_ms)
+            except instagram.InstagramError:
+                return _resp(503, {"ok": False, "error": "InstagramVerificationUnavailable"})
             program_rules = (game.get("rewardProgram") or {}).get("rules") or []
             raffle_rules = [r for r in program_rules if isinstance(r, dict) and r.get("condition") == "raffle"]
-            if raffle_rules and all(r.get("requireInstagramFollow") is True for r in raffle_rules):
-                from stand_common import instagram
+            instagram_raffle = (game.get("raffleInstagramEnabledAt")
+                                and (game.get("prizeNotification") or {}).get("instagram"))
+            if (not instagram_raffle and raffle_rules
+                    and all(r.get("requireInstagramFollow") is True for r in raffle_rules)):
                 verified_pool = []
                 try:
                     for candidate in pool:
@@ -353,6 +401,18 @@ def draw(event):
             if use_validation_filter:
                 return _is_validated(it)
             return "formConfig" in game or not quiz_configured or _is_quiz_completed(it, game_type)
+
+        if game.get("raffleInstagramEnabledAt"):
+            from stand_common import instagram
+            try:
+                eligible_players = _instagram_raffle_candidates(
+                    game, [candidate["item"] for candidate in base_candidates if _is_candidate_eligible(candidate)],
+                    remaining_ms=remaining_ms,
+                )
+            except instagram.InstagramError:
+                return _resp(503, {"ok": False, "error": "InstagramVerificationUnavailable"})
+            eligible_ids = {int(player["playerId"]) for player in eligible_players}
+            base_candidates = [candidate for candidate in base_candidates if candidate["playerId"] in eligible_ids]
 
         winners = []
         tried_indices: set[int] = set()

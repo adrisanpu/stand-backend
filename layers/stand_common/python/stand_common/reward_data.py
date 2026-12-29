@@ -3,7 +3,7 @@ import hashlib
 import json
 from collections import defaultdict
 
-TASK_KINDS = ("auto_close", "lifecycle", "close", "grant", "instagram_claim")
+TASK_KINDS = ("auto_close", "lifecycle", "close", "grant", "instagram_claim", "instagram_raffle", "raffle_notice", "raffle_draw")
 POINTER_PREFIX = "PLAYER#"
 
 

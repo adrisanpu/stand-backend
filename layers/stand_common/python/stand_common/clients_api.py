@@ -8,7 +8,7 @@ from decimal import Decimal
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
-from stand_common import client_index, rewards as stack_prizes
+from stand_common import client_index, instagram, rewards as stack_prizes
 from stand_common.utils import _get_claims, _resp, log
 
 OWNER_INDEX = "owner-clients"
@@ -47,10 +47,10 @@ def _page_size(params):
     return min(size, 25)
 
 
-def _list(event, dynamo, owner_id, games_table):
+def _list(event, dynamo, owner_id, games_table, players_table):
     params = event.get("queryStringParameters") or {}
     if "page" in params or "gameId" in params:
-        return _directory(params, dynamo, owner_id, games_table)
+        return _directory(params, dynamo, owner_id, games_table, players_table)
     try:
         limit = _page_size(params)
         cursor = _cursor_decode(params.get("cursor"))
@@ -91,7 +91,7 @@ def _search_text(value):
                    if not unicodedata.combining(char))
 
 
-def _directory(params, dynamo, owner_id, games_table=None):
+def _directory(params, dynamo, owner_id, games_table=None, players_table=None):
     raw_page = params.get("page", "1")
     search = params.get("search", "")
     game_id = params.get("gameId", "")
@@ -149,8 +149,60 @@ def _directory(params, dynamo, owner_id, games_table=None):
     total = len(clients)
     page = min(requested_page, max(1, (total + 24) // 25))
     start = (page - 1) * 25
+    selected = clients[start:start + 25]
+    if games_table is not None and players_table is not None:
+        try:
+            game_cache = {}
+            for client in selected:
+                options = {"KeyConditionExpression": Key("clientId").eq(client["id"])
+                           & Key("recordKey").begins_with(
+                               f"GAME#{game_id}#PLAYER#" if game_id else "GAME#"),
+                           "ConsistentRead": True}
+                usernames = {}
+                missing = False
+                while True:
+                    references = table.query(**options)
+                    for reference in references.get("Items") or []:
+                        ref_game = reference.get("gameId")
+                        ref_player = reference.get("playerId")
+                        if (not isinstance(ref_game, str) or (game_id and ref_game != game_id)
+                                or isinstance(ref_player, bool) or not isinstance(ref_player, (int, Decimal))):
+                            return _resp(409, {"ok": False, "error": "ClientHistoryChanged"})
+                        if ref_game not in game_cache:
+                            game_cache[ref_game] = games_table.get_item(
+                                Key={"gameId": ref_game}, ConsistentRead=True,
+                            ).get("Item")
+                        game = game_cache[ref_game]
+                        if not game or game.get("ownerUserId") != owner_id:
+                            return _resp(409, {"ok": False, "error": "ClientHistoryChanged"})
+                        player = players_table.get_item(
+                            Key={"gameId": ref_game, "playerId": int(ref_player)}, ConsistentRead=True,
+                        ).get("Item")
+                        if (not player or client_index.client_id(
+                                os.environ["PLAYER_TOKEN_SECRET"], owner_id, player.get("email")) != client["id"]
+                                or not (client_index.has_verified_email(player)
+                                        or client_index.has_verified_email_mapping(
+                                            dynamo, ref_game, player, os.environ["PLAYER_TOKEN_SECRET"]))):
+                            return _resp(409, {"ok": False, "error": "ClientHistoryChanged"})
+                        ig = player.get("instagram") if isinstance(player.get("instagram"), dict) else {}
+                        if ig.get("igsid"):
+                            username = instagram.linked_username(player)
+                            if username:
+                                usernames.setdefault(username.casefold(), username)
+                            else:
+                                missing = True
+                    if not references.get("LastEvaluatedKey"):
+                        break
+                    options["ExclusiveStartKey"] = references["LastEvaluatedKey"]
+                client["instagramUsernames"] = sorted(usernames.values(), key=str.casefold)
+                client["instagramUsernameUnavailable"] = missing
+        except ClientError as exc:
+            log("ClientIndexListFailed", {"error": str(exc), "ownerId": owner_id})
+            return _resp(500, {"ok": False, "error": "ClientListFailed"})
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return _resp(409, {"ok": False, "error": "ClientHistoryChanged"})
     return _resp(200, {
-        "ok": True, "clients": clients[start:start + 25],
+        "ok": True, "clients": selected,
         "page": page, "total": total, "pageSize": 25,
     })
 
@@ -260,6 +312,9 @@ def _detail(dynamo, owner_id, requested_id, games_table, players_table, selected
                 "joinedAt": player.get("joinedAt"),
                 "name": player.get("username"),
                 "phone": player.get("phone"),
+                "instagramUsername": instagram.linked_username(player),
+                "instagramLinked": bool((player.get("instagram") or {}).get("igsid"))
+                if isinstance(player.get("instagram"), dict) else False,
                 "awards": awards,
             })
         participations.sort(key=lambda row: row.get("joinedAt") or "", reverse=True)
@@ -293,4 +348,4 @@ def handle(event, method, dynamo, games_table, players_table):
     if requested_id:
         params = event.get("queryStringParameters") or {}
         return _detail(dynamo, owner_id, requested_id, games_table, players_table, params.get("gameId", ""))
-    return _list(event, dynamo, owner_id, games_table)
+    return _list(event, dynamo, owner_id, games_table, players_table)

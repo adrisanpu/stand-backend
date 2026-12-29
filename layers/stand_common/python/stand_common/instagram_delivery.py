@@ -327,3 +327,98 @@ def process(dynamo, job, wallet_resolver):
         dynamo, job, changes={"claimResult": result}, remove=("ref", "igsid"),
     )
     log("instagram_claim_finished", {"gameId": job["gameId"], "result": result})
+
+
+def _raffle_message(dynamo, game, job, field, message):
+    if _claim_chat_message(dynamo, job, "raffleNotice_" + field):
+        instagram.send_message(dynamo, game, job["igsid"], message)
+
+
+def _raffle_prompt(dynamo, game, job, *, following=False):
+    prompt = secrets.token_urlsafe(24)
+    instagram._verification_table(dynamo).put_item(Item={
+        "id": "ig_prompt#" + prompt, "ref": job["ref"], "igsid": job["igsid"],
+        "igAccountId": job["igAccountId"], "expiresAt": job["expiresAt"], "action": "raffle",
+    })
+    text = (f"Respuesta automática · Sigue a @{game['instagram']['username']} y pulsa «Ya sigo»."
+            if following else "Respuesta automática · Pulsa «Participar sorteo» para comprobar tu seguimiento.")
+    _raffle_message(dynamo, game, job, "follow" if following else "prompt", {
+        "attachment": {"type": "template", "payload": {
+            "template_type": "button", "text": text,
+            "buttons": [{"type": "postback", "title": "Ya sigo" if following else "Participar sorteo",
+                         "payload": "stand_raffle:" + prompt}],
+        }},
+    })
+
+
+def _process_raffle(dynamo, job):
+    game = instagram._games_table(dynamo).get_item(
+        Key={"gameId": job["gameId"]}, ConsistentRead=True,
+    ).get("Item", {})
+    player = instagram._players_table(dynamo).get_item(
+        Key={"gameId": job["gameId"], "playerId": job["playerId"]}, ConsistentRead=True,
+    ).get("Item", {})
+    linked = player.get("instagram") if isinstance(player.get("instagram"), dict) else {}
+    if (not instagram.raffle_enabled(game) or not game.get("isActive", True)
+            or any(game.get(k) for k in ("archivedAt", "deletionStartedAt", "deletedAt"))
+            or (game.get("instagram") or {}).get("igAccountId") != job["igAccountId"]
+            or linked.get("raffleRef") != job["ref"]
+            or (linked.get("igsid") and linked["igsid"] != job["igsid"])):
+        return "blocked"
+    if job["expiresAt"] <= time.time():
+        return "expired"
+    if job["action"] == "prompt":
+        _raffle_prompt(dynamo, game, job)
+        return "prompted"
+    if not instagram._claim_igsid_for_event(dynamo, job["gameId"], job["igAccountId"],
+                                            job["igsid"], job["playerId"]):
+        _raffle_message(dynamo, game, job, "conflict", {
+            "text": "Respuesta automática · Esta cuenta ya está vinculada a otro participante. Avisa al equipo.",
+        })
+        return "conflict"
+    next_ig = {**linked, "igsid": job["igsid"], "igAccountId": job["igAccountId"]}
+    if linked.get("igsid") != job["igsid"]:
+        for field in ("username", "verifiedAt", "firstVerifiedAt"):
+            next_ig.pop(field, None)
+    instagram._players_table(dynamo).update_item(
+        Key={"gameId": job["gameId"], "playerId": job["playerId"]},
+        UpdateExpression="SET instagram = :next", ConditionExpression="instagram = :previous",
+        ExpressionAttributeValues={":next": next_ig, ":previous": linked},
+    )
+    player["instagram"] = next_ig
+    result = instagram.verify_player_follow(dynamo, game, player, force_live=True)
+    if not result.get("eligible"):
+        if result.get("status") == "not_following":
+            _raffle_prompt(dynamo, game, job, following=True)
+        else:
+            _raffle_message(dynamo, game, job, "unavailable", {
+                "text": "Respuesta automática · No podemos verificar tu seguimiento ahora. Vuelve a intentarlo o avisa al equipo.",
+            })
+        return result.get("status", "unavailable")
+    instagram._players_table(dynamo).update_item(
+        Key={"gameId": job["gameId"], "playerId": job["playerId"]},
+        UpdateExpression="SET raffleEnrollment = :enrollment",
+        ConditionExpression="instagram.igsid = :sender AND instagram.raffleRef = :ref",
+        ExpressionAttributeValues={
+            ":enrollment": {"igAccountId": job["igAccountId"], "igsid": job["igsid"],
+                            "enrolledAt": instagram._iso_now()},
+            ":sender": job["igsid"], ":ref": job["ref"],
+        },
+    )
+    _raffle_message(dynamo, game, job, "joined", {
+        "text": "Respuesta automática · Seguimiento verificado. Estás inscrito en el sorteo, sujeto a las condiciones del evento.",
+    })
+    return "joined"
+
+
+def process_raffle(dynamo, job):
+    try:
+        result = _process_raffle(dynamo, job)
+    except (instagram.InstagramError, BotoCoreError, ClientError) as exc:
+        code = getattr(exc, "code", type(exc).__name__)
+        log("instagram_raffle_error", {"gameId": job["gameId"], "code": code})
+        if isinstance(exc, instagram.InstagramTransientError) and int(job.get("attempts", 1)) < 3:
+            stack_prizes.task_checkpoint(dynamo, job, due_at=int(time.time()) + 60, error=code)
+            return
+        result = "error"
+    stack_prizes.task_checkpoint(dynamo, job, changes={"raffleResult": result}, remove=("ref", "igsid"))

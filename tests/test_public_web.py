@@ -271,6 +271,55 @@ def test_public_game_adds_signed_prize_catalog_at_top_level(monkeypatch):
     )
 
 
+@pytest.mark.parametrize(("instagram_delivery", "enabled", "expected"), [
+    (False, False, "automatic"), (True, False, None), (True, True, "instagram"),
+])
+def test_raffle_notice_requires_instagram_feature_activation(monkeypatch, instagram_delivery, enabled, expected):
+    from stand_common import instagram
+    meta = {"gameId": "ABC123", "gameType": "EMPAREJA2", "isActive": True,
+            "prizeCatalog": {"raffle": {"name": "Camiseta", "limit": 1}},
+            "prizeNotification": {"instagram": instagram_delivery}}
+    monkeypatch.setattr(instagram, "raffle_enabled", lambda _: enabled)
+    with patch.object(participants, "get_game", return_value=meta):
+        response = overview.get_game_info({"queryStringParameters": {"gameId": "ABC123"}})
+    assert response["statusCode"] == 200
+    entry = json.loads(response["body"]).get("raffleEntry")
+    assert (entry or {}).get("mode") == expected
+
+
+@pytest.mark.parametrize("extra", [
+    {},
+    {"prizeCatalog": {"raffle": {"name": "Camiseta", "limit": 0}}},
+    {"prizeCatalog": {"raffle": {"name": "Camiseta", "limit": 1}}, "isActive": False},
+    {"rewardProgram": {"rules": 123}},
+])
+def test_raffle_notice_hidden_without_an_active_configured_raffle(extra):
+    meta = {"gameId": "ABC123", "gameType": "EMPAREJA2", **extra}
+    with patch.object(participants, "get_game", return_value=meta):
+        response = overview.get_game_info({"queryStringParameters": {"gameId": "ABC123"}})
+    if extra.get("isActive") is False:
+        assert response["statusCode"] == 403
+        return
+    assert response["statusCode"] == 200
+    assert "raffleEntry" not in json.loads(response["body"])
+
+
+def test_player_raffle_enrollment_exposes_only_own_boolean(monkeypatch):
+    from stand_common import instagram
+    meta = {"gameId": "ABC123", "gameType": "EMPAREJA2",
+            "raffleInstagramEnabledAt": "2026-12-29T12:00:00Z",
+            "instagram": {"igAccountId": "123"}}
+    player = {"gameId": "ABC123", "playerId": 1,
+              "instagram": {"igAccountId": "123", "igsid": "456"},
+              "raffleEnrollment": {"igAccountId": "123", "igsid": "456", "enrolledAt": "now"}}
+    monkeypatch.setattr(instagram, "raffle_enabled", lambda _: True)
+    response = player_api._player_response(meta, player, "ABC123", 1, "token")
+    payload = json.loads(response["body"])
+    assert response["statusCode"] == 200
+    assert payload["raffleEnrollment"] == {"enrolled": True}
+    assert "456" not in json.dumps(payload["raffleEnrollment"])
+
+
 def test_public_game_resolves_shared_prize_catalog_image(monkeypatch):
     monkeypatch.setenv("USER_MEDIA_BUCKET", "media")
     monkeypatch.setenv("USERS_TABLE", "users")

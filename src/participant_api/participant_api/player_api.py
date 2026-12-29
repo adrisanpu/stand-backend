@@ -156,6 +156,9 @@ def _player_response(meta: dict, player: dict, game_id: str, player_id: int, tok
         "prizes": prizes,
         "quiz": game_forms.participant_state(meta, player),
     }
+    from stand_common import instagram
+    if instagram.raffle_enabled(meta):
+        payload["raffleEnrollment"] = {"enrolled": instagram.raffle_enrolled(meta, player)}
     from stand_common import prize_inventory
     if prize_inventory.enabled() and meta.get("prizeCatalog"):
         payload["prizeUnavailable"] = prize_inventory.native_unavailable(participants.dynamo_r, meta, player)

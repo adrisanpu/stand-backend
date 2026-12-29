@@ -696,8 +696,17 @@ def _process(key):
             elif row.get("kind") == "instagram_claim":
                 from stand_common import instagram_delivery
                 instagram_delivery.process(dynamo, row, _instagram_wallet_link)
+            elif row.get("kind") == "instagram_raffle":
+                from stand_common import instagram_delivery
+                instagram_delivery.process_raffle(dynamo, row)
+            elif row.get("kind") == "raffle_draw":
+                from stand_common import raffle_async
+                raffle_async.process(dynamo, row)
             elif _pause_if_archived(row):
                 return
+            elif row.get("kind") == "raffle_notice":
+                from stand_common import raffle_notifications
+                raffle_notifications.process(dynamo, row)
             elif row.get("kind") == "lifecycle":
                 game_lifecycle.finish(dynamo, row)
             elif row.get("kind") == "close":
