@@ -255,6 +255,13 @@ def _process(dynamo, job, wallet_resolver):
             log("instagram_claim_prompt_failed", {"gameId": job["gameId"], "code": exc.code})
             _notify_error(dynamo, job, "verification_failed")
             return "prompt_failed"
+        if not instagram.linked_username(player):
+            try:
+                instagram.verify_player_follow(dynamo, game, player, force_live=True)
+            except (instagram.InstagramError, BotoCoreError, ClientError) as exc:
+                log("instagram_claim_profile_deferred", {
+                    "gameId": job["gameId"], "code": getattr(exc, "code", type(exc).__name__),
+                })
         return "prompted"
     check = stack_prizes.release_instagram_awards(dynamo, game, player, dm_job=job)
     if check and not check["eligible"]:

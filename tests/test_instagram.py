@@ -968,7 +968,7 @@ def test_icebreaker_claims_prize_without_typing_keyword(claim_dm, following):
     assert instagram.public_player_instagram(dm.game, dm.player())["claimButtonEnabled"] is True
 
 
-def test_existing_thread_gets_bound_claim_button_before_follow_check(claim_dm):
+def test_existing_thread_gets_bound_claim_button_and_linked_username(claim_dm):
     dm = claim_dm
     referral = {"ref": dm.ref, "source": "SHORTLINKS", "type": "OPEN_THREAD"}
     dm.event(referral=referral)
@@ -977,7 +977,8 @@ def test_existing_thread_gets_bound_claim_button_before_follow_check(claim_dm):
     dm.run()
     dm.run()
     assert dm.graph.call_count == 1
-    assert not dm.follow.called
+    assert dm.follow.call_count == 1
+    assert dm.player()["instagram"]["username"] == "fan"
     assert dm.award()["state"] == "instagram_required"
     button = dm.graph.call_args.kwargs["json_body"]["message"]["attachment"]["payload"]["buttons"][0]
     assert button["title"] == "Recoger mi premio"
@@ -986,9 +987,19 @@ def test_existing_thread_gets_bound_claim_button_before_follow_check(claim_dm):
     dm.event(postback={"mid": "claim-1", "payload": button["payload"]})
     assert len(dm.jobs) == 2
     dm.run(1)
-    assert dm.follow.call_count == 1
+    assert dm.follow.call_count == 2
     assert dm.graph.call_count == 3
     assert dm.award()["instagramDmState"] == "accepted"
+
+
+def test_profile_lookup_failure_does_not_block_claim_button(claim_dm):
+    dm = claim_dm
+    dm.follow.side_effect = instagram.InstagramTransientError()
+    dm.event(referral={"ref": dm.ref, "source": "SHORTLINKS", "type": "OPEN_THREAD"})
+    dm.run()
+    assert dm.graph.call_count == 1
+    assert dm.award()["state"] == "instagram_required"
+    assert dm.graph.call_args.kwargs["json_body"]["message"]["attachment"]["payload"]["buttons"][0]["title"] == "Recoger mi premio"
 
 
 @pytest.mark.parametrize("invalid", ["sender", "expired", "account", "purpose", "missing_mid"])
@@ -1010,7 +1021,7 @@ def test_claim_button_rejects_unbound_or_invalid_postbacks(claim_dm, invalid):
         postback.pop("mid")
     dm.event(sender="456" if invalid == "sender" else "123", postback=postback)
     assert len(dm.jobs) == 1
-    assert not dm.follow.called
+    assert dm.follow.call_count == 1
     assert dm.award()["state"] == "instagram_required"
 
 
