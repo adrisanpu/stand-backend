@@ -91,6 +91,15 @@ def test_enabled_only_join_and_persistence(web, gt, config):
     assert item["type"][gt]["raffleEligible"] is False
 
 
+@pytest.mark.parametrize("gt", WEB_TYPES)
+def test_async_raffle_registration_is_eligible(web, monkeypatch, gt):
+    meta, put, _, _ = web
+    meta["gameType"] = gt
+    monkeypatch.setenv("RAFFLE_ASYNC_ENABLED", "true")
+    assert assign_mod.enroll(assign_body({"email": VALUES["email"]}))["ok"] is True
+    assert put.call_args.args[2]["type"][gt]["raffleEligible"] is True
+
+
 @pytest.mark.parametrize("field", CONTACT_FIELDS)
 @pytest.mark.parametrize("bad,reason", [
     (None, "missing"), ("", "missing"), ("   ", "missing"),

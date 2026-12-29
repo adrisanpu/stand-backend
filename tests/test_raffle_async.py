@@ -107,6 +107,15 @@ def test_quiz_and_validation_filters_are_distinct(draw):
     assert raffle_async._eligible_base(game, player, True, "validated")
 
 
+def test_automatic_entry_still_requires_configured_raffle_form(draw):
+    _, game, player, *_ = draw
+    game["formConfig"] = {"quizMoment": "raffle"}
+    player["type"]["EMPAREJA2"].update(raffleEligible=True, quizCompleted=False)
+    assert not raffle_async._eligible_base(game, player, False)
+    player["type"]["EMPAREJA2"]["quizCompleted"] = True
+    assert raffle_async._eligible_base(game, player, False)
+
+
 def test_meta_failure_never_commits_partial_reservoir(draw, monkeypatch):
     dynamo, _, _, row, checkpoint, failed = draw
     monkeypatch.setattr(raffle_async, "_live_follow", MagicMock(side_effect=instagram.InstagramTransientError()))

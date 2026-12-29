@@ -367,7 +367,7 @@ def _handle_web_assign(event: dict) -> dict:
         t = base_item.get("type") or {}
         for blob in t.values():
             if isinstance(blob, dict):
-                blob["raffleEligible"] = False
+                blob["raffleEligible"] = os.environ.get("RAFFLE_ASYNC_ENABLED") == "true"
 
         outcome = _put_verified_player(verified_table, verified_record, base_item, max_players, now)
         if outcome == "collision":
