@@ -30,13 +30,7 @@ def enabled(game):
 
 
 def _requires_follow(game):
-    if (game.get("prizeNotification") or {}).get("instagram") is True:
-        return True
-    program = game.get("rewardProgram")
-    rules = program.get("rules") if isinstance(program, dict) else []
-    rules = [rule for rule in (rules if isinstance(rules, list) else [])
-             if isinstance(rule, dict) and rule.get("condition") == "raffle"]
-    return bool(rules and all(rule.get("requireInstagramFollow") is True for rule in rules))
+    return instagram.raffle_requires_follow(game)
 
 
 def _snapshot(game):

@@ -192,6 +192,9 @@ def _instagram_raffle_candidates(game, players, *, remaining_ms=None):
     for player in players:
         if not instagram.raffle_enrolled(game, player):
             continue
+        if not instagram.raffle_requires_follow(game):
+            eligible.append(player)
+            continue
         if remaining_ms is not None and remaining_ms() < 15000:
             raise instagram.InstagramTransientError("InstagramDrawTimeBudgetExceeded")
         result = instagram.verify_player_follow(dynamo_r, game, player, force_live=True)
@@ -330,12 +333,9 @@ def draw(event, context=None):
                 pool = _instagram_raffle_candidates(game, pool, remaining_ms=remaining_ms)
             except instagram.InstagramError:
                 return _resp(503, {"ok": False, "error": "InstagramVerificationUnavailable"})
-            program_rules = (game.get("rewardProgram") or {}).get("rules") or []
-            raffle_rules = [r for r in program_rules if isinstance(r, dict) and r.get("condition") == "raffle"]
             instagram_raffle = (game.get("raffleInstagramEnabledAt")
                                 and (game.get("prizeNotification") or {}).get("instagram"))
-            if (not instagram_raffle and raffle_rules
-                    and all(r.get("requireInstagramFollow") is True for r in raffle_rules)):
+            if not instagram_raffle and instagram.raffle_requires_follow(game):
                 verified_pool = []
                 try:
                     for candidate in pool:

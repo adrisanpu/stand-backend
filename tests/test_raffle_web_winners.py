@@ -111,6 +111,7 @@ def test_raffle_survey_filters_candidates_even_without_validated_filter(monkeypa
 
 def test_instagram_raffle_rechecks_opted_in_and_previously_verified_only(monkeypatch):
     game = {"raffleInstagramEnabledAt": "2026-12-29T12:00:00Z",
+            "prizeCatalog": {"raffle": {"instagramFollowRequired": True}},
             "instagram": {"igAccountId": "123", "enabled": True, "dmDeliveryEnabled": True},
             "prizeNotification": {"instagram": True}}
     def player(pid, **fields):
@@ -136,6 +137,7 @@ def test_instagram_raffle_rechecks_opted_in_and_previously_verified_only(monkeyp
 
 def test_instagram_raffle_fails_closed_when_follow_verification_is_unavailable(monkeypatch):
     game = {"raffleInstagramEnabledAt": "2026-12-29T12:00:00Z",
+            "prizeCatalog": {"raffle": {"instagramFollowRequired": True}},
             "instagram": {"igAccountId": "123"}, "prizeNotification": {"instagram": True}}
     player = {"playerId": 1, "instagram": {"igAccountId": "123", "igsid": "101",
               "verifiedAt": "2026-12-28T12:00:00Z"}}
@@ -150,6 +152,7 @@ def test_instagram_raffle_fails_closed_when_follow_verification_is_unavailable(m
 
 def test_instagram_raffle_aborts_when_time_budget_is_exhausted(monkeypatch):
     game = {"raffleInstagramEnabledAt": "2026-12-29T12:00:00Z",
+            "prizeCatalog": {"raffle": {"instagramFollowRequired": True}},
             "instagram": {"igAccountId": "123"}, "prizeNotification": {"instagram": True}}
     player = {"playerId": 1, "instagram": {"igAccountId": "123", "igsid": "101",
               "verifiedAt": "2026-12-28T12:00:00Z"}}

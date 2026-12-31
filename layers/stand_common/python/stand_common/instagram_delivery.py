@@ -87,17 +87,21 @@ def _notify_error(dynamo, job: dict, reason: str) -> None:
 
 
 def _send_prompt(dynamo, game, job, *, claim=False):
+    if not _claim_chat_message(dynamo, job, "claimPromptAttempted" if claim else "followPromptAttempted"):
+        return
     prompt = secrets.token_urlsafe(24)
     instagram._verification_table(dynamo).put_item(Item={
         "id": "ig_prompt#" + prompt, "ref": job["ref"], "igsid": job["igsid"],
         "igAccountId": job["igAccountId"], "awardIds": job["awardIds"], "expiresAt": job["expiresAt"],
         "action": "claim" if claim else "follow",
     })
-    if claim and not _claim_chat_message(dynamo, job, "claimPromptAttempted"):
-        return
     text = ("Respuesta automática · Pulsa «Recoger mi premio» para comprobarlo y recibirlo aquí."
             if claim else "Respuesta automática · Premio reservado. "
             f"Sigue a @{game['instagram']['username']} y pulsa «Ya sigo».")
+    if job.get("help"):
+        text = ("Respuesta automática · Tu premio está reservado. Pulsa «Recoger mi premio» y te llegará aquí. "
+                f"Si te lo pide, sigue a @{game['instagram']['username']} y pulsa «Ya sigo». "
+                "¿Problemas? Avisa al equipo del evento.")
     instagram.send_message(dynamo, game, job["igsid"], {
         "attachment": {"type": "template", "payload": {
             "template_type": "button",
@@ -267,7 +271,27 @@ def _process(dynamo, job, wallet_resolver):
             return "prompt_failed"
         _refresh_username(dynamo, game, player, job)
         return "prompted"
-    check = stack_prizes.release_instagram_awards(dynamo, game, player, dm_job=job)
+    stack_prizes.release_instagram_awards(dynamo, game, player, dm_job=job, follow_required=False)
+    waiting = False
+
+    def send_released():
+        nonlocal waiting
+        for award_id in job["awardIds"]:
+            award = stack_prizes.table(dynamo).get_item(
+                Key={"gameId": job["gameId"], "id": award_id}, ConsistentRead=True,
+            ).get("Item", {})
+            if award.get("instagramDmJob") != job["id"]:
+                continue
+            if (award.get("prize") or {}).get("source") == "kivly":
+                if award.get("state") == "confirmed":
+                    _send_wallet(dynamo, game, player, job, award, wallet_resolver)
+                elif award.get("state") in ("queued", "sending"):
+                    waiting = True
+            else:
+                _send_qr(dynamo, game, job, award_id)
+
+    send_released()
+    check = stack_prizes.release_instagram_awards(dynamo, game, player, dm_job=job, follow_required=True)
     if check and not check["eligible"]:
         if check["status"] == "not_following":
             try:
@@ -279,22 +303,9 @@ def _process(dynamo, job, wallet_resolver):
                 return "prompt_failed"
         else:
             _notify_error(dynamo, job, check["status"])
-        return check["status"]
+        return "waiting" if waiting else check["status"]
     # A retry can resume after release, without granting or reserving another unit.
-    waiting = False
-    for award_id in job["awardIds"]:
-        award = stack_prizes.table(dynamo).get_item(
-            Key={"gameId": job["gameId"], "id": award_id}, ConsistentRead=True,
-        ).get("Item", {})
-        if award.get("instagramDmJob") != job["id"]:
-            continue
-        if (award.get("prize") or {}).get("source") == "kivly":
-            if award.get("state") == "confirmed":
-                _send_wallet(dynamo, game, player, job, award, wallet_resolver)
-            elif award.get("state") in ("queued", "sending"):
-                waiting = True
-        else:
-            _send_qr(dynamo, game, job, award_id)
+    send_released()
     return "waiting" if waiting else "processed"
 
 
@@ -352,7 +363,7 @@ def _raffle_prompt(dynamo, game, job, *, following=False):
         "igAccountId": job["igAccountId"], "expiresAt": job["expiresAt"], "action": "raffle",
     })
     text = (f"Respuesta automática · Sigue a @{game['instagram']['username']} y pulsa «Ya sigo»."
-            if following else "Respuesta automática · Pulsa «Participar sorteo» para comprobar tu seguimiento.")
+            if following else "Respuesta automática · Pulsa «Participar sorteo» para inscribirte.")
     _raffle_message(dynamo, game, job, "follow" if following else "prompt", {
         "attachment": {"type": "template", "payload": {
             "template_type": "button", "text": text,
@@ -397,7 +408,8 @@ def _process_raffle(dynamo, job):
         ExpressionAttributeValues={":next": next_ig, ":previous": linked},
     )
     player["instagram"] = next_ig
-    result = instagram.verify_player_follow(dynamo, game, player, force_live=True)
+    result = (instagram.verify_player_follow(dynamo, game, player, force_live=True)
+              if instagram.raffle_requires_follow(game) else {"eligible": True})
     if not result.get("eligible"):
         if result.get("status") == "not_following":
             _raffle_prompt(dynamo, game, job, following=True)
@@ -417,7 +429,9 @@ def _process_raffle(dynamo, job):
         },
     )
     _raffle_message(dynamo, game, job, "joined", {
-        "text": "Respuesta automática · Seguimiento verificado. Estás inscrito en el sorteo, sujeto a las condiciones del evento.",
+        "text": ("Respuesta automática · Seguimiento verificado. Estás inscrito en el sorteo, sujeto a las condiciones del evento."
+                 if instagram.raffle_requires_follow(game)
+                 else "Respuesta automática · Estás inscrito en el sorteo, sujeto a las condiciones del evento."),
     })
     return "joined"
 

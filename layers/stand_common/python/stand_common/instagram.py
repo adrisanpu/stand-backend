@@ -664,6 +664,18 @@ def raffle_enabled(game):
                 and (game.get("instagram") or {}).get("enabled"))
 
 
+def raffle_requires_follow(game):
+    program = game.get("rewardProgram")
+    rules = program.get("rules") if isinstance(program, dict) else None
+    if isinstance(rules, list):
+        raffle_rules = [rule for rule in rules if isinstance(rule, dict) and rule.get("condition") == "raffle"]
+        if raffle_rules:
+            return any(rule.get("instagramFollowRequired") is True for rule in raffle_rules)
+    catalog = game.get("prizeCatalog")
+    raffle = catalog.get("raffle") if isinstance(catalog, dict) else None
+    return isinstance(raffle, dict) and raffle.get("instagramFollowRequired") is True
+
+
 def raffle_enrolled(game, player):
     """Determine enrollment only; live following and other event rules still apply."""
     activated = _parse_iso(game.get("raffleInstagramEnabledAt"))
@@ -1254,7 +1266,12 @@ def _messaging_events(payload: dict) -> list[dict]:
                 raffle = value == "stand_raffle" or raffle_prompt or str(message.get("text") or "").strip().upper() == "SORTEO"
                 mid = message.get("mid") or postback.get("mid")
                 timestamp = _as_int(item.get("timestamp"))
-                if (ref or keyword or retry or claim or raffle) and timestamp and -30000 <= time.time() * 1000 - timestamp < 600000:
+                recent = bool(timestamp) and -30000 <= time.time() * 1000 - timestamp < 600000
+                # Anything else a player types gets a short guide (throttled when processed).
+                if (buttons and recent and not ref and value is None and message and not message.get("is_deleted")
+                        and not (keyword or raffle) and isinstance(mid, str) and mid):
+                    ev.update(timestamp=timestamp, mid=mid, help=True)
+                if (ref or keyword or retry or claim or raffle) and recent:
                     ev["timestamp"] = timestamp
                     if (keyword or retry or claim or raffle) and isinstance(mid, str) and mid:
                         ev["mid"] = mid
@@ -1278,6 +1295,9 @@ def _match_chat(table, ev):
     """Instagram may send OPEN_THREAD separately, even after the message."""
     if "timestamp" not in ev:
         return ev
+    if ev.get("help"):
+        chat = table.get_item(Key={"id": f"ig_chat#{ev['entryId']}#{ev['igsid']}"}, ConsistentRead=True).get("Item")
+        return {**ev, "ref": chat["ref"]} if chat and chat.get("ref") else None
     if "retry" in ev or "claimPrompt" in ev or "rafflePrompt" in ev:
         token = ev.get("retry") if "retry" in ev else ev.get("claimPrompt", ev.get("rafflePrompt"))
         if not _STATE_RE.fullmatch(token):
@@ -1322,6 +1342,22 @@ def _match_chat(table, ev):
     return ev if ev["ref"] and not ev.get("mid") else None
 
 
+def _claim_help(table, ev) -> bool:
+    """At most one automatic guide per chat and day."""
+    try:
+        table.update_item(
+            Key={"id": f"ig_chat#{ev['entryId']}#{ev['igsid']}"}, UpdateExpression="SET #at = :at",
+            ConditionExpression="attribute_not_exists(#at) OR #at <= :cutoff",
+            ExpressionAttributeNames={"#at": "helpAt"},
+            ExpressionAttributeValues={":at": ev["timestamp"], ":cutoff": ev["timestamp"] - CHAT_WINDOW_SECONDS * 1000},
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+            raise
+        return False
+    return True
+
+
 def _queue_claim(dynamo, ev, game_id, player_id, awards, *, prompt=False):
     from stand_common import rewards as stack_prizes
     identity = (f"{ev['entryId']}:{ev['igsid']}:{ev['ref']}:{ev['timestamp']}" if prompt
@@ -1333,6 +1369,7 @@ def _queue_claim(dynamo, ev, game_id, player_id, awards, *, prompt=False):
         "awardIds": awards, "expiresAt": ev["timestamp"] // 1000 + 24 * 3600,
         "work": "instagram_claim", "dueAt": 0, "attempts": 0, "createdAt": _iso_now(),
         **({"action": "prompt"} if prompt else {}),
+        **({"help": True} if ev.get("help") else {}),
     }
     try:
         stack_prizes.task_table(dynamo).put_item(Item=job, ConditionExpression="attribute_not_exists(id)")
@@ -1430,6 +1467,12 @@ def process_webhook_payload(dynamo, payload: dict) -> dict:
             # A mixed allocation can still link its Kivly award through the web path.
             if not dm_awards and not any(not stack_prizes.award_uses_instagram_dm(game, row) for row in pending):
                 continue
+        if ev.get("help"):
+            if (dm_awards and claim_buttons_enabled(game) and p_ig.get("igsid") == ev["igsid"]
+                    and _claim_help(vtable, ev)):
+                matched += 1
+                _queue_claim(dynamo, ev, game_id, player_id, dm_awards, prompt=True)
+            continue
         if not dm_awards and (not event.get("ref") or ev.get("retry") or ev.get("claimPrompt")):
             continue
         if (dm_enabled(game) and p_ig.get("igsid") and p_ig["igsid"] != ev["igsid"]

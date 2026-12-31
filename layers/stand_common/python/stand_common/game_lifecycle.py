@@ -273,6 +273,7 @@ def issue_native_award(dynamo, meta, player, slot, _attempt=0):
         "playerId": int(player["playerId"]), "ruleId": "native_" + slot,
         "condition": slot, "ownerUserId": meta["ownerUserId"], "createdAt": _iso_now(),
         "deliveryChannels": prizes.notification_channels(meta),
+        "instagramFollowRequired": prize.get("instagramFollowRequired") is True,
         "prize": {**prize, "id": identity, "source": "stand"},
         "state": "delivered" if blob.get(delivered_attr) else "available",
     }
@@ -368,6 +369,7 @@ def settle_native(dynamo, meta):
                 "playerId": int(player["playerId"]), "ruleId": "native_" + slot,
                 "condition": slot, "ownerUserId": meta["ownerUserId"], "createdAt": _iso_now(),
                 "deliveryChannels": prizes.notification_channels(meta),
+                "instagramFollowRequired": prize.get("instagramFollowRequired") is True,
                 "prize": {**prize, "id": identity, "source": "stand"},
                 "state": "delivered" if blob.get(delivered_attr) else "available",
             }

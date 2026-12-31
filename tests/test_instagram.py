@@ -257,6 +257,7 @@ def _seed_connected_game(dynamo, sm, *, game_id="GAME01", owner="owner-1", ig_id
                 "id": "r-ig",
                 "condition": "completed",
                 "requireInstagramFollow": True,
+                "instagramFollowRequired": True,
                 "groups": [{"allocations": [{"prizeId": "p1", "quantity": 1}]}],
             }],
             "storefrontUrl": "",
@@ -568,7 +569,7 @@ def test_global_instagram_delivery_requires_follow(env):
     assert "work" not in row
 
 
-def test_legacy_rule_follow_condition_is_not_overridden_by_prize_channel(env):
+def test_legacy_rule_follow_condition_defaults_to_disabled(env):
     dynamo, sm = env
     game = _seed_connected_game(dynamo, sm)
     rule = {"id": "rule", "condition": "completed", "requireInstagramFollow": True}
@@ -576,7 +577,71 @@ def test_legacy_rule_follow_condition_is_not_overridden_by_prize_channel(env):
     allocation = {"prizeId": "p1", "quantity": 1, "deliveryChannel": "web"}
     row = stack_prizes.award_units(game, {"gameId": "GAME01", "playerId": 11},
                                    rule, prize, 1, "claim-job", allocation)[0]
-    assert row["state"] == "instagram_required"
+    assert row["state"] == "available"
+
+
+def test_instagram_delivery_without_follow_releases_on_claim(claim_dm):
+    dm = claim_dm
+    award = dm.award()
+    award["instagramFollowRequired"] = False
+    stack_prizes.table(dm.db).put_item(Item=award)
+    dm.follow.side_effect = instagram.InstagramTransientError()
+    dm.event(postback={"mid": "claim-without-follow", "payload": "stand_claim", "referral": {"ref": dm.ref}})
+    dm.run()
+    assert dm.award()["instagramDmState"] == "accepted"
+    assert dm.follow.call_count == 0
+
+
+def test_existing_reserved_award_keeps_follow_requirement(claim_dm):
+    dm = claim_dm
+    award = dm.award()
+    award.pop("instagramFollowRequired")
+    stack_prizes.table(dm.db).put_item(Item=award)
+    dm.follow.return_value = {"username": "fan", "isFollowing": False}
+    dm.event(postback={"mid": "legacy-follow", "payload": "stand_claim", "referral": {"ref": dm.ref}})
+    dm.run()
+    assert dm.award()["state"] == "instagram_required"
+
+
+def test_mixed_awards_deliver_optional_and_keep_required_reserved(claim_dm):
+    dm = claim_dm
+    required = dm.award()
+    required["instagramFollowRequired"] = True
+    stack_prizes.table(dm.db).put_item(Item=required)
+    optional = stack_prizes.award_units(
+        dm.game, dm.player(), {"id": "optional", "condition": "completed"},
+        {"id": "p2", "source": "stand", "name": "Segundo", "stockTotal": 10}, 1, "other",
+    )[0]
+    stack_prizes.transact(dm.db, [stack_prizes.put(optional)])
+    dm.follow.return_value = {"username": "fan", "isFollowing": False}
+    dm.event(postback={"mid": "mixed", "payload": "stand_claim", "referral": {"ref": dm.ref}})
+    dm.run()
+    delivered = stack_prizes.table(dm.db).get_item(
+        Key={"gameId": dm.game["gameId"], "id": optional["id"]},
+    )["Item"]
+    assert delivered["instagramDmState"] == "accepted"
+    assert dm.award()["state"] == "instagram_required"
+
+
+def test_mixed_awards_do_not_repeat_follow_prompt_while_kivly_is_pending(claim_dm):
+    from stand_common import instagram_delivery
+
+    dm = claim_dm
+    optional = stack_prizes.award_units(
+        dm.game, {**dm.player(), "kivly": {"membership": {"locationId": "loc", "customerId": "customer"}}},
+        {"id": "optional", "condition": "completed"},
+        {"id": "p2", "source": "kivly", "name": "Segundo", "stockTotal": 10, "locationId": "loc"}, 1, "other",
+    )[0]
+    stack_prizes.transact(dm.db, [stack_prizes.put(optional)])
+    dm.follow.return_value = {"username": "fan", "isFollowing": False}
+    dm.event(postback={"mid": "mixed-kivly", "payload": "stand_claim", "referral": {"ref": dm.ref}})
+    job = dm.jobs[0]
+    assert instagram_delivery._process(dm.db, job, lambda *_: "wallet") == "waiting"
+    sent = dm.graph.call_count
+    assert sent > 0
+    assert instagram_delivery._process(dm.db, job, lambda *_: "wallet") == "waiting"
+    assert dm.graph.call_count == sent
+    assert dm.award()["state"] == "instagram_required"
 
 
 def test_event_recognizes_native_and_per_prize_instagram():
@@ -684,6 +749,19 @@ def test_validate_program_backward_compat_and_require_instagram_follow():
     with pytest.raises(stack_prizes.PrizeError) as exc:
         stack_prizes.validate_program(bad, meta, None, [], False, [])
     assert exc.value.code == "InvalidStackPrizeRule"
+
+
+def test_validate_program_rejects_multiple_raffle_rules():
+    rule = {"condition": "raffle", "groups": [{"allocations": [{"prizeId": "p1", "quantity": 1}]}]}
+    program = {
+        "version": 3,
+        "catalog": [{"id": "p1", "source": "stand", "name": "Premio", "stockTotal": 5}],
+        "rules": [{**rule, "id": "r1"}, {**rule, "id": "r2"}],
+        "storefrontUrl": "",
+    }
+    with pytest.raises(stack_prizes.PrizeError) as exc:
+        stack_prizes.validate_program(program, {"gameType": "STACK"}, None, [], True, [])
+    assert exc.value.code == "MultipleRaffleRules"
 
 
 def test_event_analytics_separates_account_growth_and_verified_participants_and_handles_missing(env, monkeypatch):
@@ -814,6 +892,11 @@ def dm(env, monkeypatch, request):
     ref = parse_qs(urlparse(link).query)["ref"][0]
     program = game["rewardProgram"]
     award = stack_prizes.award_units(game, player, program["rules"][0], program["catalog"][0], 1, "test")[0]
+    if game["gameType"] != "BASKET":
+        game["rewardProgram"]["rules"].append({
+            "id": "raffle-test", "condition": "raffle", "instagramFollowRequired": True,
+            "groups": [{"allocations": [{"prizeId": "p1", "quantity": 1}]}],
+        })
     table = stack_prizes.table(dynamo)
     stack_prizes.transact(dynamo, [stack_prizes.put(award)])
     jobs = []
@@ -945,6 +1028,19 @@ def test_raffle_follow_retry_enrolls_only_after_following(dm):
     assert dm.award()["state"] == "instagram_required"
 
 
+def test_raffle_without_follow_enrolls_without_checking(dm):
+    dm.game["raffleInstagramEnabledAt"] = "2026-12-29T12:00:00Z"
+    dm.game["rewardProgram"]["rules"][-1]["instagramFollowRequired"] = False
+    dm.db.Table("games").put_item(Item=dm.game)
+    link = instagram.create_participant_link(dm.db, dm.game, dm.player(), purpose="raffle")["chatUrl"]
+    raffle_ref = parse_qs(urlparse(link).query)["ref"][0]
+    dm.follow.side_effect = instagram.InstagramTransientError()
+    dm.event(postback={"mid": "raffle-no-follow", "payload": "stand_raffle", "referral": {"ref": raffle_ref}})
+    dm.run()
+    assert dm.player()["raffleEnrollment"]["igsid"] == "123"
+    assert dm.follow.call_count == 0
+
+
 @pytest.mark.parametrize("following", [False, True])
 def test_icebreaker_claims_prize_without_typing_keyword(claim_dm, following):
     dm = claim_dm
@@ -1035,6 +1131,24 @@ def test_claim_button_rejects_unbound_or_invalid_postbacks(claim_dm, invalid):
     assert len(dm.jobs) == 1
     assert dm.follow.call_count == 1
     assert dm.award()["state"] == "instagram_required"
+
+
+def test_unrecognised_message_from_linked_player_gets_one_guide_per_day(claim_dm):
+    dm = claim_dm
+    dm.event(message={"text": "no entiendo nada", "mid": "early"})
+    assert not dm.jobs
+    dm.event(referral={"ref": dm.ref, "source": "SHORTLINKS", "type": "OPEN_THREAD"})
+    dm.run()
+    dm.event(at=1, message={"text": "¿cómo lo recojo?", "mid": "lost"})
+    dm.event(at=2, message={"text": "hola??", "mid": "lost-again"})
+    assert len(dm.jobs) == 2
+    dm.run(1)
+    payload = dm.graph.call_args.kwargs["json_body"]["message"]["attachment"]["payload"]
+    assert "Avisa al equipo" in payload["text"]
+    assert payload["buttons"][0]["title"] == "Recoger mi premio"
+    assert dm.award()["state"] == "instagram_required"
+    dm.event(at=3, sender="456", message={"text": "hola", "mid": "stranger"})
+    assert len(dm.jobs) == 2
 
 
 def test_claim_buttons_are_opt_in_and_ignore_unrelated_chat(claim_dm, monkeypatch):

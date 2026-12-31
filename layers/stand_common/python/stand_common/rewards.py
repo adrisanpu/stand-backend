@@ -473,9 +473,11 @@ def validate_program(raw, meta, conn, rewards, raffles_enabled, shared_catalog=N
                 or not ID.fullmatch(rule["id"]) or rule["id"] in rule_ids
                 or not isinstance(rule.get("condition"), str) or rule["condition"] not in allowed_conditions
                 or set(rule) - {"id", "condition", "topX", "groups", "scoreOperator",
-                                "scoreValue", "scoreMaxValue", "requireInstagramFollow"}):
+                                "scoreValue", "scoreMaxValue", "requireInstagramFollow", "instagramFollowRequired"}):
             raise PrizeError("InvalidStackPrizeRule", 400)
         if "requireInstagramFollow" in rule and type(rule["requireInstagramFollow"]) is not bool:
+            raise PrizeError("InvalidStackPrizeRule", 400)
+        if "instagramFollowRequired" in rule and type(rule["instagramFollowRequired"]) is not bool:
             raise PrizeError("InvalidStackPrizeRule", 400)
         rule_ids.add(rule["id"])
         groups = rule.get("groups")
@@ -498,6 +500,8 @@ def validate_program(raw, meta, conn, rewards, raffles_enabled, shared_catalog=N
         value = {"id": rule["id"], "condition": rule["condition"], "groups": groups}
         if rule.get("requireInstagramFollow") is True:
             value["requireInstagramFollow"] = True
+        if rule.get("instagramFollowRequired") is True:
+            value["instagramFollowRequired"] = True
         if rule["condition"].startswith("top_"):
             top = rule.get("topX")
             if type(top) is not int or not 1 <= top <= 100:
@@ -525,6 +529,8 @@ def validate_program(raw, meta, conn, rewards, raffles_enabled, shared_catalog=N
         if old and old != value:
             raise PrizeError("StackRuleIdentityChanged", 400)
         result["rules"].append(value)
+    if sum(rule["condition"] == "raffle" for rule in result["rules"]) > 1:
+        raise PrizeError("MultipleRaffleRules", 400)
     return result
 
 
@@ -596,7 +602,7 @@ def promotional_rules(meta):
                 **({"topX": rule["topX"]} if "topX" in rule else {}),
                 **({key: rule[key] for key in ("scoreOperator", "scoreValue", "scoreMaxValue")
                     if key in rule}),
-                **({"requireInstagramFollow": True} if rule.get("requireInstagramFollow") is True else {}),
+                **({"requireInstagramFollow": True} if rule.get("instagramFollowRequired") is True else {}),
                 "names": [p["name"] for p in configured],
                 "prizes": [
                     {
@@ -732,6 +738,7 @@ def award_units(meta, player, rule, prize, quantity, job_id=None, allocation=Non
                "condition": rule["condition"], "prize": prize, "createdAt": _iso_now(),
                "ownerUserId": meta["ownerUserId"], "deliveryChannels": notification_channels(meta),
                "state": "available" if prize["source"] == "stand" else "queued"}
+        row["instagramFollowRequired"] = rule.get("instagramFollowRequired") is True
         if job_id:
             row["grantJobId"] = job_id
         legacy_blob = get_game_type_blob(player, meta.get("gameType", "STACK"))
@@ -753,7 +760,7 @@ def award_units(meta, player, rule, prize, quantity, job_id=None, allocation=Non
             row["emailState"] = "pending"
             row["work"] = "pending"
             row["dueAt"] = 0
-        if notification_channels(meta).get("instagram") or rule.get("requireInstagramFollow") is True:
+        if notification_channels(meta).get("instagram") or rule.get("instagramFollowRequired") is True:
             reserve_for_instagram(row)
         rows.append(row)
     return rows
@@ -1111,9 +1118,14 @@ def award_available_on_web(meta, row):
     return state in ("failed", "uncertain") or (bool(state) and not channels.get("instagram"))
 
 
-def release_instagram_awards(dynamo, meta, player, *, dm_job=None, technical_failure=False):
-    """Release reserved awards only after server-side follow verification."""
+def release_instagram_awards(dynamo, meta, player, *, dm_job=None, technical_failure=False,
+                             follow_required=None):
+    """Release reserved awards, verifying following only when required."""
     from stand_common import instagram
+    if follow_required is None and not technical_failure:
+        optional = release_instagram_awards(dynamo, meta, player, dm_job=dm_job, follow_required=False)
+        required = release_instagram_awards(dynamo, meta, player, dm_job=dm_job, follow_required=True)
+        return required or optional
     if any(meta.get(key) for key in ("archivedAt", "deletionStartedAt", "deletedAt")):
         raise PrizeError("GameNotFound", 404)
     if technical_failure and dm_job is None:
@@ -1122,10 +1134,13 @@ def release_instagram_awards(dynamo, meta, player, *, dm_job=None, technical_fai
                if row.get("id", "").startswith("award_") and row.get("playerId") == player["playerId"]
                and row.get("state") == "instagram_required"
                and award_uses_instagram_dm(meta, row) == (dm_job is not None)
-               and (dm_job is None or row["id"] in dm_job["awardIds"])]
+               and (dm_job is None or row["id"] in dm_job["awardIds"])
+               and (follow_required is None or (row.get("instagramFollowRequired", True) is True) == follow_required)]
     if not pending:
         return None
-    check = ({"eligible": True, "status": "dm_failed"} if technical_failure
+    needs_check = any(row.get("instagramFollowRequired", True) is True for row in pending)
+    check = ({"eligible": True, "status": "dm_failed" if technical_failure else "not_required"}
+             if technical_failure or not needs_check
              else instagram.verify_player_follow(dynamo, meta, player, force_live=True))
     if not check["eligible"]:
         return check
@@ -1183,6 +1198,7 @@ def public_awards(dynamo, meta, player, issue_token):
                        "imageUrl": image_url(prize, meta),
                        **prize_visuals.present(prize, meta.get("ownerUserId")),
                        "condition": row["condition"], "state": row["state"],
+                       "instagramFollowRequired": row.get("instagramFollowRequired", True) is True,
                        **({"instagramDmState": row["instagramDmState"]} if row.get("instagramDmState") else {}),
                        "deliveryChannels": channels,
                        "deliveryChannel": "wallet",

@@ -189,6 +189,7 @@ def _player_response(meta: dict, player: dict, game_id: str, player_id: int, tok
         payload["nativePrizes"] = [{
             "id": row["id"], "name": row["prize"]["name"], "condition": row["condition"],
             "source": "stand", "state": row["state"],
+            "instagramFollowRequired": row.get("instagramFollowRequired", True) is True,
             "deliveryChannels": stack_prizes.award_notification_channels(meta, row),
             **({"instagramDmState": row["instagramDmState"]} if row.get("instagramDmState") else {}),
             "emailState": stack_prizes.email_delivery_state(row),

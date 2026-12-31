@@ -76,7 +76,8 @@ def validate_prize_catalog(catalog, game_type: str, raffles_enabled: bool,
     for slot, prize in catalog.items():
         if not isinstance(prize, dict):
             raise ValueError(f"prizeCatalog.{slot} must be an object.")
-        allowed_fields = {"name", "limit", "imageKey", "sharedPrizeId", "modelId", "deliveryChannel"}
+        allowed_fields = {"name", "limit", "imageKey", "sharedPrizeId", "modelId", "deliveryChannel",
+                          "instagramFollowRequired"}
         if slot == "ranking":
             allowed_fields.add("topX")
         if set(prize) - allowed_fields:
@@ -98,6 +99,9 @@ def validate_prize_catalog(catalog, game_type: str, raffles_enabled: bool,
         if limit is not None and (type(limit) is not int or limit < 0):
             raise ValueError(f"prizeCatalog.{slot}.limit must be a non-negative integer or null.")
         existing_prize = existing_catalog.get(slot) or {}
+        follow_required = prize.get("instagramFollowRequired", False)
+        if type(follow_required) is not bool:
+            raise ValueError(f"prizeCatalog.{slot}.instagramFollowRequired must be a boolean.")
         delivery_channel = prize.get("deliveryChannel", existing_prize.get("deliveryChannel"))
         if delivery_channel is not None and delivery_channel not in ("web", "instagram"):
             raise ValueError(f"prizeCatalog.{slot}.deliveryChannel must be web or instagram.")
@@ -117,6 +121,8 @@ def validate_prize_catalog(catalog, game_type: str, raffles_enabled: bool,
         if image_key is not None and shared_prize is None and not (key_is_committed or key_is_staged):
             raise ValueError(f"prizeCatalog.{slot}.imageKey is not a valid uploaded image for this game.")
         normalized_prize = {"name": name, "limit": limit, "imageKey": image_key, **visual}
+        if follow_required:
+            normalized_prize["instagramFollowRequired"] = True
         if delivery_channel is not None:
             normalized_prize["deliveryChannel"] = delivery_channel
         if shared_prize:
@@ -140,6 +146,8 @@ def validate_prize_catalog(catalog, game_type: str, raffles_enabled: bool,
             }
             if previous.get("deliveryChannel") is not None:
                 previous_prize["deliveryChannel"] = previous["deliveryChannel"]
+            if previous.get("instagramFollowRequired") is True:
+                previous_prize["instagramFollowRequired"] = True
             previous_prize.update(prize_visuals.snapshot(previous))
             if previous.get("sharedPrizeId") is not None:
                 previous_prize["sharedPrizeId"] = previous["sharedPrizeId"]

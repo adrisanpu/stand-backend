@@ -175,7 +175,12 @@ def get_game_info(event):
             payload["raffleEntry"] = {
                 "mode": "instagram" if is_instagram else "automatic",
                 "prizeName": raffle_prize.get("name"),
+                "followRequired": instagram.raffle_requires_follow(item),
             }
+            if instagram.raffle_requires_follow(item):
+                ig_promo = instagram.public_game_instagram(item)
+                if ig_promo:
+                    payload["instagram"] = ig_promo
     if game_type in RANKING_GAMES:
         standings = _ranking(game_id, game_type, 10, item)
         payload["ranking"] = standings["results"]

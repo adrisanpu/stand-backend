@@ -74,6 +74,17 @@ def test_prize_catalog_slot_matrix_and_optional_catalog_compatibility():
     }
 
 
+def test_native_follow_requirement_survives_validation_and_serialization():
+    raw = {"raffle": {"name": "Premio", "limit": 1, "instagramFollowRequired": True}}
+    catalog = validate_prize_catalog(raw, "EMPAREJA2", True, "owner", "ABC123")
+    assert catalog["raffle"]["instagramFollowRequired"] is True
+    assert serialize_prize_catalog(catalog, "owner", "ABC123", "", lambda **_: None)["raffle"]["instagramFollowRequired"] is True
+    assert validate_prize_catalog(raw, "EMPAREJA2", False, "owner", "ABC123", existing_catalog=catalog) == catalog
+    with pytest.raises(ValueError, match="instagramFollowRequired"):
+        validate_prize_catalog({"raffle": {**raw["raffle"], "instagramFollowRequired": "yes"}},
+                               "EMPAREJA2", True, "owner", "ABC123")
+
+
 @pytest.mark.parametrize("catalog,game_type,raffle,match", [
     ({"ranking": {"name": "Prize", "limit": 1}}, "EMPAREJA2", False, "not supported"),
     ({"raffle": {"name": "Prize", "limit": 1}}, "T1MER", False, "not supported"),

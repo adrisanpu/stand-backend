@@ -113,6 +113,7 @@ def _build_award_row(meta: dict, player: dict, panel: dict, shared_prize: dict, 
         "createdAt": created_at,
         "ownerUserId": meta["ownerUserId"],
         "deliveryChannels": stack_prizes.notification_channels(meta),
+        "instagramFollowRequired": False,
         "state": "available",
     }
     if stack_prizes.notification_channels(meta)["email"]:
