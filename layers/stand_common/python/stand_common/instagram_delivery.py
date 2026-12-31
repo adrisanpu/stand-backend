@@ -12,22 +12,22 @@ from stand_common.utils import issue_prize_token, log
 
 
 _ERROR_MESSAGES = {
-    "form_pending": ("Completa el formulario pendiente en la página del juego y vuelve a enviar PREMIO. "
-                     "Tu premio sigue reservado."),
-    "no_consent": ("Instagram no nos deja comprobar el seguimiento. Tu premio sigue reservado. "
-                   "Reabre el chat desde la página del juego y envía PREMIO. Si continúa, avisa al equipo."),
-    "conflict": ("Esta cuenta de Instagram ya está vinculada a otro participante. "
+    "form_pending": ("📝 Te falta completar el formulario en la página del juego. Cuando lo tengas, "
+                     "vuelve a abrir el chat desde allí. ¡Tu premio sigue reservado! 🎁"),
+    "no_consent": ("🙈 Instagram no nos deja comprobar si nos sigues. Tranqui, tu premio sigue reservado: "
+                   "vuelve a abrir el chat desde la página del juego. Si continúa, avisa al equipo."),
+    "conflict": ("🙈 Esta cuenta de Instagram ya está vinculada a otro participante. "
                  "Abre tu enlace de premio con la cuenta correcta o avisa al equipo."),
-    "account_disconnected": ("No podemos comprobar Instagram ahora mismo. "
-                             "Tu premio sigue reservado. Avisa al equipo del evento."),
-    "verification_failed": ("No hemos podido verificar tu cuenta. Reabre el chat desde la página del juego "
-                            "y envía PREMIO. Si continúa, avisa al equipo."),
-    "retrying": ("No hemos podido completar la solicitud. Estamos reintentando automáticamente. "
-                 "Si no recibes el premio, avisa al equipo."),
-    "preparation_failed": ("No hemos podido preparar tu premio. No se ha marcado como recogido. "
-                           "Consulta al equipo del evento para recibir ayuda."),
-    "delivery_failed": ("No hemos podido confirmar el envío del premio. Si no lo ves en el chat, "
-                        "revisa tu premio en la página del juego o consulta al equipo."),
+    "account_disconnected": ("😅 Ahora mismo no podemos comprobar Instagram. "
+                             "Tu premio sigue reservado 🎁 Avisa al equipo del evento."),
+    "verification_failed": ("😅 No hemos podido verificar tu cuenta. Vuelve a abrir el chat desde la página "
+                            "del juego. Si continúa, avisa al equipo."),
+    "retrying": ("⏳ Se nos ha atascado un momento, pero ya estamos reintentando. "
+                 "Si tu premio no llega, avisa al equipo."),
+    "preparation_failed": ("😓 No hemos podido preparar tu premio. Tranqui, no se ha marcado como recogido: "
+                           "el equipo del evento te ayuda."),
+    "delivery_failed": ("📭 No hemos podido confirmar el envío del premio. Si no lo ves en el chat, "
+                        "míralo en la página del juego o pregunta al equipo."),
 }
 
 
@@ -76,7 +76,7 @@ def _notify_error(dynamo, job: dict, reason: str) -> None:
         if not _claim_chat_message(dynamo, job, "chatNotice_" + reason):
             return
         instagram.send_message(dynamo, game, job["igsid"], {
-            "text": "Respuesta automática · " + _ERROR_MESSAGES[reason],
+            "text": _ERROR_MESSAGES[reason],
         })
     except (instagram.InstagramError, BotoCoreError, ClientError) as exc:
         if isinstance(exc, ClientError) and exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
@@ -95,13 +95,13 @@ def _send_prompt(dynamo, game, job, *, claim=False):
         "igAccountId": job["igAccountId"], "awardIds": job["awardIds"], "expiresAt": job["expiresAt"],
         "action": "claim" if claim else "follow",
     })
-    text = ("Respuesta automática · Pulsa «Recoger mi premio» para comprobarlo y recibirlo aquí."
-            if claim else "Respuesta automática · Premio reservado. "
-            f"Sigue a @{game['instagram']['username']} y pulsa «Ya sigo».")
+    text = ("🎁 ¡Tienes un premio esperándote! Pulsa «Recoger mi premio» y te llegará aquí al momento 🚀"
+            if claim else "🎁 ¡Tu premio está reservado! Solo falta un paso: "
+            f"sigue a @{game['instagram']['username']} y pulsa «Ya sigo» 😉")
     if job.get("help"):
-        text = ("Respuesta automática · Tu premio está reservado. Pulsa «Recoger mi premio» y te llegará aquí. "
-                f"Si te lo pide, sigue a @{game['instagram']['username']} y pulsa «Ya sigo». "
-                "¿Problemas? Avisa al equipo del evento.")
+        text = ("👋 ¡Aquí estamos! Tu premio sigue reservado 🎁 Pulsa «Recoger mi premio» y te llegará aquí. "
+                f"Si te lo pide, sigue a @{game['instagram']['username']} y pulsa «Ya sigo» 😉 "
+                "¿Algún lío? El equipo del evento te echa una mano 🙌")
     instagram.send_message(dynamo, game, job["igsid"], {
         "attachment": {"type": "template", "payload": {
             "template_type": "button",
@@ -146,8 +146,8 @@ def _send_qr(dynamo, game, job, award_id):
         raise
     try:
         instagram.send_message(dynamo, game, job["igsid"], {
-            "text": (f"🎉 ¡Enhorabuena! Tu premio: {award['prize']['name']}\n\n"
-                     "Para recogerlo, muestra el siguiente código QR al personal del evento."),
+            "text": (f"🎉 ¡Enhorabuena! Te ha tocado: {award['prize']['name']} 🎁\n\n"
+                     "Enseña este código QR al equipo del evento y es tuyo 📲"),
         })
     except (instagram.InstagramError, BotoCoreError, ClientError) as exc:
         log("instagram_prize_message_failed", {"gameId": job["gameId"], "code": getattr(exc, "code", type(exc).__name__)})
@@ -189,7 +189,7 @@ def _send_wallet(dynamo, game, player, job, award, wallet_resolver):
         raise
     try:
         instagram.send_message(dynamo, game, job["igsid"], {
-            "text": f"🎉 ¡Enhorabuena! Tu premio: {award['prize']['name']}\n\nAñádelo a tu cartera: {url}",
+            "text": f"🎉 ¡Enhorabuena! Te ha tocado: {award['prize']['name']} 🎁\n\nGuárdalo en tu cartera 📲 {url}",
         })
         state = "accepted"
     except instagram.InstagramError as exc:
@@ -362,8 +362,8 @@ def _raffle_prompt(dynamo, game, job, *, following=False):
         "id": "ig_prompt#" + prompt, "ref": job["ref"], "igsid": job["igsid"],
         "igAccountId": job["igAccountId"], "expiresAt": job["expiresAt"], "action": "raffle",
     })
-    text = (f"Respuesta automática · Sigue a @{game['instagram']['username']} y pulsa «Ya sigo»."
-            if following else "Respuesta automática · Pulsa «Participar sorteo» para inscribirte.")
+    text = (f"🎟️ ¡Casi dentro! Sigue a @{game['instagram']['username']} y pulsa «Ya sigo» 😉"
+            if following else "🎟️ ¡Estás a un toque del sorteo! Pulsa «Participar sorteo» y cruza los dedos 🤞")
     _raffle_message(dynamo, game, job, "follow" if following else "prompt", {
         "attachment": {"type": "template", "payload": {
             "template_type": "button", "text": text,
@@ -395,7 +395,7 @@ def _process_raffle(dynamo, job):
     if not instagram._claim_igsid_for_event(dynamo, job["gameId"], job["igAccountId"],
                                             job["igsid"], job["playerId"]):
         _raffle_message(dynamo, game, job, "conflict", {
-            "text": "Respuesta automática · Esta cuenta ya está vinculada a otro participante. Avisa al equipo.",
+            "text": "🙈 ¡Ups! Esta cuenta ya está vinculada a otro participante. Avisa al equipo.",
         })
         return "conflict"
     next_ig = {**linked, "igsid": job["igsid"], "igAccountId": job["igAccountId"]}
@@ -415,7 +415,7 @@ def _process_raffle(dynamo, job):
             _raffle_prompt(dynamo, game, job, following=True)
         else:
             _raffle_message(dynamo, game, job, "unavailable", {
-                "text": "Respuesta automática · No podemos verificar tu seguimiento ahora. Vuelve a intentarlo o avisa al equipo.",
+                "text": "😅 Ahora mismo no podemos verificar tu seguimiento. Vuelve a intentarlo o avisa al equipo.",
             })
         return result.get("status", "unavailable")
     instagram._players_table(dynamo).update_item(
@@ -429,9 +429,8 @@ def _process_raffle(dynamo, job):
         },
     )
     _raffle_message(dynamo, game, job, "joined", {
-        "text": ("Respuesta automática · Seguimiento verificado. Estás inscrito en el sorteo, sujeto a las condiciones del evento."
-                 if instagram.raffle_requires_follow(game)
-                 else "Respuesta automática · Estás inscrito en el sorteo, sujeto a las condiciones del evento."),
+        "text": ("✅ Seguimiento verificado. " if instagram.raffle_requires_follow(game) else "")
+                + "🎉 ¡Dentro! Estás inscrito en el sorteo, sujeto a las condiciones del evento. ¡Mucha suerte! 🍀",
     })
     return "joined"
 

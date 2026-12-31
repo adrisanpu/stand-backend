@@ -1144,7 +1144,7 @@ def test_unrecognised_message_from_linked_player_gets_one_guide_per_day(claim_dm
     assert len(dm.jobs) == 2
     dm.run(1)
     payload = dm.graph.call_args.kwargs["json_body"]["message"]["attachment"]["payload"]
-    assert "Avisa al equipo" in payload["text"]
+    assert "equipo del evento" in payload["text"]
     assert payload["buttons"][0]["title"] == "Recoger mi premio"
     assert dm.award()["state"] == "instagram_required"
     dm.event(at=3, sender="456", message={"text": "hola", "mid": "stranger"})
@@ -1222,7 +1222,7 @@ def test_dm_releases_only_with_keyword_and_sends_one_redeemable_qr(dm, order, mo
         assert call.kwargs["json_body"]["recipient"] == {"id": "123"}
     text = greeting.kwargs["json_body"]["message"]["text"]
     assert "¡Enhorabuena!" in text and "Camiseta" in text
-    assert "muestra el siguiente código QR al personal del evento" in text
+    assert "Enseña este código QR al equipo del evento" in text
     body = image.kwargs["json_body"]
     assert body["message"]["attachment"] == {
         "type": "image", "payload": {"url": dm.s3.generate_presigned_url.return_value},
@@ -1266,7 +1266,7 @@ def test_dm_waits_for_prize_form_and_keeps_reservation_on_missing_consent(dm, mo
     assert dm.player()["instagram"]["followStatus"] == "no_consent"
     assert dm.graph.call_count == 1
     text = dm.graph.call_args.kwargs["json_body"]["message"]["text"]
-    assert "comprobar" in text and "reservado" in text and "PREMIO" in text
+    assert "comprobar" in text and "reservado" in text and "vuelve a abrir el chat" in text
 
 
 def test_dm_identity_conflict_is_explained_without_releasing_the_prize(dm):
